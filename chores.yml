@@ -846,9 +846,10 @@ tasks:
 
   test:scripts:
     desc: The shell tests (tests/scripts/*.sh), every one by glob
-    # BUDGET: all script tests, including the whole-image-read guard, measured
-    # 53 lines and 3021 bytes in PR #659's CI run 45090429034 and local rerun.
-    # The v0.11.0 pin verdict is one byte longer than v0.9.1; every test passed.
+    # BUDGET: all script tests, including the whole-image-read guard and the
+    # copy-sparse test, measured 55 lines and 3131 bytes in PR #664's CI run
+    # 45678627358 with every test passing; the row allows about 14% over that.
+    # The v0.11.0 pin verdict is one byte longer than v0.9.1.
     # By glob, so a test added later needs no edit here -- a guard that
     # has to be registered somewhere else is a guard that gets silently
     # skipped.
