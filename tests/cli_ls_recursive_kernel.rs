@@ -11,7 +11,7 @@
 //! entered again, and a directory whose contents cannot be found stops the
 //! walk with status 1, the entries before it still on stdout.
 
-mod cli_support;
+use crate::cli_support;
 
 use cli_support::*;
 use fs_ext4_test_support::{guest_kernel_write, oracle};

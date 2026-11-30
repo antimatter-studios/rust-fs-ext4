@@ -6,7 +6,7 @@
 //! guest-build-images.sh), so the names, types and bytes these tests
 //! expect are what the kernel put there, not what this crate believes.
 
-mod cli_support;
+use crate::cli_support;
 
 use cli_support::*;
 use fs_ext4_test_support::fixture;

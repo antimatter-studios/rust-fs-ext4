@@ -23,8 +23,8 @@
 //! runs on the host, because it is the thing under test rather than an
 //! oracle.
 
+use crate::cli_support;
 use fs_ext4_test_support::oracle;
-mod cli_support;
 
 const MKFS: &str = "mkfs.ext4";
 

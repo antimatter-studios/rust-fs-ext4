@@ -5,7 +5,7 @@
 //!
 //! No fixture, no VM: the unit tier.
 
-mod cli_support;
+use crate::cli_support;
 
 use cli_support::*;
 use std::path::Path;

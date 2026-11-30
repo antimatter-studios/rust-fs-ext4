@@ -15,7 +15,7 @@
 //! was carrying, so they are the one finding allowed: the group
 //! descriptors, bitmaps and inodes must all agree.
 
-mod direct_commit;
+use crate::direct_commit;
 
 use direct_commit::{run, NEVER};
 use fs_ext4_test_support::{oracle, Verdict};

@@ -13,7 +13,7 @@
 //! leaving the image byte-identical, and the chain the kernel does follow
 //! resolves to the inode the kernel names.
 
-mod cli_support;
+use crate::cli_support;
 
 use cli_support::*;
 use fs_ext4_test_support::{assert_e2fsck_clean, guest_kernel_write, oracle};

@@ -5,7 +5,7 @@
 //! after `fsck.ext4 -y` repairs the free count, e2fsck calls it clean
 //! again. fsck.ext4 calls the destroyed root damaged too (#445).
 
-mod cli_support;
+use crate::cli_support;
 
 use cli_support::*;
 use fs_ext4_test_support::{assert_e2fsck_clean, oracle};

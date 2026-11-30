@@ -11,7 +11,7 @@
 //! (root in the harness guest, or a host with no namespaces), the export
 //! carries it instead, and the check holds the host to that.
 
-mod cli_support;
+use crate::cli_support;
 
 use cli_support::*;
 use fs_ext4_test_support::{assert_e2fsck_clean, guest_kernel_write, oracle};

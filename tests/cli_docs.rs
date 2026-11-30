@@ -3,7 +3,7 @@
 //! its section, each tool's page naming every one of its subcommands, and
 //! a zsh, bash and fish completion per name.
 
-mod cli_support;
+use crate::cli_support;
 
 use cli_support::*;
 use std::path::PathBuf;

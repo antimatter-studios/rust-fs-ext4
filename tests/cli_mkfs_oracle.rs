@@ -4,7 +4,7 @@
 //! and free blocks — so the report is what the disk says, not what the
 //! tool believes it wrote.
 
-mod cli_support;
+use crate::cli_support;
 
 use cli_support::*;
 use fs_ext4_test_support::{assert_e2fsck_clean, oracle};

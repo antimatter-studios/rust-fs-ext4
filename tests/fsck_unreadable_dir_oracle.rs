@@ -6,7 +6,7 @@
 //! header and offers to clear the inode; with `-n` it answers no and exits 4.
 //! The audit's finding is an `UnreadableDirectory` naming the same inode.
 
-mod unreadable_dir;
+use crate::unreadable_dir;
 
 use fs_ext4::features::FsFlavor;
 use fs_ext4::fsck::Anomaly;

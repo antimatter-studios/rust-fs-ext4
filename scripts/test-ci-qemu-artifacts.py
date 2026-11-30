@@ -108,13 +108,26 @@ class ArtifactTests(unittest.TestCase):
 
     def test_workload_scope_and_filters(self):
         single = self.module.workload_plan("single")
-        self.assertEqual(single["targets"], ["--test", "capi_basic"])
-        self.assertEqual(single["filter"], ["mount_and_umount_basic_image", "--exact", "--nocapture"])
+        self.assertEqual(single["targets"], ["--test", "main"])
+        self.assertEqual(single["filter"], ["suites::capi_basic::mount_and_umount_basic_image", "--exact", "--nocapture"])
         self.assertEqual(single["floor"], 1)
         self.assertEqual(self.module.workload_plan("smoke")["filter"], ["--skip", "needs_host::"])
         self.assertEqual(self.module.workload_plan("full")["profile"], ["--profile", "test-opt"])
         with self.assertRaises(ValueError):
             self.module.workload_plan("unknown")
+
+    def test_smoke_filters_the_library_and_shared_suite_independently(self):
+        library = self.executable("fs_ext4")
+        shared = self.executable("main")
+        artifacts = self.module.collect([self.record(library), self.record(shared)], self.target, "x86_64")
+        manifest = {"arch": "x86_64", "workload": "smoke", "artifacts": artifacts}
+        with mock.patch.object(self.module.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            self.assertEqual(self.module.run_tests(manifest, "x86_64", "smoke"), 0)
+            self.assertEqual(run.call_args_list, [
+                mock.call([str(library), "--skip", "needs_host::"], check=False),
+                mock.call([str(shared), "suites::ro_compat_write_guard::"], check=False),
+            ])
 
     def test_cold_guests_require_explicit_native_preparation(self):
         policy = self.module.guest_policy
@@ -168,7 +181,7 @@ class ArtifactTests(unittest.TestCase):
         with mock.patch.object(self.module.subprocess, "run") as run:
             run.return_value.returncode = 0
             self.assertEqual(self.module.run_tests(manifest, "x86_64", "single"), 0)
-            run.assert_called_once_with([str(executable), "mount_and_umount_basic_image",
+            run.assert_called_once_with([str(executable), "suites::capi_basic::mount_and_umount_basic_image",
                                          "--exact", "--nocapture"], check=False)
             run.return_value.returncode = 17
             self.assertEqual(self.module.run_tests(manifest, "x86_64", "single"), 17)

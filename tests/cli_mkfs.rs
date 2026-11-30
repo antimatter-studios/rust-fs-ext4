@@ -5,7 +5,7 @@
 //! No fixture, no VM: the volume is read back with this crate's reader.
 //! What e2fsprogs makes of the same output is tests/cli_mkfs_oracle.rs.
 
-mod cli_support;
+use crate::cli_support;
 
 use cli_support::*;
 use fs_ext4::block_io::FileDevice;

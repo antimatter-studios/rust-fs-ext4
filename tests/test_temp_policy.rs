@@ -87,7 +87,15 @@ fn a_test_process_writes_into_its_scratch_directory() {
 fn scratch_of_a_child(env: &[(&str, Option<&OsStr>)]) -> std::path::PathBuf {
     let this_test_binary = std::env::current_exe().expect("own binary");
     let mut child = std::process::Command::new(this_test_binary);
-    child.args([CHILD, "--exact", "--nocapture", "--test-threads=1"]);
+    child.args([
+        &format!(
+            "{}::{CHILD}",
+            module_path!().strip_prefix("main::").unwrap()
+        ),
+        "--exact",
+        "--nocapture",
+        "--test-threads=1",
+    ]);
     for (name, value) in env {
         match value {
             Some(value) => child.env(name, value),
