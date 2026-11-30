@@ -45,6 +45,11 @@ runs:
         echo "BENCH_SELECTED_RUNNER=$SELECTED" >> "$GITHUB_ENV"
         echo "BENCH_RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT" >> "$GITHUB_ENV"
         echo "BENCH_RUNNER_NAME=$RUNNER_NAME" >> "$GITHUB_ENV"
+    - name: Set up Node for the evidence publisher
+      uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+      with:
+        node-version: '24'
+        package-manager-cache: false
     - name: Grade guest architecture and accelerator selection
       shell: bash
       run: bash scripts/test-ci-qemu-benchmark.sh
@@ -60,8 +65,19 @@ runs:
       run: |
         test -e /dev/kvm
         sudo chmod 0666 /dev/kvm
-    - name: Run ext4 in the guest
+    - name: Fetch the pinned artifact uploader
       shell: bash
+      run: |
+        set -euo pipefail
+        uploader="$(mktemp "$RUNNER_TEMP/qemu-upload-artifact.XXXXXX.cjs")"
+        # Use the same upload-artifact release as the final upload below.
+        curl --fail --silent --show-error --location --retry 2 --max-time 30 \
+          https://raw.githubusercontent.com/actions/upload-artifact/ea165f8d65b6e75b540449e92b4886f43607fa02/dist/upload/index.js \
+          -o "$uploader"
+        printf '%s  %s\n' '0165b8a75330f3228f2c7a234b4ff8a107b9139c2b519147f4c8e9fe99b262d8' "$uploader" | sha256sum -c
+        echo "QEMU_ARTIFACT_UPLOADER=$uploader" >> "$GITHUB_ENV"
+    - name: Run ext4 in the guest
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
       env:
         ARCH: ${{ inputs.arch }}
         ACCELERATOR: ${{ inputs.accelerator }}
@@ -69,7 +85,22 @@ runs:
         MODE: ${{ inputs.mode }}
         GH_TOKEN: ${{ github.token }}
         BENCH_CACHE_REGISTRY: ghcr.io/${{ github.repository }}/qemu-pilot
-      run: bash scripts/ci-qemu-runner.sh "$MODE" "$ARCH" "$ACCELERATOR" "$WORKLOAD"
+        ARTIFACT_PREFIX: live-qemu-${{ github.job }}-${{ inputs.arch }}${{ inputs.label && format('-{0}', inputs.label) || '' }}-${{ github.run_attempt }}
+      with:
+        script: |
+          const path = require('node:path');
+          const { runWithEvidence, uploadArtifact } = require('./.github/actions/qemu-benchmark/ci-qemu-live-evidence.cjs');
+          const { MODE, ARCH, ACCELERATOR, WORKLOAD, ARTIFACT_PREFIX, RUNNER_TEMP } = process.env;
+          const status = await runWithEvidence({
+            command: 'bash',
+            args: ['scripts/ci-qemu-runner.sh', MODE, ARCH, ACCELERATOR, WORKLOAD],
+            source: path.resolve('tmp/qemu-benchmark'),
+            scratch: RUNNER_TEMP,
+            name: ARTIFACT_PREFIX,
+            upload: uploadArtifact,
+            warn: core.warning,
+          });
+          if (status !== 0) core.setFailed(`QEMU runner exited with status ${status}`);
     - name: Restore diagnostic ownership after interruption
       if: always()
       shell: bash

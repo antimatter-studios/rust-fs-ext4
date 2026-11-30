@@ -41,7 +41,7 @@ jobs:
       github.actor == 'christhomas' && github.triggering_actor == 'christhomas' &&
       (github.event.sender.login == 'christhomas' || github.event.sender.login == '') &&
       (github.event.pull_request.user.login == 'christhomas' || github.event.pull_request.user.login == '')
-    runs-on: antimatter-vps-linux-x64
+    runs-on: vps-linux-x64
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -82,7 +82,7 @@ jobs:
           - arch: aarch64
             accelerator: tcg
             prepare_minutes: 120
-    runs-on: antimatter-vps-linux-x64
+    runs-on: vps-linux-x64
     timeout-minutes: ${{ inputs.workload == 'full' && 180 || matrix.prepare_minutes }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -93,8 +93,8 @@ jobs:
           mode: prepare
           arch: ${{ matrix.arch }}
           accelerator: ${{ matrix.accelerator }}
-          requested-runner: antimatter-vps-linux-x64
-          selected-runner: antimatter-vps-linux-x64
+          requested-runner: vps-linux-x64
+          selected-runner: vps-linux-x64
           workload: ${{ inputs.workload || 'single' }}
       - name: Verify published guest on a fresh warm overlay
         env:

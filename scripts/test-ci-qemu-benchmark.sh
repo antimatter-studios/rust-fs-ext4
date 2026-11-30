@@ -113,6 +113,13 @@ PY
 
 bash "$pilot" plan x86_64 tcg single >"$scratch/single-x64"
 bash "$pilot" plan aarch64 tcg single >"$scratch/single-arm64"
+# The regular upload runs after the benchmark, which a lost runner never reaches.
+grep -q 'ci-qemu-live-evidence.cjs' "$repo/.github/actions/qemu-benchmark/action.yml" || {
+    echo 'FAIL: QEMU workload has no in-flight artifact publisher' >&2
+    exit 1
+}
+node --test "$repo/.github/actions/qemu-benchmark/test-live-evidence.cjs"
+
 test "$(bash "$repo/scripts/ci-qemu-guest.sh" plan single)" = basic
 python3 - "$repo" <<'PY'
 import pathlib

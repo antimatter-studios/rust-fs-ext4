@@ -103,6 +103,11 @@ fi
 
 mkdir -p tmp/qemu-benchmark tmp/qemu-images
 state="$(mktemp -d "$repo/tmp/qemu-benchmark/$arch-$accel.XXXXXX")"
+if [ "${BENCH_LIVE_EVIDENCE:-}" = true ]; then
+    # The artifact publisher runs as the runner user during the trial.
+    chgrp "${EVIDENCE_OWNER##*:}" "$state"
+    chmod 0750 "$state"
+fi
 # CI's VM jobs serve as root in a container over the host runner's workspace
 # (ci-qemu-runner.sh serve). The runner owns the evidence directory from the
 # start, still mode 0700, so it can upload the evidence even when the
