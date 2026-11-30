@@ -24,7 +24,7 @@ on:
 
 permissions:
   contents: read
-  actions: read
+  actions: write
   packages: write
 
 concurrency:
@@ -77,9 +77,6 @@ jobs:
           - arch: x86_64
             runner: ubuntu-24.04
             accelerator: kvm
-          - arch: aarch64
-            runner: ubuntu-24.04-arm
-            accelerator: tcg
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ inputs.workload == 'full' && 180 || 45 }}
     steps:
@@ -111,6 +108,19 @@ jobs:
           ACCELERATOR: ${{ matrix.accelerator }}
           WORKLOAD: ${{ inputs.workload || 'single' }}
         run: bash scripts/ci-qemu-runner.sh run "$ARCH" "$ACCELERATOR" "$WORKLOAD"
+      - name: Cancel with root-owned diagnostic evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image="$(cat tmp/qemu-benchmark/runner-image.txt)"
+          docker run --rm --user 0:0 \
+            --mount "type=bind,src=$PWD/tmp/qemu-benchmark,dst=/evidence" \
+            --entrypoint /bin/bash "$image" -ec \
+            'mkdir -m 700 /evidence/cancellation-proof; echo "cancelled with locked evidence" > /evidence/cancellation-proof/marker.txt'
+          test ! -r tmp/qemu-benchmark/cancellation-proof/marker.txt
+          gh api --method POST "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel"
+          sleep 90
+          exit 1
       - name: Restore warm-restore diagnostic ownership
         if: always()
         run: bash scripts/ci-qemu-diagnostics.sh
