@@ -156,6 +156,14 @@ a measured ARM64 finish or a reason to change the guest workload deadlines.
 If preparation or warm single-test verification still cannot finish within
 their guest deadlines, stop the pilot instead of rolling it out.
 
+The benchmark action uploads `live-qemu-*` snapshots to GitHub Actions artifacts
+starting five seconds after launch and every minute after each upload. They
+contain the guest's current phase, the console and workload log tails, QEMU
+resource samples and runner diagnostics. Each file is capped at 2 MiB. If a
+runner disappears, download the highest numbered snapshot that completed.
+Snapshots expire after seven days. The measurement report reads the complete
+`qemu-*` artifacts from the final upload.
+
 An always-run step restores ownership of the generated diagnostic and image
 directories before artifact upload, without requesting host privilege. It uses
 the already-local runner recorded by GHCR digest, with pulls disabled, no

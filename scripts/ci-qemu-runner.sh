@@ -7,6 +7,10 @@ accelerator="${3:?accelerator required}"
 workload="${4:-single}"
 case "$operation/$accelerator" in run/tcg|run/kvm|prepare/tcg|prepare/kvm|serve/tcg|serve/kvm) ;; *) echo 'unsupported pipeline runner operation' >&2; exit 2 ;; esac
 mkdir -p "$repo/tmp/qemu-benchmark"
+if [ "${BENCH_LIVE_EVIDENCE:-}" = true ]; then
+    { date -u +%FT%TZ; uname -sm; uptime; df -Pk "$repo"; free -k; } \
+        >"$repo/tmp/qemu-benchmark/runner-host.txt" 2>&1 || true
+fi
 python3 "$repo/scripts/ci-qemu-artifacts.py" runner-recipe "$repo" "$(docker info --format '{{.Architecture}}')" \
     >"$repo/tmp/qemu-benchmark/runner-environment.json"
 pull_started="$(date +%s)"
@@ -22,7 +26,7 @@ fi
 environment=()
 for name in GH_TOKEN GITHUB_ACTOR GITHUB_REPOSITORY GITHUB_RUN_ID GITHUB_RUN_ATTEMPT GITHUB_JOB GITHUB_SHA \
     GITHUB_ACTIONS BENCH_CACHE_REGISTRY BENCH_READY_AT BENCH_JOB_STARTED_AT BENCH_REQUESTED_RUNNER \
-    BENCH_SELECTED_RUNNER BENCH_RUNNER_ENVIRONMENT BENCH_RUNNER_NAME QEMU_TCG_CPU QEMU_TCG_ACCEL RUNNER_NAME; do
+    BENCH_SELECTED_RUNNER BENCH_RUNNER_ENVIRONMENT BENCH_RUNNER_NAME QEMU_TCG_CPU QEMU_TCG_ACCEL RUNNER_NAME BENCH_LIVE_EVIDENCE; do
     if [ -n "${!name:-}" ]; then environment+=(-e "$name"); fi
 done
 # The runner container gets no CPU or memory limit from this script. The
