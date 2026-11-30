@@ -661,21 +661,31 @@ jobs:
         run: scripts/ci-install-chore.sh
       - name: chore siblings
         run: chore siblings
+      - name: Read the pinned toolchain
+        id: pin
+        run: sed -n 's/^channel = "\(.*\)"$/toolchain=\1/p' rust-toolchain.toml >> "$GITHUB_OUTPUT"
+      # THE PINNED TOOLCHAIN ONLY, minimal profile. Installing `stable` here
+      # left rust-toolchain.toml to fetch a second toolchain on the first
+      # cargo call, with rustup's default profile (rust-docs included): the
+      # job's page cache held both.
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.pin.outputs.toolchain }}
       - name: Install cargo-semver-checks
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-semver-checks@${{ env.CARGO_SEMVER_CHECKS_VERSION }}
-      - name: Cache cargo
+      # DOWNLOADS ONLY, never target/: the check builds in seconds, and a
+      # restored build directory is more disk and page cache than it saves.
+      - name: Cache cargo's downloads
         uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-          key: ${{ runner.os }}-semver-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-semver-cargo-
+          key: ${{ runner.os }}-semver-cargo-deps-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-semver-cargo-deps-
       - name: chore check:semver
         id: tier
         run: chore check:semver
