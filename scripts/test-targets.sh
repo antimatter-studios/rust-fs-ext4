@@ -33,37 +33,50 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 HOST='test-disks|fixture\(|oracle\(|assert_e2fsck_clean\(|guest_kernel_|lwext4_'
-VM='oracle\(|assert_e2fsck_clean\(|guest_kernel_|lwext4_'
 TOOL='oracle\(|assert_e2fsck_clean\('
 KERNEL='guest_kernel_'
 LWEXT4='lwext4_report\(|lwext4_write\(|lwext4_refusal\('
 
 tier="${1:-}"
-args=()
+case "$tier" in
+    unit|images|oracle|kernel|lwext4) ;;
+    *) echo "usage: test-targets.sh unit|images|oracle|kernel|lwext4" >&2; exit 2 ;;
+esac
+
+targets=(--test main)
+filters=()
+if [[ "$tier" == unit ]]; then
+    targets=(--lib --bins "${targets[@]}")
+    filters+=(--skip needs_host::)
+fi
+
+# Use negative filters because the library and dedicated targets share the
+# libtest arguments with main. The suites:: namespace confines the skips
+# to the consolidated integration modules.
 for f in "$REPO"/tests/*.rs; do
     name="$(basename "$f" .rs)"
-    case "$tier" in
-        unit) grep -qE "$HOST" "$f" || args+=(--test "$name") ;;
-        images)
-            if grep -qE "$HOST" "$f" && ! grep -qE "$VM" "$f"; then
-                args+=(--test "$name")
-            fi
+    [[ "$name" != main ]] || continue
+    selected=unit
+    if grep -qE "$LWEXT4" "$f"; then
+        selected=lwext4
+    elif grep -qE "$KERNEL" "$f"; then
+        selected=kernel
+    elif grep -qE "$TOOL" "$f"; then
+        selected=oracle
+    elif grep -qE "$HOST" "$f"; then
+        selected=images
+    fi
+    case "$name" in
+        fuzz_decoders|fuzz_smoke|wasm)
+            [[ "$selected" != "$tier" ]] || targets+=(--test "$name")
             ;;
-        oracle)
-            if grep -qE "$TOOL" "$f" && ! grep -qE "$KERNEL|$LWEXT4" "$f"; then
-                args+=(--test "$name")
+        *)
+            if ! grep -Fxq "    mod $name;" "$REPO/tests/main.rs"; then
+                echo "test-targets.sh: register $name in tests/main.rs" >&2
+                exit 1
             fi
+            [[ "$selected" == "$tier" ]] || filters+=(--skip "suites::$name::")
             ;;
-        kernel)
-            if grep -qE "$KERNEL" "$f" && ! grep -qE "$LWEXT4" "$f"; then
-                args+=(--test "$name")
-            fi
-            ;;
-        lwext4) grep -qE "$LWEXT4" "$f" && args+=(--test "$name") ;;
-        *) echo "usage: test-targets.sh unit|images|oracle|kernel|lwext4" >&2; exit 2 ;;
     esac
 done
-case "$tier" in
-    unit) printf '%s\n' --lib --bins "${args[@]}" -- --skip needs_host:: ;;
-    *) printf '%s\n' "${args[@]}" ;;
-esac
+printf '%s\n' "${targets[@]}" -- "${filters[@]}"

@@ -22,7 +22,7 @@
 //! of NAME, and leave everything else on its inode readable, `/raw`'s
 //! content included, which must be the bytes the guest's `od` read.
 
-mod cli_support;
+use crate::cli_support;
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;

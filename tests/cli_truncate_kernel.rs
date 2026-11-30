@@ -20,7 +20,7 @@
 //! the image byte-identical; a grow, which only sets the new length, goes
 //! through, and the kernel sees the file as it sees its twin.
 
-mod cli_support;
+use crate::cli_support;
 
 use cli_support::*;
 use fs_ext4_test_support::{assert_e2fsck_clean, guest_kernel_write, oracle};

@@ -6,7 +6,7 @@
 //! reader shares its reading of the format, so the read-modify-write that
 //! assembles each unaligned write is checked here by an independent one.
 
-mod strict_sector;
+use crate::strict_sector;
 
 use strict_sector::*;
 

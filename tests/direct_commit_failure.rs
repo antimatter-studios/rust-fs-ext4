@@ -24,7 +24,7 @@
 //! `direct_commit_failure_oracle.rs`, which hands the same volume to the
 //! independent checker.
 
-mod direct_commit;
+use crate::direct_commit;
 
 use direct_commit::{run, Outcome, BLOCK_SIZE, GARBAGE, NEVER};
 use fs_ext4::bgd::BgdFlags;

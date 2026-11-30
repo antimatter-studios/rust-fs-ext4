@@ -3,7 +3,7 @@
 Measured by `tests/read_path_cost.rs` (#68). Run it with
 
 ```sh
-cargo test --release --test read_path_cost -- --nocapture
+cargo test --release --test main -- suites::read_path_cost:: --nocapture
 ```
 
 It needs `mkfs.ext4` and `e2fsck`, and builds its own tree to a fixed recipe:

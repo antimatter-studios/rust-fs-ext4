@@ -3,7 +3,7 @@
 //! Every file `fs.ext4 read` returns must hash to what the guest's
 //! `sha256sum` printed for it, and `ls` must show the tree the kernel made.
 
-mod cli_support;
+use crate::cli_support;
 
 use cli_support::*;
 use fs_ext4_test_support::{guest_kernel_write, oracle, sha256_hex};

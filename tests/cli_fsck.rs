@@ -8,7 +8,7 @@
 //!
 //! What e2fsck makes of the same images is tests/cli_fsck_oracle.rs.
 
-mod cli_support;
+use crate::cli_support;
 
 use cli_support::*;
 

@@ -580,7 +580,7 @@ tasks:
     # boot that did not finish.
     cmds:
       - scripts/tools.sh --check
-      - '../rust-fs-core/scripts/tier.sh test:oracle oracle 3800 295000 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh oracle) -- --show-output'
+      - '../rust-fs-core/scripts/tier.sh test:oracle oracle 3800 295000 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh oracle) --show-output'
       - 'bash ../rust-fs-core/scripts/test-floor.sh oracle 140'
 
   test:kernel:
@@ -612,7 +612,7 @@ tasks:
     # 940 / 66000 cap failed it with exit 65. 1180 / 86000 keeps about 30%
     # headroom over that log, replacing 940 / 66000.
     cmds:
-      - '../rust-fs-core/scripts/tier.sh test:kernel kernel 1180 86000 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh kernel) -- --show-output'
+      - '../rust-fs-core/scripts/tier.sh test:kernel kernel 1180 86000 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh kernel) --show-output'
       # 27 executed in the merge queue on 2026-10-17 (run 38991557768);
       # cli_ls_recursive_kernel.rs adds one, cli_rm_kernel.rs two,
       # cli_mv_kernel.rs two, cli_ln_kernel.rs two, cli_mkdir_kernel.rs
@@ -643,7 +643,7 @@ tasks:
     #
     # AND IT CARRIES A FLOOR. A budget fails a tier that prints too much;
     # nothing fails a tier that prints too little because it RAN too
-    # little. This tier is one test binary: if scripts/test-targets.sh
+    # little. This tier selects one integration suite: if scripts/test-targets.sh
     # stops selecting it, `cargo test` matches nothing, exits 0 and prints
     # a green `0 passed`. The floor is what turns that red. MEASURED, like
     # the budgets, and raised rather than lowered: eight tests ran on this
@@ -652,7 +652,7 @@ tasks:
     # zero, not a refactor that merges two tests into one.
     cmds:
       - scripts/tools.sh --check
-      - '../rust-fs-core/scripts/tier.sh test:lwext4 lwext4 85 6800 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh lwext4) -- --show-output'
+      - '../rust-fs-core/scripts/tier.sh test:lwext4 lwext4 85 6800 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh lwext4) --show-output'
       - 'bash ../rust-fs-core/scripts/test-floor.sh lwext4 7'
 
   tools:wasm:

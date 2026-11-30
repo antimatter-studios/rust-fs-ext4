@@ -9,7 +9,7 @@
 //! store is null": a 128-byte inode has no room for nanoseconds or a
 //! creation time, the kernel says so (`%w` is `-`), and so must `stat`.
 
-mod cli_support;
+use crate::cli_support;
 
 use cli_support::*;
 use fs_ext4_test_support::{guest_kernel_write, oracle};

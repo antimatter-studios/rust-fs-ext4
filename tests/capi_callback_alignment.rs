@@ -9,7 +9,7 @@
 //! The same scenario, read back by e2fsck, is
 //! `capi_callback_alignment_oracle.rs`.
 
-mod strict_sector;
+use crate::strict_sector;
 
 use fs_ext4::capi::*;
 use std::sync::atomic::Ordering;

@@ -2,7 +2,7 @@
 //! more than 32 directories deep, every regular file digested by the
 //! guest's `sha256sum` before the image comes back.
 
-mod cli_support;
+use crate::cli_support;
 
 use cli_support::*;
 use fs_ext4::block_io::FileDevice;

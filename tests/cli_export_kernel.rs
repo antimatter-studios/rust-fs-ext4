@@ -2,7 +2,7 @@
 //! harness VM. The damaged copy keeps a readable inode but no readable
 //! extent tree, so a failed transfer must leave no published destination.
 
-mod cli_support;
+use crate::cli_support;
 
 use cli_support::*;
 use fs_ext4::block_io::FileDevice;

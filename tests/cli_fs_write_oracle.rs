@@ -3,7 +3,7 @@
 //! file byte-identical to what went in on stdin, and `debugfs ls -l`
 //! shows the directories `mkdir` made.
 
-mod cli_support;
+use crate::cli_support;
 
 use cli_support::*;
 use fs_ext4_test_support::{assert_e2fsck_clean, oracle};
