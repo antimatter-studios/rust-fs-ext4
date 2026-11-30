@@ -298,7 +298,7 @@ vars:
   # v0.4.3 has `cli::listing`: the arguments, defaults and bound-reached error
   # `ls --recursive` shares with every driver (rust-fs-core#406).
   # v0.5.1 has the three API layers (`layers` feature, rust-fs-core#454).
-  FS_CORE_REF: v0.5.1
+  FS_CORE_REF: b81193d2ea2691f18f01ddec697466332493d03f
   # The sibling supplies the shared scripts from rust-fs-core #557, where a
   # passing tier warns up to 10% over budget and fails above that.
   FS_CORE_SCRIPTS_REF: e033ec9ced4089707fbba0c38d8b19d2d8ae43f0
