@@ -230,15 +230,15 @@ chore_min_version: 0.6.0
 #                                                    bytes over 140,000.
 #                                                    Was 2,220 / 107,754
 #     scripts      28 /   1,427       50 /   3,000   ~75%: three tests
-#     wasm        127 /   5,302      170 /   8,000   ~25% / ~34%. Lines measured
-#                                                    cold on arm64 macOS (no
-#                                                    registry cache, no build;
-#                                                    58 are crate downloads, as
-#                                                    a first CI run after a
-#                                                    Cargo.lock change prints);
-#                                                    bytes in CI (PR #312: 113
-#                                                    lines), whose longer paths
-#                                                    and colour codes cost more
+#     wasm         77 /   3,648      170 /   8,000   Cold in CI: the log of run
+#                                                    46565129114 without its
+#                                                    77 download lines (5,505
+#                                                    bytes), which now come
+#                                                    from `cargo fetch --quiet`
+#                                                    before the tier. With them
+#                                                    it was 154 / 9,153 and
+#                                                    failed the budget. 66
+#                                                    lines are the cold build's.
 #     vm        2,972 / 148,017    3,900 / 193,000   ~31% / ~30%. RE-MEASURED
 #                                                    for #443 (suite-in-vm, run
 #                                                    36692879573), 17 bytes
@@ -677,6 +677,9 @@ tasks:
     # one test lost is the signal.
     cmds:
       - scripts/wasm-tools.sh --check
+      # Fetched here, outside the tier: a cold cache's download progress is
+      # not the tier's output, and it grows with every dependency.
+      - cargo fetch --locked --quiet
       - 'CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner ../rust-fs-core/scripts/tier.sh test:wasm wasm 170 8000 -- cargo test --locked --target wasm32-unknown-unknown --test wasm'
       - 'bash ../rust-fs-core/scripts/test-floor.sh wasm 4'
 
