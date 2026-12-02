@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# test-targets.sh unit|images|oracle|kernel|lwext4 — print the `cargo test`
-# target arguments for one tier of the suite.
+# test-targets.sh unit|images|oracle|kernel|lwext4|rest — print the `cargo
+# test` target arguments for one tier of the suite.
 #
 #   unit    the library, the binaries, and every tests/*.rs that reaches
 #           neither a fixture nor the VM: no tool, no kernel, no harness
@@ -12,6 +12,10 @@
 #           kernel (in the VM)
 #   lwext4  every tests/*.rs that asks lwext4 — a third implementation,
 #           built in the VM by scripts/vm-setup.sh — what it sees
+#   rest    EVERY target, less the suites the oracle, kernel and lwext4 tiers
+#           run. `chore test:native` runs those three first, from the same
+#           executable, so running them again would prove nothing new. The
+#           unit suites stay in: their tier is the debug build.
 #
 # DERIVED FROM THE TESTS THEMSELVES, not from a list someone has to keep:
 # a test names a fixture by its test-disks/ path or through
@@ -39,8 +43,8 @@ LWEXT4='lwext4_report\(|lwext4_write\(|lwext4_refusal\('
 
 tier="${1:-}"
 case "$tier" in
-    unit|images|oracle|kernel|lwext4) ;;
-    *) echo "usage: test-targets.sh unit|images|oracle|kernel|lwext4" >&2; exit 2 ;;
+    unit|images|oracle|kernel|lwext4|rest) ;;
+    *) echo "usage: test-targets.sh unit|images|oracle|kernel|lwext4|rest" >&2; exit 2 ;;
 esac
 
 targets=(--test main)
@@ -48,6 +52,9 @@ filters=()
 if [[ "$tier" == unit ]]; then
     targets=(--lib --bins "${targets[@]}")
     filters+=(--skip needs_host::)
+elif [[ "$tier" == rest ]]; then
+    # No target named: cargo runs all of them, the documentation tests included.
+    targets=()
 fi
 
 # Use negative filters because the library and dedicated targets share the
@@ -68,6 +75,7 @@ for f in "$REPO"/tests/*.rs; do
     fi
     case "$name" in
         fuzz_decoders|fuzz_smoke|wasm)
+            [[ "$tier" != rest ]] || continue
             [[ "$selected" != "$tier" ]] || targets+=(--test "$name")
             ;;
         *)
@@ -75,8 +83,14 @@ for f in "$REPO"/tests/*.rs; do
                 echo "test-targets.sh: register $name in tests/main.rs" >&2
                 exit 1
             fi
-            [[ "$selected" == "$tier" ]] || filters+=(--skip "suites::$name::")
+            if [[ "$tier" == rest ]]; then
+                case "$selected" in
+                    oracle|kernel|lwext4) filters+=(--skip "suites::$name::") ;;
+                esac
+            else
+                [[ "$selected" == "$tier" ]] || filters+=(--skip "suites::$name::")
+            fi
             ;;
     esac
 done
-printf '%s\n' "${targets[@]}" -- "${filters[@]}"
+printf '%s\n' ${targets[@]+"${targets[@]}"} -- "${filters[@]}"

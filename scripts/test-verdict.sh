@@ -6,8 +6,8 @@
 # and prints the total.
 #
 # WHAT THE NUMBER COUNTS is EXECUTIONS, not distinct tests: `chore test` runs
-# the oracle and kernel tiers on their own and then again inside the whole
-# release suite, so those tests are counted twice, on purpose. A distinct-test
+# the unit suites in debug and then again in the optimized build, so those
+# tests are counted twice, on purpose. A distinct-test
 # count would be the same number whether or not the tiers still ran, and the
 # thing worth noticing here is a tier quietly stopping -- which shows up as a
 # drop in this number and in nothing else.

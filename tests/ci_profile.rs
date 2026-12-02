@@ -1204,8 +1204,8 @@ fn a_log_upload_that_refuses_an_empty_path_waits_for_its_tier_to_run() {
 ///   parsed jobs, so adding a job and forgetting ci-ok fails here.
 ///
 /// And the tasks those jobs run must still be what they say:
-/// `chore test` is unit, the tool and fixture checks, the whole suite in
-/// release, and the script tests; `chore lint` is clippy with warnings
+/// `chore test` is unit, the tool and fixture checks, the oracle tiers, every
+/// other suite in release, and the script tests; `chore lint` is clippy with warnings
 /// denied.
 /// A pull request gets CI whatever it is based on (#132).
 #[test]
@@ -1531,10 +1531,13 @@ fn the_pr_gate_builds_fixtures_once_in_the_harness_vm_and_tests_both_architectur
             let as_cargo = c.replace(TEST_WRAPPER, "cargo test");
             as_cargo.contains("cargo test")
                 && as_cargo.contains("--profile test-opt")
-                && !as_cargo.contains("test-targets.sh")
+                && as_cargo.matches("test-targets.sh").count() == 1
+                && as_cargo
+                    .trim_end()
+                    .ends_with("$(scripts/test-targets.sh rest)")
         }),
-        "chores.yml `test:native` must run the whole suite in the test-opt profile; it runs \
-         {commands:?}"
+        "chores.yml `test:native` must run every suite its other tiers do not, in the test-opt \
+         profile; it runs {commands:?}"
     );
     assert!(
         task("lint").cmds.iter().any(|cmd| matches!(
