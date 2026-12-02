@@ -119,29 +119,59 @@ cp --sparse=always "$back" {crash}
     );
 }
 
+/// How many crash images to make before giving up. The kernel may write the
+/// tree home on its own while the guest's script runs, more likely on a slow
+/// disk, and a copy taken after that does not show an unreplayed log.
+const CRASH_IMAGE_ATTEMPTS: u32 = 3;
+
+/// Make a crash image and mount it lazily. The premise of the test is that the
+/// kernel's log is committed and its tree is not yet at home, so only a replay
+/// can bring it back. An image without that premise is made again, and the
+/// last attempt must have it.
+///
+/// A lazy mount writes nothing. An image that changed was changed by this crate, not
+/// made too late by the kernel, so the test fails there and does not try again.
+fn mount_unreplayed(image: &str, crash: &str) -> (Filesystem, fs_ext4::jbd2::JournalSuperblock) {
+    for attempt in 1.. {
+        format(image);
+        crash_image(image, crash);
+        let sum = || fs_ext4_test_support::sha256_file(crash).expect("checksum the crash image");
+        let made = sum();
+        let fs = Filesystem::mount_lazy(Arc::new(FileDevice::open_rw(crash).unwrap()))
+            .expect("lazy read-write mount");
+        let log = fs_ext4::jbd2::read_superblock(&fs)
+            .unwrap()
+            .expect("the volume has a journal");
+        let home = resolve(&fs, "/alpha").is_ok();
+        let clean = log.is_clean();
+        let unchanged = || assert_eq!(sum(), made, "the lazy mount changed the image");
+        if !clean && !home {
+            unchanged();
+            eprintln!("crash image {attempt} of {CRASH_IMAGE_ATTEMPTS} has the unreplayed log");
+            return (fs, log);
+        }
+        drop(fs);
+        unchanged();
+        let problem = if clean {
+            "the kernel's log was already checkpointed when the copy was taken"
+        } else {
+            "the kernel's tree is already at its home location, so replay proves nothing"
+        };
+        assert!(
+            attempt < CRASH_IMAGE_ATTEMPTS,
+            "{problem} (attempt {attempt} of {CRASH_IMAGE_ATTEMPTS})"
+        );
+        eprintln!("crash image {attempt} of {CRASH_IMAGE_ATTEMPTS} made again: {problem}");
+        std::fs::remove_file(crash).expect("remove the unusable crash image");
+    }
+    unreachable!("the last attempt returns or panics")
+}
+
 #[test]
 fn a_lazy_mount_writes_into_an_uninit_group_only_after_replaying_the_kernels_log() {
     let image = fs_ext4_test_support::temp_path!("fs_ext4_506_{}.img", std::process::id());
     let crash = format!("{image}.crash");
-    format(&image);
-    crash_image(&image, &crash);
-
-    let mut fs = Filesystem::mount_lazy(Arc::new(FileDevice::open_rw(&crash).unwrap()))
-        .expect("lazy read-write mount");
-
-    // The premise: the kernel's log is committed and its tree is not yet at
-    // home, so only a replay can bring it back.
-    let log = fs_ext4::jbd2::read_superblock(&fs)
-        .unwrap()
-        .expect("the volume has a journal");
-    assert!(
-        !log.is_clean(),
-        "the kernel's log was already checkpointed when the copy was taken"
-    );
-    assert!(
-        resolve(&fs, "/alpha").is_err(),
-        "the kernel's tree is already at its home location, so replay proves nothing"
-    );
+    let (mut fs, log) = mount_unreplayed(&image, &crash);
 
     // A write before replay would be committed at the head of the log and
     // discard the kernel's transactions.
