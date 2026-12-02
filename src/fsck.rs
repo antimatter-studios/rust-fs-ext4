@@ -26,6 +26,7 @@
 //!   separate task.
 
 use crate::bgd;
+use crate::checksum::ExtentTailPlace;
 use crate::dir::{self, DirBlockIter, DirEntryType};
 use crate::error::{Error, Result};
 use crate::features;
@@ -160,6 +161,15 @@ pub enum Anomaly {
     /// extent header.  Clear inode?`), which loses everything beneath it,
     /// and that is not a decision this repair pass makes.
     UnreadableDirectory { ino: u32, reason: String },
+    /// An extent index or leaf block carries its checksum at the block's end, where
+    /// releases up to v0.8.0 put it in 2, 8 and 32 KiB blocks, and not after its last
+    /// entry slot, where the format puts it. This driver reads such a block, but Linux
+    /// refuses it, and with it the file or directory it belongs to.
+    ///
+    /// Repaired, as e2fsck would recompute the sum: the block's checksum, found at its
+    /// end, must hold and its header must be sound, and it is then stamped where the
+    /// format puts it. Only on `metadata_csum` volumes.
+    ExtentBlockChecksumMisplaced { ino: u32, block: u64 },
 }
 
 /// Summary returned by [`audit`]. Empty `anomalies` means the subset
@@ -523,6 +533,7 @@ fn audit_inner(
     for (&ino, &count) in observed.iter() {
         match fs.read_inode_verified(ino) {
             Ok((inode, _)) => {
+                audit_extent_blocks(fs, ino, &inode, on_finding, report);
                 let stored = inode.links_count;
                 if stored == 0 {
                     let a = Anomaly::DanglingEntry {
@@ -659,6 +670,93 @@ fn audit_inner(
     on_progress(FsckPhase::Finalize, 0, 1);
     on_progress(FsckPhase::Finalize, 1, 1);
 
+    Ok(())
+}
+
+/// Report each index and leaf block of `inode` whose checksum is at the block's end
+/// and not after its last entry slot: Linux refuses such a block. A tree that cannot be
+/// walked or a block that cannot be read is not this finding's to say.
+fn audit_extent_blocks(
+    fs: &Filesystem,
+    ino: u32,
+    inode: &crate::inode::Inode,
+    on_finding: &mut dyn FnMut(&Anomaly),
+    report: &mut AuditReport,
+) {
+    if !fs.csum.enabled || !inode.has_extents() {
+        return;
+    }
+    let Ok((_, nodes)) =
+        crate::extent::collect_all_with_nodes(&inode.block, fs.dev.as_ref(), fs.sb.block_size())
+    else {
+        return;
+    };
+    for block in nodes {
+        let Ok(bytes) = fs.read_block(block) else {
+            continue;
+        };
+        if fs.csum.extent_tail_place(ino, inode.generation, &bytes) == ExtentTailPlace::OldPlace {
+            on_finding(&Anomaly::ExtentBlockChecksumMisplaced { ino, block });
+            report.anomalies_count += 1;
+        }
+    }
+}
+
+/// Whether an extent block's header and entries are sound: its magic, its entry count
+/// and capacity as Linux accepts them, its depth, and its entries in order. A repair
+/// that restamps a block takes only one that passes, as e2fsck's would not stamp over
+/// what it means to rebuild.
+fn extent_block_is_sound(block: &[u8], block_size: usize) -> bool {
+    let word = |at: usize| usize::from(u16::from_le_bytes([block[at], block[at + 1]]));
+    if block.len() != block_size || word(0) != usize::from(crate::extent::EXT4_EXT_MAGIC) {
+        return false;
+    }
+    let (entries, max, depth) = (word(2), word(4), word(6));
+    let capacity =
+        (block_size - crate::extent::EXT4_EXT_NODE_SIZE) / crate::extent::EXT4_EXT_NODE_SIZE;
+    if entries > max || max > capacity || max + 2 < capacity || depth > 5 {
+        return false;
+    }
+    let mut last: Option<u32> = None;
+    for i in 0..entries {
+        let at = crate::extent::EXT4_EXT_NODE_SIZE * (1 + i);
+        let logical = u32::from_le_bytes(block[at..at + 4].try_into().unwrap());
+        if last.is_some_and(|before| logical <= before) {
+            return false;
+        }
+        last = Some(logical);
+    }
+    true
+}
+
+/// Repair an `ExtentBlockChecksumMisplaced` finding: the block still belongs to the inode,
+/// still has its checksum at its end, and is sound; it is then stamped where the format
+/// puts it, which clears the old place.
+fn repair_extent_block_checksum(
+    fs: &Filesystem,
+    ino: u32,
+    block: u64,
+    report: &mut AuditReport,
+) -> Result<()> {
+    let (inode, _) = fs.read_inode_verified(ino)?;
+    if !inode.has_extents() {
+        return Ok(());
+    }
+    let (_, nodes) =
+        crate::extent::collect_all_with_nodes(&inode.block, fs.dev.as_ref(), fs.sb.block_size())?;
+    if !nodes.contains(&block) {
+        return Ok(());
+    }
+    let mut buf = BlockBuffer::new(fs.sb.block_size());
+    let bytes = buf.get_mut(fs, block)?;
+    if fs.csum.extent_tail_place(ino, inode.generation, bytes) != ExtentTailPlace::OldPlace
+        || !extent_block_is_sound(bytes, fs.sb.block_size() as usize)
+    {
+        return Ok(());
+    }
+    fs.stamp_extent_tail(ino, inode.generation, bytes)?;
+    fs.commit_block_buffer(buf)?;
+    report.repaired_count += 1;
     Ok(())
 }
 
@@ -1119,6 +1217,13 @@ where
             repair_dir_block_checksum(fs, *dir_ino, *logical_block, *htree, &mut report)?;
         }
     }
+    // Extent blocks next: a tree's nodes are read by every later edit, and each is
+    // stamped only if its checksum holds at the end and the rest of it is sound.
+    for finding in &collected {
+        if let Anomaly::ExtentBlockChecksumMisplaced { ino, block } = finding {
+            repair_extent_block_checksum(fs, *ino, *block, &mut report)?;
+        }
+    }
     let before_dirent_edits = report.repaired_count;
     for finding in &collected {
         match finding {
@@ -1221,6 +1326,7 @@ where
                 )?;
             }
             Anomaly::DirBlockChecksumMismatch { .. }
+            | Anomaly::ExtentBlockChecksumMisplaced { .. }
             | Anomaly::UnreadableDirectory { .. }
             | Anomaly::DuplicateDirentForDirInode { .. }
             | Anomaly::WrongDotDot { .. }

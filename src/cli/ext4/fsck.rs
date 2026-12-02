@@ -369,6 +369,17 @@ fn finding(a: &Anomaly) -> Json {
             ("inode", (*ino).into()),
             ("reason", Json::from(reason.as_str())),
         ],
+        Anomaly::ExtentBlockChecksumMisplaced { ino, block } => vec![
+            ("kind", "extent_block_checksum".into()),
+            ("inode", (*ino).into()),
+            ("block", (*block).into()),
+            (
+                "reason",
+                "the block's checksum is at its end, where Linux does not look for it, and \
+                 Linux refuses this block"
+                    .into(),
+            ),
+        ],
         // The enum is non_exhaustive: a finding this tool does not name
         // yet is still reported, with the library's own description.
         other => vec![

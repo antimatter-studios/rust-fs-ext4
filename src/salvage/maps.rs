@@ -11,7 +11,7 @@
 
 use super::structures::{Fault, InodeRecord};
 use super::{DamageKind, Extent};
-use crate::checksum::Checksummer;
+use crate::checksum::{Checksummer, ExtentTailPlace};
 use crate::inode::Inode;
 use crate::superblock::Superblock;
 use fs_core::BlockRead;
@@ -393,15 +393,25 @@ impl ExtentWalk<'_> {
             return;
         }
         if at.is_some() && self.csum.enabled {
-            let verified = self
+            let detail = match self
                 .csum
-                .verify_extent_tail(self.ino, self.generation, bytes);
-            if !verified {
+                .extent_tail_place(self.ino, self.generation, bytes)
+            {
+                ExtentTailPlace::Right => None,
+                ExtentTailPlace::OldPlace => Some(format!(
+                    "{place}: its checksum is at the block's end, not after its last entry \
+                     slot, where Linux looks for it; Linux refuses this block"
+                )),
+                ExtentTailPlace::Wrong => {
+                    Some(format!("{place}: the extent tail checksum does not match"))
+                }
+            };
+            if let Some(detail) = detail {
                 self.map.faults.push((
                     location,
                     Fault {
                         kind: DamageKind::Checksum,
-                        detail: format!("{place}: the extent tail checksum does not match"),
+                        detail,
                     },
                 ));
             }

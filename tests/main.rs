@@ -128,6 +128,7 @@ mod suites {
     mod extent_deep_insert;
     mod extent_merge_length_limit;
     mod extent_multi_level;
+    mod extent_old_place;
     mod fallocate_crash_safety;
     mod fallocate_keep_size;
     mod fallocate_past_four_extents;

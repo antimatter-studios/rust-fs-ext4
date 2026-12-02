@@ -110,6 +110,23 @@ fn extent_tail_offset(block: &[u8]) -> Option<usize> {
     (tail + 4 <= block.len()).then_some(tail)
 }
 
+/// Where an extent block's checksum was found.
+///
+/// The format puts it right after the block's last entry slot. That is the block's
+/// last four bytes in 1, 4, 16 and 64 KiB blocks, so there is only one place there.
+/// In 2, 8 and 32 KiB blocks it is four bytes earlier, and releases up to v0.8.0
+/// wrote it at the block's end: Linux does not find it there and refuses the block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtentTailPlace {
+    /// Where the format puts it (or checksums are off).
+    Right,
+    /// At the block's end in a 2, 8 or 32 KiB block, where this driver used to put it.
+    /// Reading accepts it; Linux refuses it.
+    OldPlace,
+    /// Nowhere: the block does not match its checksum.
+    Wrong,
+}
+
 /// Per-mount checksum context: the seed and "is it enabled" flag.
 #[derive(Debug, Clone, Copy)]
 pub struct Checksummer {
@@ -346,24 +363,40 @@ impl Checksummer {
     /// ```
     ///
     /// That is the block's last four bytes only where a whole number of
-    /// 12-byte entries fits. In 2, 8 and 32 KiB blocks it is four bytes
-    /// earlier, and releases to v0.8.0 wrote the sum at the block's end
-    /// there, so a block whose sum matches at the end is accepted too: its
-    /// file is not lost, and the next write of the block puts it right.
+    /// 12-byte entries fits (1, 4, 16 and 64 KiB blocks). In 2, 8 and 32 KiB
+    /// blocks it is four bytes earlier, and releases to v0.8.0 wrote the sum at
+    /// the block's end there, so a block of one of those three sizes whose sum
+    /// matches at the end is accepted too: its file is not lost. A write puts
+    /// right only the blocks it rewrites; `fsck.ext4 -y` puts right all of them
+    /// ([`Self::extent_tail_place`] says which are not).
     ///
     /// Different from `verify_dir_entry_tail`, which excludes the full
     /// 12-byte tail entry.
     pub fn verify_extent_tail(&self, ino: u32, generation: u32, block: &[u8]) -> bool {
+        self.extent_tail_place(ino, generation, block) != ExtentTailPlace::Wrong
+    }
+
+    /// [`Self::verify_extent_tail`], saying where the checksum was found: a block
+    /// whose sum is at its end in a 2, 8 or 32 KiB block is [`ExtentTailPlace::OldPlace`],
+    /// which is accepted on reading and is a fault to report, since Linux refuses it.
+    pub fn extent_tail_place(&self, ino: u32, generation: u32, block: &[u8]) -> ExtentTailPlace {
         if !self.enabled {
-            return true;
+            return ExtentTailPlace::Right;
         }
         let Some(tail) = extent_tail_offset(block) else {
-            return false;
+            return ExtentTailPlace::Wrong;
         };
-        [tail, block.len() - 4].iter().any(|&at| {
+        let at = |at: usize| {
             let stored = u32::from_le_bytes(block[at..at + 4].try_into().unwrap());
             self.extent_block_sum(ino, generation, &block[..at]) == stored
-        })
+        };
+        if at(tail) {
+            ExtentTailPlace::Right
+        } else if tail != block.len() - 4 && at(block.len() - 4) {
+            ExtentTailPlace::OldPlace
+        } else {
+            ExtentTailPlace::Wrong
+        }
     }
 
     fn extent_block_sum(&self, ino: u32, generation: u32, covered: &[u8]) -> u32 {
@@ -736,6 +769,45 @@ mod tests {
         // Tampering with body invalidates.
         block[200] ^= 0xFF;
         assert!(!c.verify_extent_tail(42, 0xABCDEF01, &block));
+    }
+
+    #[test]
+    fn the_old_place_of_an_extent_sum_is_told_apart_in_2_8_and_32_kib_blocks_only() {
+        let c = enabled();
+        for (size, old_place) in [
+            (1024, false),
+            (2048, true),
+            (4096, false),
+            (8192, true),
+            (16384, false),
+            (32768, true),
+            (65536, false),
+        ] {
+            let mut block = vec![0u8; size];
+            block[..8].copy_from_slice(&[0x0A, 0xF3, 0, 0, 0, 0, 0, 0]);
+            let slots = (size - 12 - 4) / 12;
+            block[4..6].copy_from_slice(&(slots as u16).to_le_bytes());
+            assert!(c.patch_extent_tail(9, 3, &mut block));
+            assert_eq!(c.extent_tail_place(9, 3, &block), ExtentTailPlace::Right);
+            // The sum where releases to v0.8.0 put it: the block's last four bytes.
+            let tail = 12 + 12 * slots;
+            let at_end = size - 4;
+            let mut old = block.clone();
+            old[tail..].fill(0);
+            let sum = c.extent_block_sum(9, 3, &old[..at_end]);
+            old[at_end..].copy_from_slice(&sum.to_le_bytes());
+            let want = if old_place {
+                ExtentTailPlace::OldPlace
+            } else {
+                // The same place, so the same block.
+                assert_eq!(tail, at_end);
+                ExtentTailPlace::Right
+            };
+            assert_eq!(c.extent_tail_place(9, 3, &old), want, "{size}");
+            assert!(c.verify_extent_tail(9, 3, &old), "{size}");
+            old[100] ^= 1;
+            assert_eq!(c.extent_tail_place(9, 3, &old), ExtentTailPlace::Wrong);
+        }
     }
 
     #[test]

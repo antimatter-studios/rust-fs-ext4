@@ -104,3 +104,79 @@ fn extent_blocks_go_both_ways() {
         std::fs::remove_file(&path).unwrap();
     }
 }
+
+/// A block of e2fsprogs's with its sum put at the block's end, where releases up to
+/// v0.8.0 put it in 2, 8 and 32 KiB blocks: e2fsck refuses it, and what `fsck.ext4 -y`
+/// leaves it accepts.
+#[test]
+fn a_block_in_the_old_place_is_refused_by_e2fsck_and_repaired_by_fsck() {
+    use fs_ext4::fsck::{audit, audit_with_repair, Anomaly};
+    use std::os::unix::fs::FileExt;
+    for (n, bs) in [(100usize, "2048"), (101, "8192")] {
+        let path = volume(n, bs, &[]);
+        let what = format!("{bs}-byte blocks");
+        let (leaf_at, bytes) = {
+            let fs = mount(&path).unwrap();
+            let ino = fs.lookup_at(2, b"f").unwrap();
+            let (inode, _) = fs.read_inode_verified(ino).unwrap();
+            let leaf = u64::from(u32::from_le_bytes(inode.block[16..20].try_into().unwrap()));
+            let size = fs.sb.block_size() as usize;
+            let mut bytes = vec![0; size];
+            let file = std::fs::File::open(&path).unwrap();
+            file.read_exact_at(&mut bytes, leaf * size as u64).unwrap();
+            let slots = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
+            bytes[12 + 12 * slots..].fill(0);
+            let sum = [
+                &ino.to_le_bytes()[..],
+                &inode.generation.to_le_bytes(),
+                &bytes[..size - 4],
+            ]
+            .iter()
+            .fold(fs.csum.seed, |c, part| {
+                fs_ext4::checksum::linux_crc32c(c, part)
+            });
+            bytes[size - 4..].copy_from_slice(&sum.to_le_bytes());
+            (leaf * size as u64, bytes)
+        };
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .write_all_at(&bytes, leaf_at)
+            .unwrap();
+
+        // e2fsck refuses it; this driver reads it and says so.
+        let refused = fs_ext4_test_support::oracle("e2fsck")
+            .args(["-fn", &path])
+            .output();
+        assert!(
+            !refused.status.success(),
+            "{what}: e2fsck accepted the block"
+        );
+        let fs = mount(&path).unwrap();
+        let report = audit(&fs, 1000, 1000).unwrap();
+        assert!(
+            report
+                .anomalies
+                .iter()
+                .any(|a| matches!(a, Anomaly::ExtentBlockChecksumMisplaced { .. })),
+            "{what}: {:?}",
+            report.anomalies
+        );
+
+        // Repaired: e2fsck is clean, and the file reads.
+        let report = audit_with_repair(&fs, 1000, 1000, |_, _, _| {}, |_| {}, true).unwrap();
+        assert!(report.repaired_count >= 1, "{what}");
+        assert!(
+            !report
+                .anomalies
+                .iter()
+                .any(|a| matches!(a, Anomaly::ExtentBlockChecksumMisplaced { .. })),
+            "{what}: {:?}",
+            report.anomalies
+        );
+        drop(fs);
+        fs_ext4_test_support::assert_e2fsck_clean(&path, &what);
+        std::fs::remove_file(&path).unwrap();
+    }
+}
