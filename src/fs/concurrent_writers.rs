@@ -58,6 +58,10 @@ enum Case {
     LargeFile,
 }
 
+// Coordinate the library's race scenarios so two test workers cannot
+// each start their own group of actors at the same time.
+pub(super) static RACE_ACTORS: Mutex<()> = Mutex::new(());
+
 const WAIT: Duration = Duration::from_secs(20);
 const CONTENT: &[u8] = b"readers remain available";
 
@@ -100,6 +104,9 @@ where
     First: Send,
     Second: Send,
 {
+    let _actors = RACE_ACTORS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let (parked_tx, parked_rx) = mpsc::channel();
     let (resume_tx, resume_rx) = mpsc::channel();
     let (second_tx, second_rx) = mpsc::channel();

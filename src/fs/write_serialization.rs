@@ -1,4 +1,4 @@
-use super::concurrent_writers::{formatted, interleave, Event};
+use super::concurrent_writers::{formatted, interleave, Event, RACE_ACTORS};
 use super::*;
 use crate::features::FsFlavor;
 use std::sync::mpsc;
@@ -31,6 +31,9 @@ fn a_panicking_writer_poison_stops_writes_and_keeps_the_volume_unclean() {
 
 #[test]
 fn a_write_lock_does_not_serialize_unrelated_mounts() {
+    let _actors = RACE_ACTORS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let first = Filesystem::mount(formatted(FsFlavor::Ext4, false)).unwrap();
     let second = Filesystem::mount(formatted(FsFlavor::Ext3, false)).unwrap();
     let held = first.lock_write().unwrap();
