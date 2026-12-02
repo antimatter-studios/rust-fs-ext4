@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Leaving a suite out of the last tier of `chore test` loses it unless another
 # tier runs it. The `rest` selection must skip exactly the suites that the
-# oracle, kernel and lwext4 tiers select, each once; it must name no target, so
+# oracle, kernel (both parts) and lwext4 tiers select, each once; it must name no target, so
 # that cargo runs them all; and test:native must run those three tiers.
 set -uo pipefail
 
@@ -13,11 +13,11 @@ skipped() { targets "$1" | sed -n 's/^suites::\(.*\)::$/\1/p' | sort; }
 suites="$(sed -n 's/^    mod \([a-z0-9_]*\);$/\1/p' "$REPO/tests/main.rs" | sort)"
 [ -n "$suites" ] || fail "tests/main.rs registers no suite"
 elsewhere=""
-for tier in oracle kernel lwext4; do
+for tier in oracle kernel kernel-saves lwext4; do
     ran="$(comm -23 <(printf '%s\n' "$suites") <(skipped "$tier"))"
     [ -n "$ran" ] || fail "the $tier tier selects no suite"
     elsewhere="$elsewhere$ran"$'\n'
-    grep -A40 '^  test:native:' "$REPO/chores.yml" | grep -qE "^ +- task: test:$tier\$" ||
+    grep -A40 '^  test:native:' "$REPO/chores.yml" | grep -qE "^ +- task: test:${tier%-saves}\$" ||
         fail "test:native does not run test:$tier, whose suites the rest leaves out"
 done
 elsewhere="$(printf '%s' "$elsewhere" | sort)"

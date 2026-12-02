@@ -577,7 +577,8 @@ tasks:
     cmds:
       - scripts/tools.sh --check
       # No wait for the disk at the end of a flush (tests/disk_wait): the tools read
-      # what the host holds, written out or not. The kernel and lwext4 tiers wait.
+      # what the host holds, written out or not. Kernel tests that save in the guest, and
+      # the lwext4 tier, wait.
       - 'FS_EXT4_TEST_SKIP_DISK_WAIT=1 ../rust-fs-core/scripts/tier.sh test:oracle oracle 3800 295000 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh oracle) --show-output'
       - 'bash ../rust-fs-core/scripts/test-floor.sh oracle 140'
 
@@ -613,7 +614,13 @@ tasks:
     # passing, which is 84082 bytes at the CI checkout's shorter path. 96000
     # is about 14% above that, replacing 86000.
     cmds:
-      - '../rust-fs-core/scripts/tier.sh test:kernel kernel 1180 96000 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh kernel) --show-output'
+      # TWO PARTS. A test whose script saves inside the guest waits for the host's
+      # disk too. The others do not (tests/disk_wait): the guest reads what the host
+      # holds, written out or not. Budgets and floors from run 46960860326's
+      # kernel.log, split by suite: 33 tests in about 317 lines / 31,900 bytes, and
+      # 55 in about 530 / 51,300. Each budget is about 15% above its part.
+      - 'FS_EXT4_TEST_SKIP_DISK_WAIT=1 ../rust-fs-core/scripts/tier.sh test:kernel kernel 365 36700 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh kernel) --show-output'
+      - '../rust-fs-core/scripts/tier.sh "test:kernel (saves in the guest)" kernel-saves 610 59000 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh kernel-saves) --show-output'
       # 27 executed in the merge queue on 2026-10-17 (run 38991557768);
       # cli_ls_recursive_kernel.rs adds one, cli_rm_kernel.rs two,
       # cli_mv_kernel.rs two, cli_ln_kernel.rs two, cli_mkdir_kernel.rs
@@ -630,7 +637,8 @@ tasks:
       # cli_export_tree_kernel.rs adds one single-file --preserve refusal case (#577).
       # cli_import_tree_kernel.rs adds two recursive import cases (#550).
       # cli_import_preserve_kernel.rs adds two --preserve=times,links cases (#526).
-      - 'bash ../rust-fs-core/scripts/test-floor.sh kernel 63'
+      - 'bash ../rust-fs-core/scripts/test-floor.sh kernel 31'
+      - 'bash ../rust-fs-core/scripts/test-floor.sh kernel-saves 52'
 
   test:lwext4:
     desc: 'CROSS-VALIDATION: lwext4 — a third implementation, built in the guest — reads what we wrote, and we read what it wrote'
