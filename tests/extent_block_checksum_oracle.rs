@@ -148,10 +148,11 @@ fn a_block_in_the_old_place_is_refused_by_e2fsck_and_repaired_by_fsck() {
         // e2fsck refuses it; this driver reads it and says so.
         let refused = fs_ext4_test_support::oracle("e2fsck")
             .args(["-fn", &path])
-            .output();
+            .judged()
+            .findings(&what);
         assert!(
-            !refused.status.success(),
-            "{what}: e2fsck accepted the block"
+            refused.to_lowercase().contains("checksum"),
+            "{what}: e2fsck's findings are not about the checksum: {refused}"
         );
         let fs = mount(&path).unwrap();
         let report = audit(&fs, 1000, 1000).unwrap();
