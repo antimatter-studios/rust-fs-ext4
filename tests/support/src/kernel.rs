@@ -44,7 +44,7 @@ use crate::oracle::{guest_quote, guest_shell, repo, session, Run};
 /// the image behind the test's back.
 #[track_caller]
 fn guest_kernel_read(image: &str, script: &str) -> Output {
-    run(image, script, false)
+    run(image, script, Mount::ReadOnly)
 }
 
 /// Mount `image` read-write in the guest, run `script`, and bring the
@@ -53,7 +53,35 @@ fn guest_kernel_read(image: &str, script: &str) -> Output {
 /// The reverse direction: the kernel writes, this crate reads.
 #[track_caller]
 pub fn guest_kernel_write(image: &str, script: &str) -> Output {
-    run(image, script, true)
+    run(image, script, Mount::ReadWrite)
+}
+
+/// Run a small write workload and capture the backing image after a log-only
+/// shutdown, before unmount. The script must leave its writes in the running
+/// transaction by avoiding operations that force a commit.
+#[track_caller]
+pub fn guest_kernel_capture_crash(image: &str, crash: &str, script: &str) -> Output {
+    assert_guest_image_path(crash);
+    run(image, script, Mount::CaptureCrash(crash))
+}
+
+#[derive(Clone, Copy)]
+enum Mount<'a> {
+    ReadOnly,
+    ReadWrite,
+    CaptureCrash(&'a str),
+}
+
+impl Mount<'_> {
+    fn options(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "ro",
+            Self::ReadWrite => "rw",
+            // Journal the payload as well as the metadata. The workload fits
+            // in one transaction, which shutdown commits before the timer.
+            Self::CaptureCrash(_) => "rw,data=journal,commit=3600",
+        }
+    }
 }
 
 /// [`guest_kernel_write`] for a test whose answer may be that the kernel
@@ -67,32 +95,27 @@ pub fn guest_kernel_write(image: &str, script: &str) -> Output {
 /// expected refusal out of the panic hook's output.
 #[track_caller]
 pub fn guest_kernel_try_write(image: &str, script: &str) -> Result<Output, String> {
-    try_run(image, script, true)
+    try_run(image, script, Mount::ReadWrite)
 }
 
 #[track_caller]
-fn run(image: &str, script: &str, writable: bool) -> Output {
-    match try_run(image, script, writable) {
+fn run(image: &str, script: &str, mount: Mount<'_>) -> Output {
+    match try_run(image, script, mount) {
         Ok(out) => out,
         Err(stopped) => panic!("{stopped}"),
     }
 }
 
 #[track_caller]
-fn try_run(image: &str, script: &str, writable: bool) -> Result<Output, String> {
+fn try_run(image: &str, script: &str, mount: Mount<'_>) -> Result<Output, String> {
     session();
-    assert!(
-        std::path::Path::new(image).starts_with(repo()),
-        "the kernel oracle was given {image}, which is outside {}. The guest sees this \
-         repository and nothing else of the host.",
-        repo().display()
-    );
+    assert_guest_image_path(image);
 
     let run = Run::new();
-    let guest = guest_script(image, script, writable, &run);
+    let guest = guest_script(image, script, mount, &run);
     let out = guest_shell(&guest)
         .unwrap_or_else(|error| panic!("cannot run the kernel oracle in the guest: {error}"));
-    let options = if writable { "rw" } else { "ro" };
+    let options = mount.options();
     let Some(code) = run.code() else {
         println!(
             "[kernel vm] mount -o {options} {image} -> stopped (harness exited {:?})",
@@ -115,20 +138,45 @@ fn try_run(image: &str, script: &str, writable: bool) -> Result<Output, String> 
     })
 }
 
-/// The guest side: copy in, mount, run, unmount, copy back.
+#[track_caller]
+fn assert_guest_image_path(image: &str) {
+    assert!(
+        std::path::Path::new(image).starts_with(repo()),
+        "the kernel oracle was given {image}, which is outside {}. The guest sees this \
+         repository and nothing else of the host.",
+        repo().display()
+    );
+}
+
+/// The guest side: copy in, mount, run, capture if requested, then unmount.
 ///
 /// Every step is checked, and the unmount happens on every path — a
 /// loop device left attached to an image the next test rewrites is a
 /// failure that lands somewhere else entirely. That includes a call
 /// ended by a signal: `tests/kernel_oracle_stopped.rs` holds it to
 /// leaving no mount, loop device or work directory behind.
-fn guest_script(image: &str, script: &str, writable: bool, run: &Run) -> String {
-    let options = if writable { "rw" } else { "ro" };
-    let losetup = if writable { "" } else { "--read-only" };
-    let copy_back = if writable {
-        "cp --sparse=always \"$work/image\" $IMG"
-    } else {
-        "true"
+fn guest_script(image: &str, script: &str, mount: Mount<'_>, run: &Run) -> String {
+    let options = mount.options();
+    let losetup = match mount {
+        Mount::ReadOnly => "--read-only",
+        _ => "",
+    };
+    let copy_back = match mount {
+        Mount::ReadWrite => r#"cp --sparse=always "$work/image" "$IMG""#,
+        _ => "true",
+    };
+    let (prepare_capture, capture) = match mount {
+        Mount::CaptureCrash(crash) => (
+            SHUTDOWN_HELPER,
+            format!(
+                r#"if [ "$status" = 0 ]; then
+    "$work/shutdown" "$mnt"
+    cp --sparse=always "$work/image" {}
+fi"#,
+                guest_quote(crash)
+            ),
+        ),
+        _ => ("", String::new()),
     };
     format!(
         r#"set -euo pipefail
@@ -171,6 +219,7 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 work="$(mktemp -d /var/tmp/fs-ext4-kernel.XXXXXX)"
+{prepare_capture}
 mkdir -p "$work/mnt"
 cp --sparse=always "$IMG" "$work/image"
 loop="$(losetup --find --show {losetup} "$work/image")"
@@ -188,8 +237,9 @@ script=$!
 set +m
 wait "$script" || status=$?
 script=""
-# Unmounted BEFORE the copy back: the kernel writes on umount, and an
-# image copied while mounted is one no test can reason about.
+{capture}
+# Normal writable images are copied back only after clean unmount. Crash
+# captures above are copied after shutdown, before unmount can change them.
 umount "$mnt"
 mnt=""
 losetup -d "$loop"
@@ -209,6 +259,41 @@ trap - EXIT"#,
         status = guest_quote(&run.status.to_string_lossy()),
     )
 }
+
+// Build before mounting so compiler I/O stays outside the capture.
+const SHUTDOWN_HELPER: &str = r#"
+gcc -Wall -Wextra -Werror -x c -o "$work/shutdown" - <<'EOF'
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+// Debian 12's userspace headers do not expose ext4's shutdown ioctl.
+#define EXT4_IOC_SHUTDOWN _IOR('X', 125, uint32_t)
+#define EXT4_GOING_FLAGS_LOGFLUSH 1
+
+int main(int argc, char **argv)
+{
+    if (argc != 2)
+        return 2;
+
+    int fd = open(argv[1], O_RDONLY | O_DIRECTORY);
+    if (fd < 0) {
+        perror("open crash-test mount");
+        return 1;
+    }
+
+    uint32_t flags = EXT4_GOING_FLAGS_LOGFLUSH;
+    if (ioctl(fd, EXT4_IOC_SHUTDOWN, &flags) < 0) {
+        perror("filesystem shutdown with log flush");
+        close(fd);
+        return 1;
+    }
+    return close(fd) < 0;
+}
+EOF
+"#;
 
 /// Who a signal to a kernel oracle call reaches.
 #[derive(Clone, Copy, Debug)]
@@ -248,7 +333,12 @@ pub fn guest_kernel_stopped(image: &str, signal: &str, who: Stopped) -> String {
     let run = Run::new();
     // The script names its mount, then waits in it: `sleep` holds the
     // mount busy for as long as it runs.
-    let call = guest_script(image, r#"cd "$MNT"; echo "$MNT"; sleep 600"#, false, &run);
+    let call = guest_script(
+        image,
+        r#"cd "$MNT"; echo "$MNT"; sleep 600"#,
+        Mount::ReadOnly,
+        &run,
+    );
     let target = match who {
         Stopped::Group => "-$call",
         Stopped::ShellAlone => "$call",

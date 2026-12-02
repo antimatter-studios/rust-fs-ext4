@@ -13,11 +13,9 @@
 //! inode (#41).
 //!
 //! The volume is `mkfs.ext4`'s and the log is the kernel's. In the harness VM
-//! the kernel writes a tree and fsyncs every file and directory. An fsync
-//! commits the log and writes the file's data, but leaves the metadata the
-//! log describes in the kernel's cache rather than at its home location. The
-//! loop device's backing file is copied at that moment, while still mounted:
-//! the bytes a power cut would have left. That copy is the volume under test.
+//! the kernel journals a tree and its file data in a single transaction.
+//! A log-only shutdown commits that transaction and stops the filesystem.
+//! The loop backing file is copied after shutdown, before unmount.
 //!
 //! `e2fsck -fn` then judges the result, and the kernel, mounting it, must
 //! read back both its own tree and the entries this crate added.
@@ -26,7 +24,7 @@ use fs_ext4::bgd::BgdFlags;
 use fs_ext4::block_io::FileDevice;
 use fs_ext4::fs::Filesystem;
 use fs_ext4::Error;
-use fs_ext4_test_support::{guest_quote, sha256_hex};
+use fs_ext4_test_support::{guest_kernel_capture_crash, sha256_hex};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -87,10 +85,6 @@ fn format(image: &str) {
 fn crash_image(image: &str, crash: &str) {
     let script = format!(
         r#"
-# Write back everything already dirty in the guest first. Writeback that
-# starts for someone else's pages while this tree is in the cache takes the
-# tree's metadata home with it, and the copy below is no crash image.
-sync
 cd "$MNT"
 for dir in {dirs}; do
     mkdir "$dir"
@@ -98,18 +92,12 @@ for dir in {dirs}; do
         head -c $((n * {unit})) /dev/zero | tr '\0' "$n" > "$dir/file$n"
     done
 done
-# fsync, not sync: syncfs would also write the metadata home.
-sync {dirs_glob} {dirs} .
-back="$(losetup --noheadings --output BACK-FILE "$(findmnt --noheadings --output SOURCE "$MNT")")"
-cp --sparse=always "$back" {crash}
 "#,
         dirs = KERNEL_DIRS.join(" "),
-        dirs_glob = KERNEL_DIRS.map(|d| format!("{d}/*")).join(" "),
         files = FILES_PER_DIR,
         unit = FILE_UNIT,
-        crash = guest_quote(crash),
     );
-    let out = fs_ext4_test_support::guest_kernel_write(image, &script);
+    let out = guest_kernel_capture_crash(image, crash, &script);
     assert!(
         out.status.success(),
         "the kernel could not write the tree ({:?}):\n{}{}",
@@ -119,52 +107,31 @@ cp --sparse=always "$back" {crash}
     );
 }
 
-/// How many crash images to make before giving up. The kernel may write the
-/// tree home on its own while the guest's script runs, more likely on a slow
-/// disk, and a copy taken after that does not show an unreplayed log.
-const CRASH_IMAGE_ATTEMPTS: u32 = 3;
-
-/// Make a crash image and mount it lazily. The premise of the test is that the
-/// kernel's log is committed and its tree is not yet at home, so only a replay
-/// can bring it back. An image without that premise is made again, and the
-/// last attempt must have it.
-///
-/// A lazy mount writes nothing. An image that changed was changed by this crate, not
-/// made too late by the kernel, so the test fails there and does not try again.
+/// The kernel log must be dirty and replay must be the only way to see the
+/// tree. The lazy mount itself must leave every byte of the image alone.
 fn mount_unreplayed(image: &str, crash: &str) -> (Filesystem, fs_ext4::jbd2::JournalSuperblock) {
-    for attempt in 1.. {
-        format(image);
-        crash_image(image, crash);
-        let sum = || fs_ext4_test_support::sha256_file(crash).expect("checksum the crash image");
-        let made = sum();
-        let fs = Filesystem::mount_lazy(Arc::new(FileDevice::open_rw(crash).unwrap()))
-            .expect("lazy read-write mount");
-        let log = fs_ext4::jbd2::read_superblock(&fs)
-            .unwrap()
-            .expect("the volume has a journal");
-        let home = resolve(&fs, "/alpha").is_ok();
-        let clean = log.is_clean();
-        let unchanged = || assert_eq!(sum(), made, "the lazy mount changed the image");
-        if !clean && !home {
-            unchanged();
-            eprintln!("crash image {attempt} of {CRASH_IMAGE_ATTEMPTS} has the unreplayed log");
-            return (fs, log);
+    format(image);
+    crash_image(image, crash);
+    let sum = || fs_ext4_test_support::sha256_file(crash).expect("checksum the crash image");
+    let made = sum();
+    let fs = Filesystem::mount_lazy(Arc::new(FileDevice::open_rw(crash).unwrap()))
+        .expect("lazy read-write mount");
+    let log = fs_ext4::jbd2::read_superblock(&fs)
+        .unwrap()
+        .expect("the volume has a journal");
+    assert_eq!(sum(), made, "the lazy mount changed the image");
+    assert!(
+        !log.is_clean(),
+        "the kernel's log was already checkpointed when the copy was taken"
+    );
+    for dir in KERNEL_DIRS {
+        match resolve(&fs, &format!("/{dir}")) {
+            Err(Error::NotFound) => {}
+            Ok(_) => panic!("the kernel's /{dir} is already at its home location"),
+            Err(err) => panic!("could not check for the kernel's /{dir} before replay: {err}"),
         }
-        drop(fs);
-        unchanged();
-        let problem = if clean {
-            "the kernel's log was already checkpointed when the copy was taken"
-        } else {
-            "the kernel's tree is already at its home location, so replay proves nothing"
-        };
-        assert!(
-            attempt < CRASH_IMAGE_ATTEMPTS,
-            "{problem} (attempt {attempt} of {CRASH_IMAGE_ATTEMPTS})"
-        );
-        eprintln!("crash image {attempt} of {CRASH_IMAGE_ATTEMPTS} made again: {problem}");
-        std::fs::remove_file(crash).expect("remove the unusable crash image");
     }
-    unreachable!("the last attempt returns or panics")
+    (fs, log)
 }
 
 #[test]
