@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Two tiers may skip the wait for the disk (tests/disk_wait). What ships may not:
+# Four tiers may skip the wait for the disk (tests/disk_wait). What ships may not:
 # nothing outside tests/ and the tier commands may know the setting, and the
 # kernel and lwext4 tiers, whose tests sync inside the guest, must not set it.
 set -uo pipefail
@@ -15,5 +15,5 @@ found="$(grep -rlE "$SKIP|fn f(data)?sync\\(" src include Cargo.toml scripts .gi
 owner="$(grep -rlE 'fn f(data)?sync\(' tests --include='*.rs')"
 [ "$owner" = tests/disk_wait/mod.rs ] || fail "fsync is replaced in '$owner', not tests/disk_wait/mod.rs alone"
 asks="$(grep -F "$SKIP=" chores.yml | sed -E 's/.*test-targets\.sh ([a-z0-9]+)\).*/\1/' | sort | tr '\n' ' ')"
-[ "$asks" = "oracle rest " ] || fail "the tiers that skip the wait are '$asks', not oracle and rest"
-echo "PASS  only two test tiers can skip the wait for the disk, and nothing that ships can"
+[ "$asks" = "images oracle rest unit " ] || fail "the tiers that skip the wait are '$asks', not images, oracle, rest and unit"
+echo "PASS  only four test tiers can skip the wait for the disk, and nothing that ships can"

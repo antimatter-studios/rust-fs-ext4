@@ -509,7 +509,7 @@ tasks:
     # rather than listed here. CI runs this job with no fixtures present,
     # which is what proves the split.
     cmds:
-      - 'EXPECT_OVERFLOW_CHECKS=1 ../rust-fs-core/scripts/tier.sh test:unit unit 1390 81000 -- scripts/test.sh --locked $(scripts/test-targets.sh unit)'
+      - 'FS_EXT4_TEST_SKIP_DISK_WAIT=1 EXPECT_OVERFLOW_CHECKS=1 ../rust-fs-core/scripts/tier.sh test:unit unit 1390 81000 -- scripts/test.sh --locked $(scripts/test-targets.sh unit)'
       # #536 and #538 each add one boundary/error-mapping regression in inode_api.rs.
       # #559 adds one trailing-slash lookup regression in inode_api.rs.
       - 'bash ../rust-fs-core/scripts/test-floor.sh unit 443'
@@ -554,7 +554,7 @@ tasks:
     # rather than skipped inside the tests, so what does not run there is
     # visible in the workflow rather than hidden in a green log.
     cmds:
-      - '../rust-fs-core/scripts/tier.sh test:images images 1400 60000 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh images)'
+      - 'FS_EXT4_TEST_SKIP_DISK_WAIT=1 ../rust-fs-core/scripts/tier.sh test:images images 1400 60000 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh images)'
       - 'bash ../rust-fs-core/scripts/test-floor.sh images 450'
 
   test:oracle:
