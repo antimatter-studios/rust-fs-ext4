@@ -393,17 +393,9 @@ impl ExtentWalk<'_> {
             return;
         }
         if at.is_some() && self.csum.enabled {
-            // The tail follows the last entry slot (`eh_max`); on a block
-            // size that is not a whole number of entries that is short of
-            // the block's end, where this crate's writer has put it, so
-            // either place is taken.
-            let after_slots = EXTENT_ENTRY + EXTENT_ENTRY * max.min(fits) + 4;
-            let verified = [after_slots, bytes.len()].iter().any(|&end| {
-                end <= bytes.len()
-                    && self
-                        .csum
-                        .verify_extent_tail(self.ino, self.generation, &bytes[..end])
-            });
+            let verified = self
+                .csum
+                .verify_extent_tail(self.ino, self.generation, bytes);
             if !verified {
                 self.map.faults.push((
                     location,

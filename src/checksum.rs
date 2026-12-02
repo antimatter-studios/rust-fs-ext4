@@ -101,6 +101,15 @@ pub fn group_desc_csum(
     Some(c)
 }
 
+/// Where an extent block's `ext4_extent_tail` is: after the header and the
+/// `eh_max` entry slots. `None` when those and the sum do not fit the block.
+fn extent_tail_offset(block: &[u8]) -> Option<usize> {
+    const NODE: usize = crate::extent::EXT4_EXT_NODE_SIZE;
+    let slots = usize::from(u16::from_le_bytes(block.get(4..6)?.try_into().ok()?));
+    let tail = NODE + NODE * slots;
+    (tail + 4 <= block.len()).then_some(tail)
+}
+
 /// Per-mount checksum context: the seed and "is it enabled" flag.
 #[derive(Debug, Clone, Copy)]
 pub struct Checksummer {
@@ -328,14 +337,19 @@ impl Checksummer {
     /// Verify an extent-block tail checksum.
     ///
     /// Extent index/leaf blocks (those read off-inode when the tree has
-    /// internal nodes) end in a 4-byte `struct ext4_extent_tail
-    /// { u32 et_checksum; }`. Per the "Extents" row of the format
-    /// documentation's checksum table the CRC covers **`block[0..len-4]`**
-    /// — only the trailing `et_checksum` field is excluded:
+    /// internal nodes) carry a 4-byte `struct ext4_extent_tail
+    /// { u32 et_checksum; }` right after their last entry slot (`eh_max`),
+    /// and the CRC covers every byte before it:
     ///
     /// ```text
-    ///   crc32c(seed, ino_le) → crc32c(., gen_le) → crc32c(., block[..len-4])
+    ///   crc32c(seed, ino_le) → crc32c(., gen_le) → crc32c(., block[..tail])
     /// ```
+    ///
+    /// That is the block's last four bytes only where a whole number of
+    /// 12-byte entries fits. In 2, 8 and 32 KiB blocks it is four bytes
+    /// earlier, and releases to v0.8.0 wrote the sum at the block's end
+    /// there, so a block whose sum matches at the end is accepted too: its
+    /// file is not lost, and the next write of the block puts it right.
     ///
     /// Different from `verify_dir_entry_tail`, which excludes the full
     /// 12-byte tail entry.
@@ -343,16 +357,19 @@ impl Checksummer {
         if !self.enabled {
             return true;
         }
-        if block.len() < 4 {
+        let Some(tail) = extent_tail_offset(block) else {
             return false;
-        }
-        let end = block.len();
-        let stored = u32::from_le_bytes(block[end - 4..end].try_into().unwrap());
+        };
+        [tail, block.len() - 4].iter().any(|&at| {
+            let stored = u32::from_le_bytes(block[at..at + 4].try_into().unwrap());
+            self.extent_block_sum(ino, generation, &block[..at]) == stored
+        })
+    }
 
-        let mut c = linux_crc32c(self.seed, &ino.to_le_bytes());
-        c = linux_crc32c(c, &generation.to_le_bytes());
-        c = linux_crc32c(c, &block[..end - 4]);
-        c == stored
+    fn extent_block_sum(&self, ino: u32, generation: u32, covered: &[u8]) -> u32 {
+        let c = linux_crc32c(self.seed, &ino.to_le_bytes());
+        let c = linux_crc32c(c, &generation.to_le_bytes());
+        linux_crc32c(c, covered)
     }
 
     /// Verify a parsed inode's checksum.
@@ -391,19 +408,20 @@ impl Checksummer {
         }
     }
 
-    /// Write the `ext4_extent_tail.et_checksum` u32 at the end of a freshly-
-    /// built extent index/leaf block. Mirrors `verify_extent_tail`: the CRC
-    /// covers `block[..len-4]`, chained seed → ino → generation → body.
-    /// No-op when checksums are disabled; returns true when it patched.
+    /// Write the `ext4_extent_tail.et_checksum` u32 after the last entry slot
+    /// of a built extent index/leaf block, and zero what follows it. Mirrors
+    /// `verify_extent_tail`. No-op when checksums are disabled or the block
+    /// has no room for the slots it claims; returns true when it patched.
     pub fn patch_extent_tail(&self, ino: u32, generation: u32, block: &mut [u8]) -> bool {
-        if !self.enabled || block.len() < 4 {
+        if !self.enabled {
             return false;
         }
-        let end = block.len();
-        let mut c = linux_crc32c(self.seed, &ino.to_le_bytes());
-        c = linux_crc32c(c, &generation.to_le_bytes());
-        c = linux_crc32c(c, &block[..end - 4]);
-        block[end - 4..end].copy_from_slice(&c.to_le_bytes());
+        let Some(tail) = extent_tail_offset(block) else {
+            return false;
+        };
+        let sum = self.extent_block_sum(ino, generation, &block[..tail]);
+        block[tail..].fill(0);
+        block[tail..tail + 4].copy_from_slice(&sum.to_le_bytes());
         true
     }
 
@@ -692,7 +710,7 @@ mod tests {
             enabled: true,
         };
         let mut block = vec![0u8; 1024];
-        block[0..12].copy_from_slice(&[0x0A, 0xF3, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
+        block[0..12].copy_from_slice(&[0x0A, 0xF3, 1, 0, 84, 0, 0, 0, 0, 0, 0, 0]);
         block[500] = 0xAB;
         let end = block.len();
         let mut expected = linux_crc32c(c.seed, &7u32.to_le_bytes());
