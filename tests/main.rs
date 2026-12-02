@@ -4,6 +4,11 @@
 
 mod cli_support;
 mod direct_commit;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod disk_wait;
 mod sparse_device;
 mod strict_sector;
 mod unreadable_dir;
