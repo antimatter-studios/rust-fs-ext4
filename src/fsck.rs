@@ -211,6 +211,11 @@ pub struct AuditReport {
     /// (each commit is its own journal transaction so a crash mid-pass
     /// can't compound the damage).
     pub repaired_count: u64,
+    /// Extent blocks a repair pass left alone because it could not repair them: the
+    /// inode, `(ino, block, reason)`. The pass goes on to the rest, and the block is
+    /// still reported by the re-scan. Empty unless [`audit_with_repair`] ran with
+    /// `repair = true`.
+    pub repair_skipped: Vec<(u32, u64, String)>,
 }
 
 impl AuditReport {
@@ -703,21 +708,29 @@ fn audit_extent_blocks(
 }
 
 /// Whether an extent block's header and entries are sound: its magic, its entry count
-/// and capacity as Linux accepts them, its depth, and its entries in order. A repair
-/// that restamps a block takes only one that passes, as e2fsck's would not stamp over
-/// what it means to rebuild.
-fn extent_block_is_sound(block: &[u8], block_size: usize) -> bool {
+/// and capacity as Linux accepts them, its depth against what its parent says (`depth`:
+/// 0 for a leaf), and its entries in order and not overlapping. A repair that restamps a
+/// block takes only one that passes, as e2fsck's would not stamp over what it means to
+/// rebuild.
+fn extent_block_is_sound(block: &[u8], block_size: usize, depth: u16) -> bool {
     let word = |at: usize| usize::from(u16::from_le_bytes([block[at], block[at + 1]]));
     if block.len() != block_size || word(0) != usize::from(crate::extent::EXT4_EXT_MAGIC) {
         return false;
     }
-    let (entries, max, depth) = (word(2), word(4), word(6));
+    let (entries, max, own_depth) = (word(2), word(4), word(6));
     let capacity =
         (block_size - crate::extent::EXT4_EXT_NODE_SIZE) / crate::extent::EXT4_EXT_NODE_SIZE;
-    if entries > max || max > capacity || max + 2 < capacity || depth > 5 {
+    if entries > max
+        || max > capacity
+        || max + 2 < capacity
+        || own_depth > 5
+        || own_depth != usize::from(depth)
+    {
         return false;
     }
     let mut last: Option<u32> = None;
+    // Where the entry before a leaf's own ends: the next must start at or after it.
+    let mut end: u64 = 0;
     for i in 0..entries {
         let at = crate::extent::EXT4_EXT_NODE_SIZE * (1 + i);
         let logical = u32::from_le_bytes(block[at..at + 4].try_into().unwrap());
@@ -725,8 +738,78 @@ fn extent_block_is_sound(block: &[u8], block_size: usize) -> bool {
             return false;
         }
         last = Some(logical);
+        if depth == 0 {
+            let raw = u32::from(u16::from_le_bytes([block[at + 4], block[at + 5]]));
+            // 32768 and over is an uninitialised extent of the length past it.
+            let length = if raw > 32768 { raw - 32768 } else { raw };
+            if length == 0 || u64::from(logical) < end {
+                return false;
+            }
+            end = u64::from(logical) + u64::from(length);
+        }
     }
     true
+}
+
+/// Every index and leaf block below `inode`'s root, with the depth its parent says it
+/// has (0 for a leaf). Each is read once. An error is any block that cannot be read or
+/// whose header cannot be followed.
+fn extent_nodes_with_depth(fs: &Filesystem, inode: &Inode) -> Result<Vec<(u64, u16)>> {
+    let root_depth = u16::from_le_bytes([inode.block[6], inode.block[7]]);
+    let bs = fs.sb.block_size() as usize;
+    let mut found: Vec<(u64, u16)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let children = |node: &[u8]| -> Vec<u64> {
+        let entries = usize::from(u16::from_le_bytes([node[2], node[3]]))
+            .min(node.len() / crate::extent::EXT4_EXT_NODE_SIZE - 1);
+        (0..entries)
+            .map(|i| {
+                let at = crate::extent::EXT4_EXT_NODE_SIZE * (1 + i);
+                u64::from(u32::from_le_bytes(node[at + 4..at + 8].try_into().unwrap()))
+                    | (u64::from(u16::from_le_bytes([node[at + 8], node[at + 9]])) << 32)
+            })
+            .collect()
+    };
+    if root_depth == 0 {
+        return Ok(found);
+    }
+    let mut stack: Vec<(u64, u16)> = children(&inode.block)
+        .into_iter()
+        .map(|b| (b, root_depth - 1))
+        .collect();
+    while let Some((block, depth)) = stack.pop() {
+        if !seen.insert(block) {
+            continue;
+        }
+        found.push((block, depth));
+        if depth > 0 {
+            let bytes = fs.read_block(block)?;
+            if bytes.len() != bs {
+                return Err(Error::Corrupt("extent block has the wrong length"));
+            }
+            stack.extend(children(&bytes).into_iter().map(|b| (b, depth - 1)));
+        }
+    }
+    Ok(found)
+}
+
+/// Run `repair` on every `ExtentBlockChecksumMisplaced` finding. One that cannot be
+/// repaired because its file cannot be read or written does not stop the rest: it is
+/// skipped, named in `report.repair_skipped`, and still found by the re-scan.
+fn repair_extent_findings(
+    findings: &[Anomaly],
+    report: &mut AuditReport,
+    mut repair: impl FnMut(u32, u64, &mut AuditReport) -> Result<()>,
+) {
+    for finding in findings {
+        if let Anomaly::ExtentBlockChecksumMisplaced { ino, block } = finding {
+            if let Err(error) = repair(*ino, *block, report) {
+                report
+                    .repair_skipped
+                    .push((*ino, *block, error.to_string()));
+            }
+        }
+    }
 }
 
 /// Repair an `ExtentBlockChecksumMisplaced` finding: the block still belongs to the inode,
@@ -742,15 +825,14 @@ fn repair_extent_block_checksum(
     if !inode.has_extents() {
         return Ok(());
     }
-    let (_, nodes) =
-        crate::extent::collect_all_with_nodes(&inode.block, fs.dev.as_ref(), fs.sb.block_size())?;
-    if !nodes.contains(&block) {
+    let nodes = extent_nodes_with_depth(fs, &inode)?;
+    let Some(&(_, depth)) = nodes.iter().find(|(b, _)| *b == block) else {
         return Ok(());
-    }
+    };
     let mut buf = BlockBuffer::new(fs.sb.block_size());
     let bytes = buf.get_mut(fs, block)?;
     if fs.csum.extent_tail_place(ino, inode.generation, bytes) != ExtentTailPlace::OldPlace
-        || !extent_block_is_sound(bytes, fs.sb.block_size() as usize)
+        || !extent_block_is_sound(bytes, fs.sb.block_size() as usize, depth)
     {
         return Ok(());
     }
@@ -1219,11 +1301,9 @@ where
     }
     // Extent blocks next: a tree's nodes are read by every later edit, and each is
     // stamped only if its checksum holds at the end and the rest of it is sound.
-    for finding in &collected {
-        if let Anomaly::ExtentBlockChecksumMisplaced { ino, block } = finding {
-            repair_extent_block_checksum(fs, *ino, *block, &mut report)?;
-        }
-    }
+    repair_extent_findings(&collected, &mut report, |ino, block, report| {
+        repair_extent_block_checksum(fs, ino, block, report)
+    });
     let before_dirent_edits = report.repaired_count;
     for finding in &collected {
         match finding {
@@ -1924,5 +2004,89 @@ impl Filesystem {
             |_| {},
             repair,
         )
+    }
+}
+
+#[cfg(test)]
+mod extent_block_tests {
+    use super::extent_block_is_sound;
+
+    /// A 2 KiB extent block of `depth` holding `entries`, each `(logical, length)`.
+    fn block(depth: u16, entries: &[(u32, u16)]) -> Vec<u8> {
+        let mut b = vec![0u8; 2048];
+        b[..2].copy_from_slice(&0xF30Au16.to_le_bytes());
+        b[2..4].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+        b[4..6].copy_from_slice(&169u16.to_le_bytes());
+        b[6..8].copy_from_slice(&depth.to_le_bytes());
+        for (i, (logical, length)) in entries.iter().enumerate() {
+            let at = 12 * (1 + i);
+            b[at..at + 4].copy_from_slice(&logical.to_le_bytes());
+            b[at + 4..at + 6].copy_from_slice(&length.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn a_leaf_with_ordered_entries_that_do_not_overlap_is_sound() {
+        assert!(extent_block_is_sound(
+            &block(0, &[(0, 4), (4, 1), (9, 2)]),
+            2048,
+            0
+        ));
+    }
+
+    #[test]
+    fn a_leaf_whose_extents_overlap_or_are_empty_is_not() {
+        assert!(!extent_block_is_sound(
+            &block(0, &[(0, 5), (4, 1)]),
+            2048,
+            0
+        ));
+        assert!(!extent_block_is_sound(&block(0, &[(0, 0)]), 2048, 0));
+        // An uninitialised extent counts by the length past 32768.
+        assert!(extent_block_is_sound(
+            &block(0, &[(0, 32768 + 4), (4, 1)]),
+            2048,
+            0
+        ));
+        assert!(!extent_block_is_sound(
+            &block(0, &[(0, 32768 + 5), (4, 1)]),
+            2048,
+            0
+        ));
+    }
+
+    #[test]
+    fn a_block_whose_depth_is_not_the_one_its_parent_says_is_not_sound() {
+        assert!(extent_block_is_sound(&block(1, &[(0, 1)]), 2048, 1));
+        assert!(!extent_block_is_sound(&block(1, &[(0, 1)]), 2048, 0));
+        assert!(!extent_block_is_sound(&block(0, &[(0, 1)]), 2048, 1));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_repaired_is_skipped_and_named_and_the_rest_go_on() {
+        use super::{repair_extent_findings, Anomaly, AuditReport};
+        let findings: Vec<Anomaly> = [(5, 50), (6, 60), (5, 51), (7, 70)]
+            .into_iter()
+            .map(|(ino, block)| Anomaly::ExtentBlockChecksumMisplaced { ino, block })
+            .collect();
+        let mut report = AuditReport::default();
+        let mut tried = Vec::new();
+        repair_extent_findings(&findings, &mut report, |ino, block, report| {
+            tried.push((ino, block));
+            if ino == 6 {
+                return Err(crate::error::Error::Corrupt("the inode does not verify"));
+            }
+            report.repaired_count += 1;
+            Ok(())
+        });
+        assert_eq!(tried, [(5, 50), (6, 60), (5, 51), (7, 70)]);
+        assert_eq!(report.repaired_count, 3);
+        assert_eq!(report.repair_skipped.len(), 1);
+        assert_eq!(
+            (report.repair_skipped[0].0, report.repair_skipped[0].1),
+            (6, 60)
+        );
+        assert!(report.repair_skipped[0].2.contains("does not verify"));
     }
 }

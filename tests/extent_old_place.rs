@@ -316,3 +316,28 @@ fn a_block_with_no_room_for_its_checksum_is_an_error_and_not_a_silent_write() {
     ));
     assert_eq!(block, before, "a block that has no room was changed");
 }
+
+/// Entries that overlap are not a block to stamp: the sum at the end holds, and the
+/// repair leaves it.
+#[test]
+fn a_block_whose_extents_overlap_is_reported_and_left_alone() {
+    let bs = 2048u32;
+    let disk = volume(bs);
+    let fs = mount(&disk);
+    let ino = six_pieces(&fs);
+    fs.finish().unwrap();
+    let fs = mount(&disk);
+    let block = nodes(&fs, ino)[0];
+    let at = block * u64::from(bs);
+    let mut bytes = vec![0; bs as usize];
+    disk.read_at(at, &mut bytes).unwrap();
+    // The first extent is made to run past where the second starts (block 4).
+    bytes[16..18].copy_from_slice(&10u16.to_le_bytes());
+    disk.write_at(at, &bytes).unwrap();
+    to_old_place(&disk, &fs, ino, block);
+    let fs = mount(&disk);
+    assert_eq!(misplaced(&fs), [(ino, block)]);
+    let report = repair(&fs);
+    assert_eq!(report.repaired_count, 0);
+    assert_eq!(place(&disk, &fs, ino, block), ExtentTailPlace::OldPlace);
+}

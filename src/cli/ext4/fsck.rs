@@ -209,6 +209,22 @@ fn run(matches: &ArgMatches) -> Result<Outcome, CliError> {
         ("repaired", Json::from(report.repaired_count)),
         ("remaining", Json::from(report.anomalies_count)),
         (
+            "skipped",
+            Json::Arr(
+                report
+                    .repair_skipped
+                    .iter()
+                    .map(|(ino, block, why)| {
+                        Json::object([
+                            ("inode", Json::from(*ino)),
+                            ("block", Json::from(*block)),
+                            ("reason", Json::from(why.as_str())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
             "scanned",
             Json::object([
                 ("directories", Json::from(report.directories_scanned)),
