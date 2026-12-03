@@ -18,7 +18,7 @@
 use crate::cli_support;
 
 use cli_support::*;
-use fs_ext4_test_support::{assert_e2fsck_clean, guest_kernel_write, oracle};
+use fs_ext4_test_support::{assert_e2fsck_clean, guest_kernel_write_replaceable, oracle};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -73,7 +73,7 @@ fn a_symlink_mid_path_is_followed_as_the_kernel_follows_it() {
                 ln -s y full/ylink\n\
                 ln -s full dirlink\n\
                 ln -s dirlink chain\n";
-    let filled = guest_kernel_write(&img, fill);
+    let filled = guest_kernel_write_replaceable(&img, fill);
     assert!(
         filled.status.success(),
         "the kernel could not fill the volume:\n{}{}",
@@ -96,7 +96,7 @@ fn a_symlink_mid_path_is_followed_as_the_kernel_follows_it() {
         script.push('\n');
     }
     script.push_str(LISTING);
-    let kernel = listing(&guest_kernel_write(&kernel_img, &script));
+    let kernel = listing(&guest_kernel_write_replaceable(&kernel_img, &script));
 
     for (verb, path, _) in removals {
         let report = stdout(&ok(tool("fs.ext4").args([&img, verb, path])));
@@ -105,7 +105,7 @@ fn a_symlink_mid_path_is_followed_as_the_kernel_follows_it() {
     }
     assert_e2fsck_clean(&img, "the volume fs.ext4 removed names from through links");
 
-    let ours = listing(&guest_kernel_write(
+    let ours = listing(&guest_kernel_write_replaceable(
         &img,
         &format!("cd \"$MNT\"\n{LISTING}"),
     ));
@@ -143,7 +143,7 @@ fn a_symlink_loop_mid_path_is_refused_as_the_kernel_refuses_it() {
                   \x20       printf '%s|%s\\n' \"$p\" \"${out##*: }\"\n\
                   \x20   fi\n\
                   done\n";
-    let out = guest_kernel_write(&img, script);
+    let out = guest_kernel_write_replaceable(&img, script);
     assert!(
         out.status.success(),
         "the kernel could not fill the volume or try the loops:\n{}{}",
@@ -198,7 +198,7 @@ fn a_symlink_loop_mid_path_is_refused_as_the_kernel_refuses_it() {
 #[test]
 fn a_trailing_slash_follows_a_directory_symlink_as_the_kernel_does() {
     let img = fresh_volume("path-symlink-trailing-slash-kernel");
-    let filled = guest_kernel_write(
+    let filled = guest_kernel_write_replaceable(
         &img,
         r#"cd "$MNT"
 mkdir full
@@ -252,7 +252,7 @@ find dirlink/ -mindepth 1 -maxdepth 1 -printf 'entry:%f|%i\n'
 
     let kernel_img = format!("{img}.kernel");
     fs_ext4_test_support::copy_file_sparse(&img, &kernel_img).expect("copy the filled volume");
-    let kernel = listing(&guest_kernel_write(
+    let kernel = listing(&guest_kernel_write_replaceable(
         &kernel_img,
         &format!("cd \"$MNT\"\nunlink dirlink/x\nunlink dirlink\n{LISTING}"),
     ));
@@ -264,7 +264,7 @@ find dirlink/ -mindepth 1 -maxdepth 1 -printf 'entry:%f|%i\n'
         &img,
         "removing through a directory symlink and then removing the link",
     );
-    let ours = listing(&guest_kernel_write(
+    let ours = listing(&guest_kernel_write_replaceable(
         &img,
         &format!("cd \"$MNT\"\n{LISTING}"),
     ));

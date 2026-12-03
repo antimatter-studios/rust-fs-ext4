@@ -8,7 +8,7 @@
 use crate::cli_support;
 
 use cli_support::*;
-use fs_ext4_test_support::{guest_kernel_write, oracle, sha256_hex};
+use fs_ext4_test_support::{guest_kernel_write_replaceable, oracle, sha256_hex};
 
 #[test]
 fn fs_ext4_reads_back_what_the_kernel_wrote() {
@@ -30,7 +30,7 @@ fn fs_ext4_reads_back_what_the_kernel_wrote() {
                   head -c 5000 /dev/urandom > d/e/deep\n\
                   ln -s big link\n\
                   sha256sum empty one f4095 f4096 f4097 big d/e/deep\n";
-    let out = guest_kernel_write(&img, script);
+    let out = guest_kernel_write_replaceable(&img, script);
     assert!(
         out.status.success(),
         "the kernel could not fill the volume:\n{}{}",

@@ -9,7 +9,9 @@ use crate::cli_support;
 use cli_support::*;
 use fs_ext4::block_io::FileDevice;
 use fs_ext4::Filesystem;
-use fs_ext4_test_support::{assert_e2fsck_clean, guest_kernel_write, oracle, sha256_file};
+use fs_ext4_test_support::{
+    assert_e2fsck_clean, guest_kernel_write_replaceable, oracle, sha256_file,
+};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -23,7 +25,7 @@ fn kernel_tree(tag: &str, with_fifo: bool) -> (String, Vec<(String, String)>) {
         .output();
     assert!(made.status.success(), "mkfs.ext4: {}", stderr(&made));
     let fifo = if with_fifo { "mkfifo d1/pipe\n" } else { "" };
-    let out = guest_kernel_write(
+    let out = guest_kernel_write_replaceable(
         &img,
         &format!(
             "cd \"$MNT\"\n\
@@ -232,7 +234,7 @@ fn kernel_link_tree(tag: &str) -> LinkTree {
         .args(["-q", "-F", "-b", "4096", "-I", "256", &img])
         .output();
     assert!(made.status.success(), "mkfs.ext4: {}", stderr(&made));
-    let out = guest_kernel_write(
+    let out = guest_kernel_write_replaceable(
         &img,
         "cd \"$MNT\"\n\
          mkdir -p tree/sub tree/timed-dir\n\

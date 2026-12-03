@@ -16,7 +16,7 @@
 use crate::cli_support;
 
 use cli_support::*;
-use fs_ext4_test_support::{guest_kernel_write, oracle};
+use fs_ext4_test_support::{guest_kernel_write_replaceable, oracle};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -103,7 +103,7 @@ mkfifo fifo
 printf zz > z/inner
 find . -mindepth 1 -printf '/%P\0%y\0%s\0%i\0'
 "#;
-    let out = guest_kernel_write(&img, script);
+    let out = guest_kernel_write_replaceable(&img, script);
     assert!(
         out.status.success(),
         "the kernel could not fill or walk the volume:\n{}{}",
