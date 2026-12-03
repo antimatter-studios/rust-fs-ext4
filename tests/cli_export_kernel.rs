@@ -109,13 +109,7 @@ fn export_matches_kernel_digests_and_shared_publication_rules() {
     assert!(help.contains("fs.ext4 disk.img export"), "{help}");
 
     let embedded = image_path("export-offset");
-    {
-        use std::io::Write;
-
-        let mut file = std::fs::File::create(&embedded).unwrap();
-        file.write_all(&[0; 4096]).unwrap();
-        std::io::copy(&mut std::fs::File::open(&img).unwrap(), &mut file).unwrap();
-    }
+    fs_ext4_test_support::copy_file_sparse_at(&img, &embedded, 4096).unwrap();
     let offset = ok(tool("fs.ext4").args(["--offset", "4096", &embedded, "export", "/big", "-"]));
     let original = ok(tool("fs.ext4").args([&img, "read", "/big"]));
     assert_eq!(offset.stdout, original.stdout);

@@ -223,19 +223,42 @@ pub fn snapshot_file(path: impl AsRef<Path>) -> io::Result<PathBuf> {
 
 /// Makes a writable image copy, sharing extents on Linux when supported.
 pub fn copy_file_sparse(source: impl AsRef<Path>, destination: impl AsRef<Path>) -> io::Result<()> {
+    copy_file_sparse_at(source, destination, 0)
+}
+
+/// Copies an image after a zero-filled prefix in a new or truncated file.
+pub fn copy_file_sparse_at(
+    source: impl AsRef<Path>,
+    destination: impl AsRef<Path>,
+    destination_offset: u64,
+) -> io::Result<()> {
     let mut source = fs::File::open(source)?;
     let length = source.metadata()?.len();
+    let destination_length = destination_offset
+        .checked_add(length)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "embedded image is too long"))?;
     let mut destination = fs::File::create(destination)?;
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
 
-        // SAFETY: Both descriptors stay open for the call. FICLONE takes
-        // the writable destination fd and the readable source fd by value.
-        let result =
-            unsafe { libc::ioctl(destination.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) };
+        // SAFETY: Both descriptors stay open. FICLONE takes the source
+        // fd by value, and FICLONERANGE takes a pointer to a live range.
+        let result = unsafe {
+            if destination_offset == 0 {
+                libc::ioctl(destination.as_raw_fd(), libc::FICLONE, source.as_raw_fd())
+            } else {
+                let range = libc::file_clone_range {
+                    src_fd: i64::from(source.as_raw_fd()),
+                    src_offset: 0,
+                    src_length: length,
+                    dest_offset: destination_offset,
+                };
+                libc::ioctl(destination.as_raw_fd(), libc::FICLONERANGE, &range)
+            }
+        };
         if result == 0 {
-            return Ok(());
+            return destination.set_len(destination_length);
         }
         // Start the sparse copy with an empty file even if cloning failed partway.
         destination.set_len(0)?;
@@ -262,18 +285,22 @@ pub fn copy_file_sparse(source: impl AsRef<Path>, destination: impl AsRef<Path>)
                 }
                 data_end = start + block.len();
             } else if data_start != data_end {
-                destination.seek(SeekFrom::Start(offset + data_start as u64))?;
+                destination.seek(SeekFrom::Start(
+                    destination_offset + offset + data_start as u64,
+                ))?;
                 destination.write_all(&chunk[data_start..data_end])?;
                 data_start = data_end;
             }
         }
         if data_start != data_end {
-            destination.seek(SeekFrom::Start(offset + data_start as u64))?;
+            destination.seek(SeekFrom::Start(
+                destination_offset + offset + data_start as u64,
+            ))?;
             destination.write_all(&chunk[data_start..data_end])?;
         }
         offset += count as u64;
     }
-    destination.set_len(length)
+    destination.set_len(destination_length)
 }
 
 pub fn first_different_offset(

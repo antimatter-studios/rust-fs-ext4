@@ -397,13 +397,7 @@ fn fs_ext4_xattr_lists_and_reads_what_the_kernel_set() {
 
     // --offset is where the filesystem starts in TARGET, as for every verb.
     let embedded = image_path("xattr-embedded");
-    {
-        use std::io::Write;
-
-        let mut file = std::fs::File::create(&embedded).unwrap();
-        file.write_all(&[0; 4096]).unwrap();
-        std::io::copy(&mut std::fs::File::open(img).unwrap(), &mut file).unwrap();
-    }
+    fs_ext4_test_support::copy_file_sparse_at(img, &embedded, 4096).unwrap();
     let offset =
         ok(tool("fs.ext4").args(["--offset", "4096", &embedded, "xattr", "/many", "user.bin"]));
     assert_eq!(offset.stdout, b"\0\xff\n\0\xff");
