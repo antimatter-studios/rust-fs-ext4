@@ -157,6 +157,16 @@ where
         ));
     }
 
+    // Refused here, not once the tree is full: the plan holds every block of
+    // it, and each one came from the caller's allocator.
+    let ptrs = u64::from(ppb);
+    let span = u64::from(DIRECT_COUNT) + ptrs + ptrs * ptrs + ptrs * ptrs * ptrs;
+    if u64::from(data_block_count) > span {
+        return Err(Error::InvalidArgument(
+            "indirect_mut: data block count exceeds triple-indirect address space",
+        ));
+    }
+
     let mut remaining = data_block_count;
     let mut logical_offset: u32 = 0;
 
@@ -279,11 +289,7 @@ where
         plan.block_writes.push((l1_blk, l1_buf));
     }
 
-    if remaining > 0 {
-        return Err(Error::InvalidArgument(
-            "indirect_mut: data block count exceeds triple-indirect address space",
-        ));
-    }
+    debug_assert_eq!(remaining, 0, "the span check bounds the count");
     Ok(plan)
 }
 
@@ -649,6 +655,23 @@ mod tests {
         // here we go just past triple capacity.
         let result = plan_contiguous(too_big, 1, bs, make_alloc(1));
         assert!(matches!(result, Err(Error::InvalidArgument(_))));
+    }
+
+    #[test]
+    fn a_count_past_the_tree_is_refused_before_anything_is_allocated() {
+        // Each block asked for is a buffer the plan holds, so a refusal that
+        // comes last holds the whole tree first: 64 MiB here.
+        for bs in [1024u32, 2048] {
+            let p = u64::from(ppb(bs));
+            let span = u64::from(DIRECT_COUNT) + p + p * p + p * p * p;
+            let mut asked = 0u64;
+            let result = plan_contiguous((span + 1) as u32, 1, bs, || {
+                asked += 1;
+                Ok(asked)
+            });
+            assert!(matches!(result, Err(Error::InvalidArgument(_))));
+            assert_eq!(asked, 0, "block size {bs}");
+        }
     }
 
     #[test]
