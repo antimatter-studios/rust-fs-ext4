@@ -22,7 +22,7 @@ use std::ffi::OsString;
 use clap::{value_parser, Arg, ArgAction, ArgMatches, Command as Cmd};
 
 use fs_core::cli::{CliError, Json, Outcome, Tool};
-use fs_ext4::fsck::{audit_with_repair, Anomaly, AuditReport};
+use fs_ext4::fsck::{audit_with_repair, audit_with_repair_naming_skipped, Anomaly, AuditReport};
 
 /// fsck(8): no errors.
 pub const CLEAN: u8 = 0;
@@ -132,12 +132,20 @@ fn run(matches: &ArgMatches) -> Result<Outcome, CliError> {
 
     let mut findings = Vec::new();
     let mut refused = None;
-    let mut result = audit_with_repair(
+    let mut skipped = Vec::new();
+    let mut result = audit_with_repair_naming_skipped(
         &fs,
         u32::MAX,
         u32::MAX,
         |_, _, _| {},
         |a| findings.push(finding(a)),
+        |ino, block, why| {
+            skipped.push(Json::object([
+                ("inode", Json::from(ino)),
+                ("block", Json::from(block)),
+                ("reason", Json::from(why.to_string())),
+            ]))
+        },
         repair,
     );
     // A repair the library refuses before it looks (a feature it does not
@@ -208,22 +216,7 @@ fn run(matches: &ArgMatches) -> Result<Outcome, CliError> {
         ("found", Json::from(report.initial_anomalies_count)),
         ("repaired", Json::from(report.repaired_count)),
         ("remaining", Json::from(report.anomalies_count)),
-        (
-            "skipped",
-            Json::Arr(
-                report
-                    .repair_skipped
-                    .iter()
-                    .map(|(ino, block, why)| {
-                        Json::object([
-                            ("inode", Json::from(*ino)),
-                            ("block", Json::from(*block)),
-                            ("reason", Json::from(why.as_str())),
-                        ])
-                    })
-                    .collect(),
-            ),
-        ),
+        ("skipped", Json::Arr(skipped)),
         (
             "scanned",
             Json::object([

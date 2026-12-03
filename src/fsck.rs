@@ -211,11 +211,6 @@ pub struct AuditReport {
     /// (each commit is its own journal transaction so a crash mid-pass
     /// can't compound the damage).
     pub repaired_count: u64,
-    /// Extent blocks a repair pass left alone because it could not repair them: the
-    /// inode, `(ino, block, reason)`. The pass goes on to the rest, and the block is
-    /// still reported by the re-scan. Empty unless [`audit_with_repair`] ran with
-    /// `repair = true`.
-    pub repair_skipped: Vec<(u32, u64, String)>,
 }
 
 impl AuditReport {
@@ -795,18 +790,17 @@ fn extent_nodes_with_depth(fs: &Filesystem, inode: &Inode) -> Result<Vec<(u64, u
 
 /// Run `repair` on every `ExtentBlockChecksumMisplaced` finding. One that cannot be
 /// repaired because its file cannot be read or written does not stop the rest: it is
-/// skipped, named in `report.repair_skipped`, and still found by the re-scan.
+/// skipped, named to `on_skipped`, and still found by the re-scan.
 fn repair_extent_findings(
     findings: &[Anomaly],
     report: &mut AuditReport,
+    on_skipped: &mut dyn FnMut(u32, u64, &Error),
     mut repair: impl FnMut(u32, u64, &mut AuditReport) -> Result<()>,
 ) {
     for finding in findings {
         if let Anomaly::ExtentBlockChecksumMisplaced { ino, block } = finding {
             if let Err(error) = repair(*ino, *block, report) {
-                report
-                    .repair_skipped
-                    .push((*ino, *block, error.to_string()));
+                on_skipped(*ino, *block, &error);
             }
         }
     }
@@ -1212,13 +1206,42 @@ pub fn audit_with_repair<P, F>(
     fs: &Filesystem,
     max_dirs_visited: u32,
     max_entries_per_dir: u32,
-    mut on_progress: P,
-    mut on_finding: F,
+    on_progress: P,
+    on_finding: F,
     repair: bool,
 ) -> Result<AuditReport>
 where
     P: FnMut(FsckPhase, u64, u64),
     F: FnMut(&Anomaly),
+{
+    audit_with_repair_naming_skipped(
+        fs,
+        max_dirs_visited,
+        max_entries_per_dir,
+        on_progress,
+        on_finding,
+        |_, _, _| {},
+        repair,
+    )
+}
+
+/// [`audit_with_repair`], for `fsck.ext4`: `on_skipped` is given each extent block a
+/// repair pass left alone because it could not repair it, as the inode, the block and
+/// why. The pass goes on to the rest, and the block is still reported by the re-scan.
+#[doc(hidden)]
+pub fn audit_with_repair_naming_skipped<P, F, S>(
+    fs: &Filesystem,
+    max_dirs_visited: u32,
+    max_entries_per_dir: u32,
+    mut on_progress: P,
+    mut on_finding: F,
+    mut on_skipped: S,
+    repair: bool,
+) -> Result<AuditReport>
+where
+    P: FnMut(FsckPhase, u64, u64),
+    F: FnMut(&Anomaly),
+    S: FnMut(u32, u64, &Error),
 {
     // Refuse repair before any scanning. The full walk is expensive, and
     // a refused repair shouldn't look like a partially-successful audit
@@ -1301,9 +1324,12 @@ where
     }
     // Extent blocks next: a tree's nodes are read by every later edit, and each is
     // stamped only if its checksum holds at the end and the rest of it is sound.
-    repair_extent_findings(&collected, &mut report, |ino, block, report| {
-        repair_extent_block_checksum(fs, ino, block, report)
-    });
+    repair_extent_findings(
+        &collected,
+        &mut report,
+        &mut on_skipped,
+        |ino, block, report| repair_extent_block_checksum(fs, ino, block, report),
+    );
     let before_dirent_edits = report.repaired_count;
     for finding in &collected {
         match finding {
@@ -2072,21 +2098,27 @@ mod extent_block_tests {
             .collect();
         let mut report = AuditReport::default();
         let mut tried = Vec::new();
-        repair_extent_findings(&findings, &mut report, |ino, block, report| {
-            tried.push((ino, block));
-            if ino == 6 {
-                return Err(crate::error::Error::Corrupt("the inode does not verify"));
-            }
-            report.repaired_count += 1;
-            Ok(())
-        });
+        let mut skipped = Vec::new();
+        let mut on_skipped = |ino: u32, block: u64, why: &crate::error::Error| {
+            skipped.push((ino, block, why.to_string()));
+        };
+        repair_extent_findings(
+            &findings,
+            &mut report,
+            &mut on_skipped,
+            |ino, block, report| {
+                tried.push((ino, block));
+                if ino == 6 {
+                    return Err(crate::error::Error::Corrupt("the inode does not verify"));
+                }
+                report.repaired_count += 1;
+                Ok(())
+            },
+        );
         assert_eq!(tried, [(5, 50), (6, 60), (5, 51), (7, 70)]);
         assert_eq!(report.repaired_count, 3);
-        assert_eq!(report.repair_skipped.len(), 1);
-        assert_eq!(
-            (report.repair_skipped[0].0, report.repair_skipped[0].1),
-            (6, 60)
-        );
-        assert!(report.repair_skipped[0].2.contains("does not verify"));
+        assert_eq!(skipped.len(), 1);
+        assert_eq!((skipped[0].0, skipped[0].1), (6, 60));
+        assert!(skipped[0].2.contains("does not verify"));
     }
 }
