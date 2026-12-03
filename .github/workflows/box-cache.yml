@@ -1,0 +1,73 @@
+name: Box cache
+
+# The default branch's cache is visible to pull requests and merge groups.
+# Their VM jobs restore only, since a merge group's cache is scoped to its
+# temporary ref. Pushes seed new pins and the weekly run checks the cache.
+on:
+  push:
+    branches: [main]
+    # The pinned harness, and so the box, changes only with these files.
+    paths: ['.github/**']
+  schedule:
+    - cron: '31 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: box-cache-${{ github.ref }}
+
+jobs:
+  save-gate:
+    if: github.ref == 'refs/heads/main'
+    runs-on: antimatter-vps-gate
+    timeout-minutes: 5
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - id: pick
+        run: runner-gate pick linux-x64-kvm
+
+  save:
+    needs: save-gate
+    if: github.ref == 'refs/heads/main'
+    runs-on: ${{ needs.save-gate.outputs.runner }}
+    timeout-minutes: 30
+    env:
+      FLTH_VM_GUEST: debian-12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: antimatter-studios/fs-linux-test-harness
+          # Harness #337 adds --add-box using verified GitHub release assets.
+          # Keep its box pins in step with the harness pinned in chores.yml.
+          ref: 859ce523e424279f092e1c713fe9d6297cee7dcd
+          path: .box-harness
+          persist-credentials: false
+      - name: Read the pinned box cache key
+        id: box
+        run: |
+          key="$(.box-harness/scripts/ci-setup-linux.sh --box-cache-key)"
+          printf 'key=%s\n' "$key" >> "$GITHUB_OUTPUT"
+      - name: Look up the box cache
+        id: lookup
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.vagrant.d/boxes
+          key: ${{ steps.box.outputs.key }}
+          lookup-only: true
+      - uses: ./.box-harness/.github/actions/install-virtiofsd
+        if: steps.lookup.outputs.cache-hit != 'true'
+      - name: KVM, QEMU and Vagrant
+        if: steps.lookup.outputs.cache-hit != 'true'
+        run: .box-harness/scripts/ci-setup-linux.sh
+      - name: Fetch the pinned box
+        if: steps.lookup.outputs.cache-hit != 'true'
+        run: .box-harness/scripts/ci-setup-linux.sh --add-box
+      - name: Save the box cache
+        if: steps.lookup.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.vagrant.d/boxes
+          key: ${{ steps.box.outputs.key }}
