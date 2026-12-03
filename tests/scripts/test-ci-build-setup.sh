@@ -41,8 +41,6 @@ for name in sorted(c_jobs):
     if name == "msrv" and "chore check:msrv" not in runs:
         faults.append("msrv: run the check that installs the declared compiler")
 
-if not re.search(r'^profile\s*=\s*"minimal"$', Path("rust-toolchain.toml").read_text(), re.M):
-    faults.append("rust-toolchain.toml: use the minimal profile")
 if faults:
     sys.exit("\n".join(faults))
 PY

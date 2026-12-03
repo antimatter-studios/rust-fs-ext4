@@ -3,5 +3,4 @@
 # `-D warnings` turns it into a hard CI error even though Cargo.lock hasn't moved.
 # Bump this intentionally when we're ready to audit the new lint set.
 channel = "1.95.0"
-profile = "minimal"
 components = ["rustfmt", "clippy"]
