@@ -22,7 +22,7 @@ use std::ffi::OsString;
 use clap::{value_parser, Arg, ArgAction, ArgMatches, Command as Cmd};
 
 use fs_core::cli::{CliError, Json, Outcome, Tool};
-use fs_ext4::fsck::{audit_with_repair, Anomaly, AuditReport};
+use fs_ext4::fsck::{audit_with_repair_naming_skipped, Anomaly, AuditReport};
 
 /// fsck(8): no errors.
 pub const CLEAN: u8 = 0;
@@ -130,33 +130,22 @@ fn run(matches: &ArgMatches) -> Result<Outcome, CliError> {
     let fs = super::device::mount(target, offset, repair).map_err(|e| e.with_code(OPERATIONAL))?;
     let dirty = super::fs::is_dirty(&fs);
 
-    let mut findings = Vec::new();
-    let mut refused = None;
-    let mut result = audit_with_repair(
-        &fs,
-        u32::MAX,
-        u32::MAX,
-        |_, _, _| {},
-        |a| findings.push(finding(a)),
-        repair,
-    );
-    // A repair the library refuses before it looks (a feature it does not
-    // maintain, a device it cannot write) still gets a check: say why
-    // nothing was repaired, and report what is wrong.
-    if repair {
-        if let Err(e @ (fs_ext4::Error::Unsupported(_) | fs_ext4::Error::ReadOnly)) = &result {
-            refused = Some(format!("repair refused: {e}"));
-            findings.clear();
-            result = audit_with_repair(
-                &fs,
-                u32::MAX,
-                u32::MAX,
-                |_, _, _| {},
-                |a| findings.push(finding(a)),
-                false,
-            );
-        }
-    }
+    let Checked {
+        result,
+        mut findings,
+        skipped,
+        refused,
+    } = check(repair, |repair, on_finding, on_skipped| {
+        audit_with_repair_naming_skipped(
+            &fs,
+            u32::MAX,
+            u32::MAX,
+            |_, _, _| {},
+            on_finding,
+            on_skipped,
+            repair,
+        )
+    });
 
     let mode = if repair && refused.is_none() {
         "repair"
@@ -208,6 +197,7 @@ fn run(matches: &ArgMatches) -> Result<Outcome, CliError> {
         ("found", Json::from(report.initial_anomalies_count)),
         ("repaired", Json::from(report.repaired_count)),
         ("remaining", Json::from(report.anomalies_count)),
+        ("skipped", Json::Arr(skipped)),
         (
             "scanned",
             Json::object([
@@ -244,6 +234,61 @@ fn run(matches: &ArgMatches) -> Result<Outcome, CliError> {
     Ok(Outcome::report(Json::object(fields))
         .with_text(text.join("\n"))
         .with_code(code))
+}
+
+/// What an audit said.
+struct Checked {
+    result: fs_ext4::Result<AuditReport>,
+    findings: Vec<Json>,
+    /// The extent blocks a repair left alone.
+    skipped: Vec<Json>,
+    /// Why nothing was repaired, where a repair was asked for and refused.
+    refused: Option<String>,
+}
+
+/// Run `audit`, told whether to repair.
+///
+/// A repair the library refuses (a feature it does not maintain, a device it cannot
+/// write) still gets a check: say why nothing was repaired, and report what is wrong.
+fn check(
+    repair: bool,
+    mut audit: impl FnMut(
+        bool,
+        &mut dyn FnMut(&Anomaly),
+        &mut dyn FnMut(u32, u64, &fs_ext4::Error),
+    ) -> fs_ext4::Result<AuditReport>,
+) -> Checked {
+    let mut findings = Vec::new();
+    let mut skipped = Vec::new();
+    let mut refused = None;
+    let mut run = |repair: bool, findings: &mut Vec<Json>, skipped: &mut Vec<Json>| {
+        audit(
+            repair,
+            &mut |a| findings.push(finding(a)),
+            &mut |ino, block, why| {
+                skipped.push(Json::object([
+                    ("inode", Json::from(ino)),
+                    ("block", Json::from(block)),
+                    ("reason", Json::from(why.to_string())),
+                ]))
+            },
+        )
+    };
+    let mut result = run(repair, &mut findings, &mut skipped);
+    if repair {
+        if let Err(e @ (fs_ext4::Error::Unsupported(_) | fs_ext4::Error::ReadOnly)) = &result {
+            refused = Some(format!("repair refused: {e}"));
+            findings.clear();
+            skipped.clear();
+            result = run(false, &mut findings, &mut skipped);
+        }
+    }
+    Checked {
+        result,
+        findings,
+        skipped,
+        refused,
+    }
 }
 
 /// fsck(8)'s status for a finished run.
@@ -369,6 +414,17 @@ fn finding(a: &Anomaly) -> Json {
             ("inode", (*ino).into()),
             ("reason", Json::from(reason.as_str())),
         ],
+        Anomaly::ExtentBlockChecksumMisplaced { ino, block } => vec![
+            ("kind", "extent_block_checksum".into()),
+            ("inode", (*ino).into()),
+            ("block", (*block).into()),
+            (
+                "reason",
+                "the block's checksum is at its end, where Linux does not look for it, and \
+                 Linux refuses this block"
+                    .into(),
+            ),
+        ],
         // The enum is non_exhaustive: a finding this tool does not name
         // yet is still reported, with the library's own description.
         other => vec![
@@ -377,4 +433,35 @@ fn finding(a: &Anomaly) -> Json {
         ],
     };
     Json::object(pairs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{check, Anomaly, AuditReport};
+    use fs_ext4::Error;
+
+    /// A repair that stops as refused is followed by a check, and only the check's words
+    /// are reported: not what the repair found or skipped before it stopped.
+    #[test]
+    fn a_refused_repair_reports_nothing_of_its_own() {
+        for refusal in [Error::ReadOnly, Error::Unsupported("a feature")] {
+            let mut refusal = Some(refusal);
+            let checked = check(true, |repair, on_finding, on_skipped| {
+                let finding = |ino| Anomaly::ExtentBlockChecksumMisplaced { ino, block: 50 };
+                if repair {
+                    on_finding(&finding(5));
+                    on_skipped(5, 50, &Error::Corrupt("not repaired"));
+                    return Err(refusal.take().expect("one repair"));
+                }
+                on_finding(&finding(6));
+                Ok(AuditReport::default())
+            });
+            assert!(checked.result.is_ok());
+            assert!(checked.refused.is_some());
+            assert_eq!(checked.skipped.len(), 0, "skipped by the refused repair");
+            assert_eq!(checked.findings.len(), 1);
+            let only = checked.findings[0].to_compact();
+            assert!(only.contains("\"inode\": 6"), "{only}");
+        }
+    }
 }

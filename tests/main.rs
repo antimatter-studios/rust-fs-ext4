@@ -121,10 +121,14 @@ mod suites {
     mod encrypt_per_inode;
     mod end_to_end;
     mod ext2_basic;
+    mod extent_block_checksum;
+    mod extent_block_checksum_kernel;
+    mod extent_block_checksum_oracle;
     mod extent_block_leaks;
     mod extent_deep_insert;
     mod extent_merge_length_limit;
     mod extent_multi_level;
+    mod extent_old_place;
     mod fallocate_crash_safety;
     mod fallocate_keep_size;
     mod fallocate_past_four_extents;

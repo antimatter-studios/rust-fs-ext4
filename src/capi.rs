@@ -3412,6 +3412,9 @@ fn anomaly_to_capi(a: &crate::fsck::Anomaly) -> (&'static str, u32, String) {
         Anomaly::UnreadableDirectory { ino, reason } => {
             ("unreadable_directory", *ino, format!("reason={reason}"))
         }
+        &Anomaly::ExtentBlockChecksumMisplaced { ino, block } => {
+            ("extent_block_checksum", ino, format!("block={block}"))
+        }
     }
 }
 

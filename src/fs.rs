@@ -2379,6 +2379,17 @@ impl Filesystem {
         Ok(())
     }
 
+    /// Stamp the checksum of an extent index or leaf block built or rewritten here.
+    /// A block with no room for it, which `eh_max` claims more slots than it holds, is
+    /// an error: written as it is it would carry no sum Linux accepts.
+    #[doc(hidden)]
+    pub fn stamp_extent_tail(&self, ino: u32, generation: u32, block: &mut [u8]) -> Result<()> {
+        if self.csum.enabled && !self.csum.patch_extent_tail(ino, generation, block) {
+            return Err(Error::Corrupt("extent block has no room for its checksum"));
+        }
+        Ok(())
+    }
+
     /// Verify every external node before planning any tree/bitmap mutation.
     /// Freed tree nodes use the same block accounting as freed data blocks.
     fn plan_inode_truncate(
@@ -2412,7 +2423,7 @@ impl Filesystem {
         )?;
         for mutation in &mut mutations {
             if let crate::extent_mut::ExtentMutation::WriteTreeBlock { bytes, .. } = mutation {
-                self.csum.patch_extent_tail(ino, inode.generation, bytes);
+                self.stamp_extent_tail(ino, inode.generation, bytes)?;
             }
         }
         Ok((change, mutations))
@@ -2985,10 +2996,7 @@ impl Filesystem {
                     )?
                 };
                 for (block, mut bytes) in deep_plan.block_writes {
-                    if self.csum.enabled {
-                        self.csum
-                            .patch_extent_tail(ino, inode.generation, &mut bytes);
-                    }
+                    self.stamp_extent_tail(ino, inode.generation, &mut bytes)?;
                     buf.put(block, bytes);
                 }
                 deep_plan.new_root
@@ -3178,10 +3186,7 @@ impl Filesystem {
             };
             allocated_blocks = repacked.allocated_blocks.len() as u64;
             for (block, mut bytes) in repacked.block_writes {
-                if self.csum.enabled {
-                    self.csum
-                        .patch_extent_tail(ino, inode.generation, &mut bytes);
-                }
+                self.stamp_extent_tail(ino, inode.generation, &mut bytes)?;
                 buf.put(block, bytes);
             }
             for &node in &tree_nodes {
@@ -6520,10 +6525,7 @@ impl Filesystem {
                         root_bytes = deep_plan.new_root;
                         for (block, bytes) in deep_plan.block_writes {
                             let mut bytes = bytes;
-                            if self.csum.enabled {
-                                self.csum
-                                    .patch_extent_tail(ino, inode_generation, &mut bytes);
-                            }
+                            self.stamp_extent_tail(ino, inode_generation, &mut bytes)?;
                             // Staged, never written ahead of the commit: a
                             // later sub-run's plan and every lookup read it
                             // back through `tree_nodes` (#389).
@@ -8063,10 +8065,7 @@ impl Filesystem {
                         self.csum.enabled,
                     )?;
                     let mut leaf = promo.leaf_bytes;
-                    if self.csum.enabled {
-                        self.csum
-                            .patch_extent_tail(parent_ino, parent_inode.generation, &mut leaf);
-                    }
+                    self.stamp_extent_tail(parent_ino, parent_inode.generation, &mut leaf)?;
                     buf.put(leaf_meta_phys, leaf);
                     (promo.new_root_bytes, true)
                 }
@@ -8227,10 +8226,7 @@ impl Filesystem {
 
         // Tree-meta blocks (rewritten leaves + any new index nodes).
         for (block, mut bytes) in deep_plan.block_writes {
-            if self.csum.enabled {
-                self.csum
-                    .patch_extent_tail(parent_ino, parent_inode.generation, &mut bytes);
-            }
+            self.stamp_extent_tail(parent_ino, parent_inode.generation, &mut bytes)?;
             buf.put(block, bytes);
         }
 
@@ -8334,10 +8330,7 @@ impl Filesystem {
             .ok_or(Error::Corrupt(
                 "buffer_extend_dir_depth1: plan produced no WriteRoot",
             ))?;
-        if self.csum.enabled {
-            self.csum
-                .patch_extent_tail(parent_ino, parent_inode.generation, &mut new_leaf);
-        }
+        self.stamp_extent_tail(parent_ino, parent_inode.generation, &mut new_leaf)?;
         self.buffer_dir_block_alloc(buf, &plan)?;
         buf.put(leaf_phys, new_leaf);
 

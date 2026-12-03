@@ -11,7 +11,7 @@
 
 use super::structures::{Fault, InodeRecord};
 use super::{DamageKind, Extent};
-use crate::checksum::Checksummer;
+use crate::checksum::{Checksummer, ExtentTailPlace};
 use crate::inode::Inode;
 use crate::superblock::Superblock;
 use fs_core::BlockRead;
@@ -393,23 +393,25 @@ impl ExtentWalk<'_> {
             return;
         }
         if at.is_some() && self.csum.enabled {
-            // The tail follows the last entry slot (`eh_max`); on a block
-            // size that is not a whole number of entries that is short of
-            // the block's end, where this crate's writer has put it, so
-            // either place is taken.
-            let after_slots = EXTENT_ENTRY + EXTENT_ENTRY * max.min(fits) + 4;
-            let verified = [after_slots, bytes.len()].iter().any(|&end| {
-                end <= bytes.len()
-                    && self
-                        .csum
-                        .verify_extent_tail(self.ino, self.generation, &bytes[..end])
-            });
-            if !verified {
+            let detail = match self
+                .csum
+                .extent_tail_place(self.ino, self.generation, bytes)
+            {
+                ExtentTailPlace::Right => None,
+                ExtentTailPlace::OldPlace => Some(format!(
+                    "{place}: its checksum is at the block's end, not after its last entry \
+                     slot, where Linux looks for it; Linux refuses this block"
+                )),
+                ExtentTailPlace::Wrong => {
+                    Some(format!("{place}: the extent tail checksum does not match"))
+                }
+            };
+            if let Some(detail) = detail {
                 self.map.faults.push((
                     location,
                     Fault {
                         kind: DamageKind::Checksum,
-                        detail: format!("{place}: the extent tail checksum does not match"),
+                        detail,
                     },
                 ));
             }

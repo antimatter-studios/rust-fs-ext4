@@ -951,7 +951,9 @@ typedef void (*fs_ext4_fsck_progress_fn)(void *context,
  * "link_count_high", "dangling_entry", "wrong_dotdot", "bogus_entry",
  * "duplicate_dir_inode", "block_group_free_count_drift",
  * "superblock_free_count_drift", "dir_block_checksum",
- * "unreadable_directory". `inode` is the
+ * "unreadable_directory", "extent_block_checksum" (the file's extent block
+ * has its checksum at the block's end, where Linux does not look for it; the
+ * detail names the block, and a repair rewrites it). `inode` is the
  * most relevant inode (affected inode for link-count cases; child for
  * dangling_entry and bogus_entry; directory for wrong_dotdot and
  * dir_block_checksum, whose detail names the logical block and whether
@@ -989,6 +991,8 @@ typedef struct {
      *   - block_group_free_count_drift / superblock_free_count_drift
      *   - dir_block_checksum, for a linear block that passes the
      *     structural checks (an htree index stays reported)
+     *   - extent_block_checksum, for a block whose checksum holds at the block's
+     *     end and whose header is sound
      * No repair restamps a directory block whose checksum fails unless
      * it is repairing that block's dir_block_checksum finding.
      * Other anomalies are still detected and reported but not
