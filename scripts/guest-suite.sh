@@ -65,5 +65,14 @@ command -v cargo >/dev/null ||
 
 echo "== in-guest suite: $(uname -srm), $(cargo --version)"
 started=$(date +%s)
-bash scripts/guest-scratch.sh scripts/test.sh --locked --profile test-opt "$@"
+if [ "$#" -eq 0 ]; then
+    # shellcheck source=scripts/guest-test-tiers.sh
+    source scripts/guest-test-tiers.sh
+    run_guest_test_tiers
+else
+    # Pass custom Cargo targets and libtest selectors through intact.
+    # Only the whole-suite run knows how to partition them safely.
+    unset FS_EXT4_TEST_SKIP_DISK_WAIT
+    bash scripts/guest-scratch.sh scripts/test.sh --locked --profile test-opt "$@"
+fi
 echo "== in-guest suite: $(( $(date +%s) - started ))s"

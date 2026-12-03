@@ -1,10 +1,10 @@
 #[test]
 fn the_guest_suite_runs_unchanged_tests_with_guest_local_scratch() {
     let runner = include_str!("../scripts/guest-suite.sh");
-    assert!(
-        runner.contains("bash scripts/guest-scratch.sh scripts/test.sh --locked --profile test-opt \"$@\""),
-        "the guest suite must isolate scratch from the repository share before running the original tests"
-    );
+    assert!(runner.contains("source scripts/guest-test-tiers.sh\n    run_guest_test_tiers"));
+    assert!(runner.contains(
+        "bash scripts/guest-scratch.sh scripts/test.sh --locked --profile test-opt \"$@\""
+    ));
 }
 
 #[test]
