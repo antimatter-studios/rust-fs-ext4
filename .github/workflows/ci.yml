@@ -275,8 +275,14 @@ jobs:
             echo "::error::test-disks/ has images; this job must prove the unit tier needs none"
             exit 1
           fi
+      # ONE COMPILER AT A TIME. The test program peaks at about 850 MB and the
+      # library's tests at 600 MB; cargo compiled both together (1.2 GB with
+      # three jobs, 0.8 GB with one), and the runner host's memory guard killed
+      # the job during this step (run 47124099125).
       - name: chore test:unit
         id: tier
+        env:
+          CARGO_BUILD_JOBS: "1"
         run: chore test:unit
       - name: chore lint
         # Runs for every pull request, alongside test and test-arm64.
