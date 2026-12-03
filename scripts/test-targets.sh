@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# test-targets.sh unit|images|oracle|kernel|lwext4|rest — print the `cargo
-# test` target arguments for one tier of the suite.
+# test-targets.sh unit|images|oracle|kernel|kernel-saves|lwext4|rest — print the
+# `cargo test` target arguments for one tier of the suite.
 #
 #   unit    the library, the binaries, and every tests/*.rs that reaches
 #           neither a fixture nor the VM: no tool, no kernel, no harness
@@ -9,11 +9,14 @@
 #           host without KVM (GitHub's arm64 runners) can still run
 #   oracle  every tests/*.rs that runs an e2fsprogs tool (in the VM)
 #   kernel  every tests/*.rs that mounts one of our images with the real
-#           kernel (in the VM)
+#           kernel (in the VM), and whose scripts ask for no save there
+#   kernel-saves  the same, for a file with a `sync` in a guest script:
+#           those wait for the host's disk too, the rest of the kernel
+#           tier does not (tests/disk_wait)
 #   lwext4  every tests/*.rs that asks lwext4 — a third implementation,
 #           built in the VM by scripts/vm-setup.sh — what it sees
-#   rest    EVERY target, less the suites the oracle, kernel and lwext4 tiers
-#           run. `chore test:native` runs those three first, from the same
+#   rest    EVERY target, less the suites the oracle, kernel, kernel-saves and
+#           lwext4 tiers run. `chore test:native` runs those first, from the same
 #           executable, so running them again would prove nothing new. The
 #           unit suites stay in: their tier is the debug build.
 #
@@ -39,12 +42,14 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 HOST='test-disks|fixture\(|oracle\(|assert_e2fsck_clean\(|guest_kernel_|lwext4_'
 TOOL='oracle\(|assert_e2fsck_clean\('
 KERNEL='guest_kernel_'
+# The shell word, not the Rust module `std::sync`.
+SAVES='(^|[^A-Za-z0-9_:])sync([^A-Za-z0-9_:]|$)'
 LWEXT4='lwext4_report\(|lwext4_write\(|lwext4_refusal\('
 
 tier="${1:-}"
 case "$tier" in
-    unit|images|oracle|kernel|lwext4|rest) ;;
-    *) echo "usage: test-targets.sh unit|images|oracle|kernel|lwext4|rest" >&2; exit 2 ;;
+    unit|images|oracle|kernel|kernel-saves|lwext4|rest) ;;
+    *) echo "usage: test-targets.sh unit|images|oracle|kernel|kernel-saves|lwext4|rest" >&2; exit 2 ;;
 esac
 
 targets=(--test main)
@@ -68,6 +73,8 @@ for f in "$REPO"/tests/*.rs; do
         selected=lwext4
     elif grep -qE "$KERNEL" "$f"; then
         selected=kernel
+        # A comment that says the word asks for nothing.
+        ! grep -vE '^[[:space:]]*//' "$f" | grep -E "$SAVES" >/dev/null || selected=kernel-saves
     elif grep -qE "$TOOL" "$f"; then
         selected=oracle
     elif grep -qE "$HOST" "$f"; then
@@ -85,7 +92,7 @@ for f in "$REPO"/tests/*.rs; do
             fi
             if [[ "$tier" == rest ]]; then
                 case "$selected" in
-                    oracle|kernel|lwext4) filters+=(--skip "suites::$name::") ;;
+                    oracle|kernel|kernel-saves|lwext4) filters+=(--skip "suites::$name::") ;;
                 esac
             else
                 [[ "$selected" == "$tier" ]] || filters+=(--skip "suites::$name::")
