@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# test-targets.sh unit|images|oracle|kernel|kernel-saves|lwext4|rest — print the
+# test-targets.sh TIER — print the
 # `cargo test` target arguments for one tier of the suite.
 #
 #   unit    the library, the binaries, and every tests/*.rs that reaches
@@ -19,6 +19,8 @@
 #           lwext4 tiers run. `chore test:native` runs those first, from the same
 #           executable, so running them again would prove nothing new. The
 #           unit suites stay in: their tier is the debug build.
+#   guest-fast   every target except the suites in kernel-saves and lwext4
+#   guest-saves  only the kernel-saves and lwext4 suites, with real disk waits
 #
 # DERIVED FROM THE TESTS THEMSELVES, not from a list someone has to keep:
 # a test names a fixture by its test-disks/ path or through
@@ -48,8 +50,8 @@ LWEXT4='lwext4_report\(|lwext4_write\(|lwext4_refusal\('
 
 tier="${1:-}"
 case "$tier" in
-    unit|images|oracle|kernel|kernel-saves|lwext4|rest) ;;
-    *) echo "usage: test-targets.sh unit|images|oracle|kernel|kernel-saves|lwext4|rest" >&2; exit 2 ;;
+    unit|images|oracle|kernel|kernel-saves|lwext4|rest|guest-fast|guest-saves) ;;
+    *) echo "usage: test-targets.sh unit|images|oracle|kernel|kernel-saves|lwext4|rest|guest-fast|guest-saves" >&2; exit 2 ;;
 esac
 
 targets=(--test main)
@@ -57,7 +59,7 @@ filters=()
 if [[ "$tier" == unit ]]; then
     targets=(--lib --bins "${targets[@]}")
     filters+=(--skip needs_host::)
-elif [[ "$tier" == rest ]]; then
+elif [[ "$tier" == rest || "$tier" == guest-fast ]]; then
     # No target named: cargo runs all of them, the documentation tests included.
     targets=()
 fi
@@ -82,7 +84,11 @@ for f in "$REPO"/tests/*.rs; do
     fi
     case "$name" in
         fuzz_decoders|fuzz_smoke|wasm)
-            [[ "$tier" != rest ]] || continue
+            [[ "$tier" != rest && "$tier" != guest-fast ]] || continue
+            if [[ "$tier" == guest-saves && ( "$selected" == kernel-saves || "$selected" == lwext4 ) ]]; then
+                echo "test-targets.sh: $name needs real waits outside the main test target" >&2
+                exit 1
+            fi
             [[ "$selected" != "$tier" ]] || targets+=(--test "$name")
             ;;
         *)
@@ -90,7 +96,17 @@ for f in "$REPO"/tests/*.rs; do
                 echo "test-targets.sh: register $name in tests/main.rs" >&2
                 exit 1
             fi
-            if [[ "$tier" == rest ]]; then
+            if [[ "$tier" == guest-fast || "$tier" == guest-saves ]]; then
+                case "$selected" in
+                    kernel-saves|lwext4)
+                        if [[ "$tier" == guest-fast ]]; then
+                            filters+=(--skip "suites::$name::")
+                        else
+                            filters+=("suites::$name::")
+                        fi
+                        ;;
+                esac
+            elif [[ "$tier" == rest ]]; then
                 case "$selected" in
                     oracle|kernel|kernel-saves|lwext4) filters+=(--skip "suites::$name::") ;;
                 esac
@@ -100,4 +116,8 @@ for f in "$REPO"/tests/*.rs; do
             ;;
     esac
 done
+if [[ "$tier" == guest-saves && "${#filters[@]}" == 0 ]]; then
+    echo "test-targets.sh: guest-saves selected no suites" >&2
+    exit 1
+fi
 printf '%s\n' ${targets[@]+"${targets[@]}"} -- "${filters[@]}"

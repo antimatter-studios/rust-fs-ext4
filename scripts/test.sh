@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # test.sh [cargo test args...]  run the suite in an owned scratch directory
 # test.sh --print-temp-dir      print that directory and exit
+# test.sh --guest-fast|--guest-saves [libtest options]  run one guest tier
 #
 # SCRATCH LIVES IN THE REPOSITORY, always: tmp/ (gitignored), and never
 # the system temporary directory or a runner-supplied one. The oracle
@@ -102,6 +103,26 @@ if [[ "${1:-}" == "--print-temp-dir" ]]; then
     printf '%s\n' "$FS_EXT4_TEST_TMPDIR"
     exit 0
 fi
+
+case "${1:-}" in
+    --guest-fast|--guest-saves)
+        tier="${1#--}"
+        shift
+        # Libtest combines positional filters with OR. Only pass options
+        # from the guest runner, never another test-name selector.
+        selections="$(bash "$REPO/scripts/test-targets.sh" "$tier")"
+        tier_args=()
+        while IFS= read -r arg; do
+            tier_args+=("$arg")
+        done <<< "$selections"
+        set -- --locked --profile test-opt "${tier_args[@]}" "$@"
+        if [[ "$tier" == guest-fast ]]; then
+            export FS_EXT4_TEST_SKIP_DISK_WAIT=1
+        else
+            unset FS_EXT4_TEST_SKIP_DISK_WAIT
+        fi
+        ;;
+esac
 
 # THE RUN IS A SESSION ON THE SHARED GUEST. An oracle or kernel test brings the
 # harness guest up from inside its own process; every repository on the machine
