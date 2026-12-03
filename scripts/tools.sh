@@ -61,18 +61,19 @@ packages() {
 }
 
 install_linux() {
-    local sudo="" pkgs
+    local pkgs prefix=()
     # shellcheck disable=SC2046  # one word per package
     pkgs="$(packages 2 $(missing))"
-    [ "$(id -u)" -eq 0 ] || sudo="sudo"
     if ! command -v apt-get >/dev/null 2>&1; then
         echo "tools: no apt-get on this Linux host; install with its package manager: $pkgs" >&2
         exit 1
     fi
+    if (( EUID != 0 )); then
+        prefix=(--via sudo)
+    fi
     echo "tools: installing with apt-get: $pkgs"
     # shellcheck disable=SC2086  # the package list splits into words
-    $sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $pkgs >/dev/null ||
-        { $sudo apt-get update -qq && $sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $pkgs >/dev/null; }
+    bash "$REPO/scripts/ci-ensure-packages.sh" "${prefix[@]}" $pkgs
 }
 
 gap="$(missing)"
