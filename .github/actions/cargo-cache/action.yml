@@ -1,0 +1,30 @@
+name: cargo cache
+description: >
+  Restore a Cargo cache, and save it after the job except in a merge-queue run.
+  A queue run's save belongs to its temporary gh-readonly-queue ref, which no
+  other run can read, so it only takes space from the caches main saves.
+inputs:
+  path:
+    description: Paths to cache, one per line
+    required: true
+  key:
+    description: The exact cache key
+    required: true
+  restore-keys:
+    description: Key prefixes to fall back to, one per line
+    default: ''
+runs:
+  using: composite
+  steps:
+    - if: github.event_name != 'merge_group'
+      uses: actions/cache@v4
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ inputs.key }}
+        restore-keys: ${{ inputs.restore-keys }}
+    - if: github.event_name == 'merge_group'
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ inputs.key }}
+        restore-keys: ${{ inputs.restore-keys }}

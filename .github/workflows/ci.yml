@@ -238,7 +238,7 @@ jobs:
       # compile into the tier log -- 714 lines against the unit budget of
       # 700, measured on #370, where a warm run prints about 645.
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: ./.github/actions/cargo-cache
         with:
           path: |
             ~/.cargo/registry
@@ -388,7 +388,7 @@ jobs:
       - name: Install pinned Rust
         run: scripts/ci-install-rust.sh --component rustfmt --component clippy
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: ./.github/actions/cargo-cache
         with:
           path: |
             ~/.cargo/registry
@@ -478,7 +478,7 @@ jobs:
       - name: Install pinned Rust
         run: scripts/ci-install-rust.sh --component rustfmt --component clippy
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: ./.github/actions/cargo-cache
         with:
           path: |
             ~/.cargo/registry
@@ -608,7 +608,7 @@ jobs:
         with:
           node-version: '22'
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: ./.github/actions/cargo-cache
         with:
           path: |
             ~/.cargo/registry
@@ -730,7 +730,7 @@ jobs:
       - name: Ensure rustup for the MSRV check
         run: scripts/ci-install-rust.sh --rustup-only
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: ./.github/actions/cargo-cache
         with:
           path: |
             ~/.cargo/registry
@@ -771,7 +771,7 @@ jobs:
       - name: Install pinned Rust
         run: scripts/ci-install-rust.sh
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: ./.github/actions/cargo-cache
         with:
           path: |
             ~/.cargo/registry
