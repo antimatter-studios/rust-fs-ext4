@@ -105,16 +105,20 @@ fn fill_groups_before(path: &str, target: usize) {
         let start = (0..bits).find(|&b| !used(b)).expect("a free bit");
         let len = (start..bits).take_while(|&b| !used(b)).count() as u64;
         let name = format!("/fill-{k}");
-        fs.apply_create(&name, 0o644).expect("create filler");
         if fs.flavor.uses_extents() {
-            fs.apply_pwrite(&name, 0, &vec![0xF1; (len * BS) as usize])
-                .expect("write filler");
+            // Reserved, not written: only the allocation matters, and every
+            // case copies what the base holds.
+            let ino = fs.apply_create(&name, 0o644).expect("create filler");
+            fs.apply_fallocate_keep_size(ino, 0, len * BS)
+                .expect("allocate filler");
         } else {
+            fs.apply_create(&name, 0o644).expect("create filler");
             // A block-mapped file is replaced in one transaction, so it is
             // kept well inside the 16 MiB journal. It takes its indirect
             // blocks from the same run, so the data is the run less those.
             // Where no size fills it exactly, the block left over is the
-            // next run.
+            // next run. Nothing reads the data, and zeros stay holes in the
+            // copies.
             let take = len.min(2048);
             let data = (1..=take as u32)
                 .rev()
@@ -123,7 +127,7 @@ fn fill_groups_before(path: &str, target: usize) {
                         <= take
                 })
                 .expect("one data block fits any run");
-            fs.apply_replace_file_content(&name, &vec![0xF1; data as usize * BS as usize])
+            fs.apply_replace_file_content(&name, &vec![0; data as usize * BS as usize])
                 .expect("write filler");
         }
     }
