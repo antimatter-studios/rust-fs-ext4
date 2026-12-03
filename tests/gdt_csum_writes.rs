@@ -174,8 +174,6 @@ fn large_write_and_check(tag: &str, sixty_four: bool, block_size: u32) {
         fs.dev.flush().expect("flush");
     }
     fs_ext4_test_support::assert_e2fsck_clean(&path, &format!("{tag}: after the driver's writes"));
-    let expected = format!("{path}.expected");
-    std::fs::write(&expected, &large).expect("write expected contents");
     let out = oracle("debugfs")
         .args(["-R", "cat /unrelated.txt", &path])
         .output();
@@ -190,8 +188,11 @@ fn large_write_and_check(tag: &str, sixty_four: bool, block_size: u32) {
         .args(["-R", &format!("dump /large.bin {dumped}"), &path])
         .judged()
         .clean("debugfs dump");
-    fs_ext4_test_support::assert_files_equal(&expected, &dumped);
-    let _ = std::fs::remove_file(expected);
+    assert_eq!(
+        fs_ext4_test_support::first_different_offset_from_bytes(&large, &dumped).unwrap(),
+        None,
+        "[{tag}] debugfs read /large.bin back differently at this byte offset"
+    );
     let _ = std::fs::remove_file(dumped);
     let _ = std::fs::remove_file(&path);
 }
