@@ -221,12 +221,8 @@ jobs:
     runs-on: ${{ needs.unit-gate.outputs.runner }}
     steps:
       - uses: actions/checkout@v4
-      - name: C toolchain for the gated runner
-        # Only a self-hosted Linux runner lacks it; the hosted image has it.
-        run: |
-          if [ "$RUNNER_OS" = Linux ] && [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
-            sudo apt-get update && sudo apt-get install -y build-essential
-          fi
+      - name: Ensure C toolchain packages
+        run: scripts/ci-ensure-build-packages.sh sudo
       - name: Install chore
         # Pinned (CHORE_VERSION) and checked against the release's
         # checksums: the siblings, the tools and the tests all come
@@ -236,10 +232,8 @@ jobs:
         # rust-fs-core (for its scripts) and fs-linux-test-harness, at
         # the refs pinned in chores.yml.
         run: chore siblings
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - name: Install pinned Rust
+        run: scripts/ci-install-rust.sh --component rustfmt --component clippy
       # restore-keys: any Cargo.lock change (fuzz/Cargo.lock included) misses
       # the exact key, and a cold start prints every crate download and
       # compile into the tier log -- 714 lines against the unit budget of
@@ -335,12 +329,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - name: C toolchain for the gated runner
-        # Only a self-hosted Linux runner lacks it; the hosted image has it.
-        run: |
-          if [ "$RUNNER_OS" = Linux ] && [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
-            sudo apt-get update && sudo apt-get install -y build-essential
-          fi
+      - name: Ensure C toolchain packages
+        run: scripts/ci-ensure-build-packages.sh sudo
       - name: Install chore
         run: scripts/ci-install-chore.sh
       - name: chore siblings
@@ -384,20 +374,14 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - name: C toolchain for the gated runner
-        # Only a self-hosted Linux runner lacks it; the hosted image has it.
-        run: |
-          if [ "$RUNNER_OS" = Linux ] && [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
-            sudo apt-get update && sudo apt-get install -y build-essential
-          fi
+      - name: Ensure C toolchain packages
+        run: scripts/ci-ensure-build-packages.sh sudo
       - name: Install chore
         run: scripts/ci-install-chore.sh
       - name: chore siblings
         run: chore siblings
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - name: Install pinned Rust
+        run: scripts/ci-install-rust.sh --component rustfmt --component clippy
       - name: Cache cargo
         uses: actions/cache@v4
         with:
@@ -480,20 +464,14 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - name: C toolchain for the gated runner
-        # Only a self-hosted Linux runner lacks it; the hosted image has it.
-        run: |
-          if [ "$RUNNER_OS" = Linux ] && [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
-            sudo apt-get update && sudo apt-get install -y build-essential
-          fi
+      - name: Ensure C toolchain packages
+        run: scripts/ci-ensure-build-packages.sh sudo
       - name: Install chore
         run: scripts/ci-install-chore.sh
       - name: chore siblings
         run: chore siblings
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - name: Install pinned Rust
+        run: scripts/ci-install-rust.sh --component rustfmt --component clippy
       - name: Cache cargo
         uses: actions/cache@v4
         with:
@@ -549,12 +527,8 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-      - name: C toolchain for the gated runner
-        # Only a self-hosted Linux runner lacks it; the hosted image has it.
-        run: |
-          if [ "$RUNNER_OS" = Linux ] && [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
-            sudo apt-get update && sudo apt-get install -y build-essential
-          fi
+      - name: Ensure C toolchain packages
+        run: scripts/ci-ensure-build-packages.sh sudo
       - name: Install chore
         run: scripts/ci-install-chore.sh
       - name: chore siblings
@@ -616,15 +590,14 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: C toolchain for the gated runner
-        if: runner.environment == 'self-hosted'
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+      - name: Ensure C toolchain packages
+        run: scripts/ci-ensure-build-packages.sh sudo
       - name: Install chore
         run: scripts/ci-install-chore.sh
       - name: chore siblings
         run: chore siblings
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust
+        run: scripts/ci-install-rust.sh --target wasm32-unknown-unknown
       - name: Install Node
         uses: actions/setup-node@v4
         with:
@@ -731,15 +704,14 @@ jobs:
     runs-on: ${{ needs.msrv-gate.outputs.runner }}
     steps:
       - uses: actions/checkout@v4
-      - name: C toolchain for the gated runner
-        if: runner.environment == 'self-hosted'
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+      - name: Ensure C toolchain packages
+        run: scripts/ci-ensure-build-packages.sh sudo
       - name: Install chore
         run: scripts/ci-install-chore.sh
       - name: chore siblings
         run: chore siblings
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Ensure rustup for the MSRV check
+        run: scripts/ci-install-rust.sh --rustup-only
       - name: Cache cargo
         uses: actions/cache@v4
         with:
@@ -773,15 +745,14 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: C toolchain for the gated runner
-        if: runner.environment == 'self-hosted'
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+      - name: Ensure C toolchain packages
+        run: scripts/ci-ensure-build-packages.sh sudo
       - name: Install chore
         run: scripts/ci-install-chore.sh
       - name: chore siblings
         run: chore siblings
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust
+        run: scripts/ci-install-rust.sh
       - name: Cache cargo
         uses: actions/cache@v4
         with:
@@ -844,12 +815,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: C toolchain for the gated runner
-        # Only a self-hosted Linux runner lacks it; the hosted image has it.
-        run: |
-          if [ "$RUNNER_OS" = Linux ] && [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
-            sudo apt-get update && sudo apt-get install -y build-essential
-          fi
+      - name: Ensure C toolchain packages
+        run: scripts/ci-ensure-build-packages.sh sudo
       - name: Install chore
         run: scripts/ci-install-chore.sh
       - name: chore check:provenance
