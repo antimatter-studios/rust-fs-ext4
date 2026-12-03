@@ -217,7 +217,7 @@ impl Fixture {
 
     fn copy(&self, name: &str) -> PathBuf {
         let path = self.dir.join(format!("{name}.img"));
-        fs::copy(&self.pending, &path).unwrap();
+        fs_ext4_test_support::copy_file_sparse(&self.pending, &path).unwrap();
         path
     }
 

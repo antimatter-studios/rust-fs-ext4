@@ -27,7 +27,7 @@ fn scratch(tag: &str) -> PathBuf {
         "fs_ext4_capi_chmod_chown_{tag}_{}_{n}.img",
         std::process::id()
     ));
-    fs::copy(SRC, &dst).expect("copy fixture image");
+    fs_ext4_test_support::copy_file_sparse(SRC, &dst).expect("copy fixture image");
     dst
 }
 

@@ -23,7 +23,7 @@ fn scratch(label: &str) -> PathBuf {
         "fs_ext4_capi_wf_csum_{label}_{}_{n}.img",
         std::process::id()
     ));
-    fs::copy(SRC, &dst).unwrap();
+    fs_ext4_test_support::copy_file_sparse(SRC, &dst).unwrap();
     dst
 }
 
