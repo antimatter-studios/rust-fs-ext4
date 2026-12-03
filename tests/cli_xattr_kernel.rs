@@ -22,6 +22,8 @@
 //! of NAME, and leave everything else on its inode readable, `/raw`'s
 //! content included, which must be the bytes the guest's `od` read.
 
+// test-disk-waits: real
+
 use crate::cli_support;
 
 use std::collections::BTreeMap;
@@ -60,7 +62,6 @@ mkdir dir
 setfattr -n user.dir -v dirvalue dir
 ln -s many link
 setfattr -h -n trusted.link -v 0x6c696e6b link
-sync
 "#;
 
 const PATHS: [&str; 7] = ["/", "/none", "/small", "/many", "/raw", "/dir", "/link"];

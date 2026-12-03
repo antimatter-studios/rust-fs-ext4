@@ -10,7 +10,7 @@
 #   oracle  every tests/*.rs that runs an e2fsprogs tool (in the VM)
 #   kernel  every tests/*.rs that mounts one of our images with the real
 #           kernel (in the VM), and whose scripts ask for no save there
-#   kernel-saves  the same, for a file with a `sync` in a guest script:
+#   kernel-saves  the same, for a file with a guest `sync` or real-wait marker:
 #           those wait for the host's disk too, the rest of the kernel
 #           tier does not (tests/disk_wait)
 #   lwext4  every tests/*.rs that asks lwext4 — a third implementation,
@@ -75,8 +75,11 @@ for f in "$REPO"/tests/*.rs; do
         selected=lwext4
     elif grep -qE "$KERNEL" "$f"; then
         selected=kernel
-        # A comment that says the word asks for nothing.
-        ! grep -vE '^[[:space:]]*//' "$f" | grep -E "$SAVES" >/dev/null || selected=kernel-saves
+        # Keep the real-wait tier when a redundant guest-global save was removed.
+        if grep -Fxq '// test-disk-waits: real' "$f" ||
+            grep -vE '^[[:space:]]*//' "$f" | grep -E "$SAVES" >/dev/null; then
+            selected=kernel-saves
+        fi
     elif grep -qE "$TOOL" "$f"; then
         selected=oracle
     elif grep -qE "$HOST" "$f"; then

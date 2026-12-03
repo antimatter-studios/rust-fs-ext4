@@ -21,7 +21,7 @@ use fs_ext4_test_support::{guest_kernel_write, oracle};
 const FORMAT: &str = "%i|%f|%u|%g|%h|%s|%b|%B|%X|%x|%Y|%y|%Z|%z|%W|%w|%t|%T";
 
 fn stat_script(fill: &str, paths: &[&str]) -> String {
-    let mut script = format!("cd \"$MNT\"\n{fill}sync\n");
+    let mut script = format!("cd \"$MNT\"\n{fill}sync -f \"$MNT\"\n");
     for path in paths {
         let at = if *path == "/" { "." } else { &path[1..] };
         script.push_str(&format!(

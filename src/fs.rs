@@ -12989,7 +12989,7 @@ mod dir_block_role_tests {
         fn a_kernel_grown_tree_is_classified_as_debugfs_reads_it() {
             let image = volume("kernel", None);
             let script = format!(
-                "mkdir \"$MNT/d\"\ncd \"$MNT/d\"\nfor i in $(seq 0 699); do : > \"$(printf 'entry_%04d_' $i){}\"; done\nsync\n",
+                "mkdir \"$MNT/d\"\ncd \"$MNT/d\"\nfor i in $(seq 0 699); do : > \"$(printf 'entry_%04d_' $i){}\"; done\n",
                 "n".repeat(180)
             );
             let out = fs_ext4_test_support::guest_kernel_write(&image, &script);

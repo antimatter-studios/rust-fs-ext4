@@ -17,6 +17,8 @@
 //! reason, leaving the image byte-identical. Where two reasons apply, the
 //! kernel's choice of one is part of what is compared.
 
+// test-disk-waits: real
+
 use crate::cli_support;
 
 use cli_support::*;
@@ -101,7 +103,6 @@ fn ln_makes_links_the_kernel_then_sees() {
          head -c 5000 /dev/urandom > f\n\
          head -c 6000 /dev/urandom > a/g\n\
          ln -s f s\n\
-         sync\n\
          {LISTING}"
     );
     let before = listing(&guest_kernel_write(&img, &fill));
@@ -447,8 +448,7 @@ fn ln_refuses_what_the_kernel_refuses() {
          printf m > many\n\
          ln -s d dl\n\
          ln -s f fl\n\
-         ln -s missing dangle\n\
-         sync\n",
+         ln -s missing dangle\n",
         &cases,
     );
 

@@ -16,6 +16,8 @@
 //! directory and a dangling one with more path after it are not compared;
 //! `tests/cli/test-write.sh` holds what `fs.ext4` does with them.
 
+// test-disk-waits: real
+
 use crate::cli_support;
 
 use cli_support::*;
@@ -105,7 +107,6 @@ fn mkdir_parents_makes_a_chain_the_kernel_then_sees() {
          mkdir -p have/deep twin/a/b/c\n\
          head -c 5000 /dev/urandom > have/file\n\
          ln -s have dirlink\n\
-         sync\n\
          {LISTING}"
     );
     let before = listing(&guest_kernel_write(&img, &fill));
@@ -256,7 +257,6 @@ fn mkdir_parents_refuses_what_the_kernel_refuses() {
          printf y > have/file\n\
          ln -s file filelink\n\
          ln -s nowhere dangle\n\
-         sync\n\
          refuse() {\n\
          \x20   if out=\"$(LC_ALL=C mkdir -p -- \"$1\" 2>&1)\"; then\n\
          \x20       printf '%s|NOT REFUSED\\n' \"$1\"\n\

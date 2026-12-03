@@ -54,7 +54,6 @@ done
 dd if=/dev/urandom of="$MNT/big" bs=1024 count=3072 status=none
 ln -s short "$MNT/s1"
 ln -s "$(printf 'long/%.0s' $(seq 1 30))" "$MNT/s2"
-sync
 cd "$MNT"
 sha256sum frag big d/f0 d/f39
 "#;
@@ -462,7 +461,6 @@ fn inline_and_hashed_directories() {
 mkdir "$MNT/small" "$MNT/big"
 touch "$MNT/small/a" "$MNT/small/b"
 for i in $(seq 1 400); do touch "$MNT/big/a-file-with-a-long-name-$i"; done
-sync
 "#,
     );
     let volume = Volume::open(&image);

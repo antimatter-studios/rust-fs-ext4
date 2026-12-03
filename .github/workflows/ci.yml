@@ -349,10 +349,13 @@ jobs:
           key: ${{ steps.vm-host.outputs.box-cache-key }}
       - name: chore fixtures
         run: chore fixtures
+      - name: Pack fixtures with their sparse extents
+        run: tar --sparse -czf "$RUNNER_TEMP/fixtures.tar.gz" test-disks/*.img
       - uses: actions/upload-artifact@v4
         with:
           name: fixtures
-          path: test-disks/*.img
+          path: ${{ runner.temp }}/fixtures.tar.gz
+          compression-level: 0
           if-no-files-found: error
           retention-days: 7
 
@@ -408,7 +411,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: fixtures
-          path: test-disks
+          path: ${{ runner.temp }}
+      - name: Unpack sparse fixtures
+        run: |
+          tar -xzf "$RUNNER_TEMP/fixtures.tar.gz"
+          rm -- "$RUNNER_TEMP/fixtures.tar.gz"
       # THE EVIDENCE, NOT THE CLAIM. e2fsprogs cannot be removed from an
       # Ubuntu runner — it is essential — so instead every one of its
       # programs is replaced with a stub that fails loudly. Nothing this
@@ -483,7 +490,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: fixtures
-          path: test-disks
+          path: ${{ runner.temp }}
+      - name: Unpack sparse fixtures
+        run: |
+          tar -xzf "$RUNNER_TEMP/fixtures.tar.gz"
+          rm -- "$RUNNER_TEMP/fixtures.tar.gz"
       - name: chore lint
         run: chore lint
       - name: chore test:unit
@@ -548,7 +559,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: fixtures
-          path: test-disks
+          path: ${{ runner.temp }}
+      - name: Unpack sparse fixtures
+        run: |
+          tar -xzf "$RUNNER_TEMP/fixtures.tar.gz"
+          rm -- "$RUNNER_TEMP/fixtures.tar.gz"
       # No Rust on the runner: the toolchain that matters is the one the
       # guest installs from rust-toolchain.toml. That is the point of the
       # job — on a Mac there is no usable host toolchain for these tests

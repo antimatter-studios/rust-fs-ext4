@@ -55,13 +55,13 @@ mkfs_det() {
 EXT_DET="hash_seed=$HASH_SEED"
 
 # finish <image> [check] — unmount, then copy the finished image out,
-# keeping it sparse (largedir is 192 MiB of mostly nothing).
+# keeping it sparse (largedir is 192 MiB of mostly nothing). Clean unmount
+# writes the loop filesystem before we copy its backing file.
 #
 # A <check> function, when given, reads the unmounted image before it is
 # copied, so an image that fails it never reaches <output-dir>.
 finish() {
     local img="$1" check="${2:-}"
-    sync
     umount "$MNT"
     if [ -n "$check" ]; then
         "$check" "$WORK/$img"
@@ -263,12 +263,12 @@ build_whole_disk() {
     mkdir -p "$MNT/subdir"
     echo 'nested' > "$MNT/subdir/nested.txt"
     ln -s test.txt "$MNT/link.txt"
-    sync
     umount "$MNT"
     losetup -d "$LOOP"
     LOOP=""
     cp --sparse=always "$WORK/$img" "$OUTPUT_DIR/$img.partial"
     mv -f "$OUTPUT_DIR/$img.partial" "$OUTPUT_DIR/$img"
+    rm -f "$WORK/$img"
     echo "[guest] built $img"
 }
 

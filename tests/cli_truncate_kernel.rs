@@ -24,7 +24,7 @@ use crate::cli_support;
 
 use cli_support::*;
 use fs_ext4_test_support::{assert_e2fsck_clean, guest_kernel_write, oracle};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 /// Every regular file in the root of the kernel's mount, one line each:
 /// `name|size|blocks|content`, the blocks being what `stat` reports
@@ -136,13 +136,13 @@ fn truncate_sets_lengths_the_kernel_then_sees() {
             });
         }
     }
-    fill.push_str("sync\n");
+    fill.push_str("sync -f \"$MNT\"\n");
     for (name, _, lengths) in &cases {
         for size in *lengths {
             fill.push_str(&format!("truncate -s {size} twin-{name}\n"));
         }
     }
-    fill.push_str(&format!("sync\n{LISTING}"));
+    fill.push_str(&format!("sync -f \"$MNT\"\n{LISTING}"));
     let before = listing(&guest_kernel_write(&img, &fill));
     assert_eq!(before["twin-hole"].size, 300000, "{before:?}");
 
@@ -237,7 +237,6 @@ fn truncate_refuses_what_the_kernel_refuses() {
          chattr +i locked\n\
          printf w > appending\n\
          chattr +a appending\n\
-         sync\n\
          refuse() {\n\
          \x20   if out=\"$(LC_ALL=C truncate -s 0 -- \"$1\" 2>&1)\"; then\n\
          \x20       printf '%s|NOT REFUSED\\n' \"$1\"\n\
@@ -297,9 +296,9 @@ fn truncate_of_a_block_mapped_file_grows_and_will_not_shrink() {
          head -c 20000 /dev/urandom > src\n\
          head -c 20000 src > ours\n\
          head -c 20000 src > twin\n\
-         sync\n\
+         sync -f \"$MNT\"\n\
          truncate -s 65536 twin\n\
-         sync\n\
+         sync -f \"$MNT\"\n\
          {LISTING}"
     );
     let before = listing(&guest_kernel_write(&img, &fill));
@@ -442,6 +441,7 @@ fn truncate_refuses_sizes_past_the_mapping_limit_the_kernel_enforces() {
         }
         assert!(refused.stdout.is_empty(), "stdout: {}", stdout(&refused));
         fs_ext4_test_support::assert_files_equal(&img, &image);
+        discard_files([Path::new(&img), image.as_path()]);
     }
     assert!(
         wrong.is_empty(),

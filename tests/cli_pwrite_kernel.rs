@@ -217,11 +217,11 @@ fn write_at_writes_what_dd_writes_where_the_kernel_then_sees_it() {
     for (name, how, _, _) in &cases {
         fill.push_str(&made(name, how));
     }
-    fill.push_str("sync\n");
+    fill.push_str("sync -f \"$MNT\"\n");
     for (name, _, at, len) in &cases {
         fill.push_str(&dd(&format!("twin-{name}"), *at, *len));
     }
-    fill.push_str(&format!("sync\n{LISTING}"));
+    fill.push_str(&format!("sync -f \"$MNT\"\n{LISTING}"));
     let before = listing(&guest_kernel_write(&img, &fill));
     assert_eq!(before["twin-hole"].size, 413696, "{before:?}");
     assert_eq!(before["twin-past"].size, 50100, "{before:?}");
@@ -297,7 +297,6 @@ fn write_at_refuses_what_the_kernel_refuses() {
          chattr +i locked\n\
          printf w > appending\n\
          chattr +a appending\n\
-         sync\n\
          refuse() {\n\
          \x20   if out=\"$(printf v | LC_ALL=C dd of=\"$1\" conv=notrunc status=none 2>&1)\"; then\n\
          \x20       printf '%s|NOT REFUSED\\n' \"$1\"\n\
@@ -352,7 +351,7 @@ fn write_at_into_a_block_mapped_file_is_refused() {
     let fill = format!(
         "cd \"$MNT\"\n\
          head -c 20000 /dev/urandom > ours\n\
-         sync\n\
+         sync -f \"$MNT\"\n\
          {LISTING}"
     );
     let before = listing(&guest_kernel_write(&img, &fill));
@@ -389,11 +388,11 @@ fn write_at_into_inline_data_matches_the_kernel() {
     for (name, how, _, _) in &cases {
         fill.push_str(&made(name, how));
     }
-    fill.push_str("sync\n");
+    fill.push_str("sync -f \"$MNT\"\n");
     for (name, _, at, len) in &cases {
         fill.push_str(&dd(&format!("twin-{name}"), *at, *len));
     }
-    fill.push_str(&format!("sync\n{LISTING}"));
+    fill.push_str(&format!("sync -f \"$MNT\"\n{LISTING}"));
     let before = listing(&guest_kernel_write(&img, &fill));
     // The kernel's stat counts an inline file's bytes in 512-byte sectors
     // (40 bytes: 1), where a file in a 4096-byte block counts all 8 of it.
