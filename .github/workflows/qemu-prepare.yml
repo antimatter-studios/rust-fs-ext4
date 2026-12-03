@@ -35,13 +35,27 @@ env:
   CHORE_VERSION: '0.11.0'
 
 jobs:
+  environment-gate:
+    if: >-
+      github.actor == 'christhomas' && github.triggering_actor == 'christhomas' &&
+      (github.event.sender.login == 'christhomas' || github.event.sender.login == '') &&
+      (github.event.pull_request.user.login == 'christhomas' || github.event.pull_request.user.login == '')
+    runs-on: antimatter-vps-gate
+    timeout-minutes: 1
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - id: pick
+        run: runner-gate pick linux-x64
+
   environment:
     name: publish-runner-x86_64
     if: >-
       github.actor == 'christhomas' && github.triggering_actor == 'christhomas' &&
       (github.event.sender.login == 'christhomas' || github.event.sender.login == '') &&
       (github.event.pull_request.user.login == 'christhomas' || github.event.pull_request.user.login == '')
-    runs-on: vps-linux-x64
+    needs: environment-gate
+    runs-on: ${{ needs.environment-gate.outputs.runner }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -63,9 +77,27 @@ jobs:
           name: runner-environment-x86_64
           path: runner-digest.txt
 
+  # One pick per matrix leg: the output is named by the leg's architecture.
+  prepare-gate:
+    needs: environment
+    if: >-
+      github.actor == 'christhomas' && github.triggering_actor == 'christhomas' &&
+      (github.event.sender.login == 'christhomas' || github.event.sender.login == '') &&
+      (github.event.pull_request.user.login == 'christhomas' || github.event.pull_request.user.login == '')
+    runs-on: antimatter-vps-gate
+    timeout-minutes: 1
+    outputs:
+      x86_64: ${{ steps.pick-x86_64.outputs.runner }}
+      aarch64: ${{ steps.pick-aarch64.outputs.runner }}
+    steps:
+      - id: pick-x86_64
+        run: runner-gate pick linux-x64-kvm
+      - id: pick-aarch64
+        run: runner-gate pick linux-arm64
+
   prepare:
     name: prepare-${{ matrix.arch }}
-    needs: environment
+    needs: [environment, prepare-gate]
     if: >-
       github.actor == 'christhomas' && github.triggering_actor == 'christhomas' &&
       (github.event.sender.login == 'christhomas' || github.event.sender.login == '') &&
@@ -75,12 +107,12 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runner: ubuntu-24.04
+            requested: linux-x64-kvm
             accelerator: kvm
           - arch: aarch64
-            runner: ubuntu-24.04-arm
+            requested: linux-arm64
             accelerator: tcg
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ needs.prepare-gate.outputs[matrix.arch] }}
     timeout-minutes: ${{ inputs.workload == 'full' && 180 || 45 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -100,8 +132,8 @@ jobs:
           mode: prepare
           arch: ${{ matrix.arch }}
           accelerator: ${{ matrix.accelerator }}
-          requested-runner: ${{ matrix.runner }}
-          selected-runner: ${{ matrix.runner }}
+          requested-runner: ${{ matrix.requested }}
+          selected-runner: ${{ needs.prepare-gate.outputs[matrix.arch] }}
           workload: ${{ inputs.workload || 'single' }}
       - name: Verify published guest on a fresh warm overlay
         env:

@@ -36,6 +36,8 @@ qemu_args() {
     if [ "$accel" = tcg ]; then cpu="${QEMU_TCG_CPU:-max}"; accelerator="${QEMU_TCG_ACCEL:-tcg,thread=multi}"; fi
     if [ "$accel" = hvf ]; then accelerator=hvf; fi
     [ "$arch" != aarch64 ] || machine=virt
+    # What the timing line and result.json report as this guest's setup.
+    qemu_summary="machine=$machine cpu=$cpu accel=$accelerator memory_mib=2048 smp=2"
     command_args=("qemu-system-$arch" -machine "$machine" -accel "$accelerator"
         -cpu "$cpu" -m 2048 -smp 2 -display none -monitor none -no-reboot
         -serial "file:$console" -drive "file=$disk,if=virtio,format=qcow2,discard=unmap"
@@ -91,6 +93,8 @@ progress() {
 cleanup() {
     status=$?
     trap - EXIT
+    failed_phase="$(cat "$state/phase" 2>/dev/null || true)"
+    printf '[%s] stopping; status=%s; phase=%s\n' "$(date -u +%FT%TZ)" "$status" "$failed_phase"
     if [ -n "$sampler_pid" ]; then
         kill "$sampler_pid" 2>/dev/null || true
         wait "$sampler_pid" 2>/dev/null || true
@@ -104,15 +108,27 @@ cleanup() {
         if kill -0 "$qemu_pid" 2>/dev/null; then kill -KILL "$qemu_pid" 2>/dev/null || true; fi
         wait "$qemu_pid" 2>/dev/null || true
     fi
-    python3 - "$state/result.json" "$arch" "$accel" "$workload" "$started" "$status" "$action" <<'PY'
+    # One line per guest step, whatever the outcome: where it ran, how the
+    # guest was emulated, how long it took to boot and how long the work
+    # beside it or in it took. Unknown is said, not guessed.
+    boot_seconds="$(cat "$state/boot-seconds.txt" 2>/dev/null || echo unknown)"
+    workload_seconds="$(cat "$state/workload-seconds.txt" 2>/dev/null || echo unknown)"
+    printf '[%s] timing runner=%s arch=%s accelerator=%s qemu=[%s] host_cpus=%s build_jobs=%s test_jobs=%s boot_seconds=%s workload_seconds=%s elapsed_seconds=%s status=%s\n' \
+        "$(date -u +%FT%TZ)" "${RUNNER_NAME:-${BENCH_RUNNER_NAME:-local}}" "$arch" "$accel" "${qemu_summary:-unknown}" \
+        "$(nproc 2>/dev/null || echo unknown)" "${CARGO_BUILD_JOBS:-unset}" "${RUST_TEST_THREADS:-unset}" \
+        "$boot_seconds" "$workload_seconds" "$(( $(date +%s) - started ))" "$status" | tee "$state/timing.txt"
+    python3 - "$state/result.json" "$arch" "$accel" "$workload" "$started" "$status" "$action" "$failed_phase" \
+        "$boot_seconds" "$workload_seconds" "${qemu_summary:-unknown}" <<'PY'
 import json, os, pathlib, sys, time
-path, arch, accel, workload, started, status, purpose = sys.argv[1:]
+path, arch, accel, workload, started, status, purpose, phase, boot, work, qemu = sys.argv[1:]
 finished = int(time.time())
+def seconds(value):
+    return int(value) if value.isdigit() else None
 samples = pathlib.Path(path).with_name("qemu-rss-kib.txt")
 rss = [int(line.strip()) for line in samples.read_text().splitlines() if line.strip()] if samples.exists() else []
 pathlib.Path(path).write_text(json.dumps({
     "guest_arch": arch, "accelerator": accel, "workload": workload,
-    "status": int(status), "elapsed_seconds": finished - int(started),
+    "status": int(status), "phase": phase, "elapsed_seconds": finished - int(started),
     "started_unix": int(started), "finished_unix": finished,
     "job_ready_unix": int(os.getenv("BENCH_READY_AT", started)),
     "job_arrival_unix": int(os.getenv("BENCH_JOB_STARTED_AT", started)),
@@ -126,6 +142,9 @@ pathlib.Path(path).write_text(json.dumps({
     "requested_runner": os.getenv("BENCH_REQUESTED_RUNNER", "local"),
     "selected_runner": os.getenv("BENCH_SELECTED_RUNNER", "local"),
     "run_id": os.getenv("GITHUB_RUN_ID"), "commit": os.getenv("GITHUB_SHA"),
+    "runner_name": os.getenv("RUNNER_NAME") or os.getenv("BENCH_RUNNER_NAME") or "local",
+    "qemu": qemu, "boot_seconds": seconds(boot), "workload_seconds": seconds(work),
+    "build_jobs": os.getenv("CARGO_BUILD_JOBS"), "test_jobs": os.getenv("RUST_TEST_THREADS"),
 }, indent=2) + "\n")
 PY
     rm -f "$disk" "$seed" "$state/key" "$state/key.pub" "$state/payload.tar.gz"
@@ -134,7 +153,7 @@ PY
     rm -f "$state/seed/user-data" "$state/seed/meta-data"
     rm -f "$state/seed/network-config"
     rmdir "$state/seed" 2>/dev/null || true
-    echo "QEMU benchmark: status=$status; evidence=$state"
+    echo "QEMU benchmark: status=$status; phase=$failed_phase; evidence=$state"
     if [ "$status" -ne 0 ] && [ -f "$console" ]; then tail -40 "$console" >&2; fi
     exit "$status"
 }
@@ -340,12 +359,17 @@ printf '%s\n' "$(( $(date +%s) - boot_started ))" >"$state/boot-seconds.txt"
 progress "guest ready after $(cat "$state/boot-seconds.txt")s; checking architecture"
 actual_arch="$(ssh "${ssh_args[@]}" uname -m)"
 [ "$actual_arch" = "$arch" ] || { echo "wrong guest architecture: expected $arch, got $actual_arch" >&2; exit 1; }
+# One phase per SSH call after readiness, so a failed call is named by the
+# status line and result.json rather than left as "checking architecture".
+progress "guest architecture is $actual_arch; packing the repository payload"
 COPYFILE_DISABLE=1 tar --no-xattrs -czf "$state/payload.tar.gz" --exclude=.git --exclude=target --exclude=tmp \
     --exclude=.vm-share --exclude=.vagrant --exclude='test-disks/*.img' \
     -C "$repo" .
+progress "sending the repository payload ($(( $(wc -c <"$state/payload.tar.gz") )) bytes)"
 ssh "${ssh_args[@]}" 'rm -rf /repo /rust-fs-core /benchmark-target; mkdir -p /repo /rust-fs-core; tar -xzf - -C /repo' <"$state/payload.tar.gz"
 COPYFILE_DISABLE=1 tar --no-xattrs -czf "$state/core-payload.tar.gz" --exclude=.git --exclude=target --exclude=tmp \
     -C "$repo/../rust-fs-core" .
+progress "sending the rust-fs-core payload ($(( $(wc -c <"$state/core-payload.tar.gz") )) bytes)"
 ssh "${ssh_args[@]}" 'tar -xzf - -C /rust-fs-core' <"$state/core-payload.tar.gz"
 tar -cf - -C "$state/test-bundle" test-bundle.json test-bundle.tar.gz | \
     ssh "${ssh_args[@]}" 'mkdir -p /repo/tmp/test-bundle; tar -xf - -C /repo/tmp/test-bundle'
@@ -359,8 +383,10 @@ fi
 printf 'operation=%s\nworkload_budget_seconds=%s\n' "$action" "$workload_budget" >"$state/workload-policy.txt"
 guest_operation=run
 if "$preparation"; then guest_operation=prepare; fi
+workload_started="$(date +%s)"
 ssh "${ssh_args[@]}" "cd /repo; export FLTH_GUEST=1 BENCH_GUEST_KEY='$guest_key' BENCH_OPERATION='$guest_operation'; timeout --signal=TERM --kill-after=30s '$workload_budget' bash scripts/ci-qemu-guest.sh '$arch' '$workload'" \
     2>&1 | tee "$state/workload.log" || result=$?
+printf '%s\n' "$(( $(date +%s) - workload_started ))" >"$state/workload-seconds.txt"
 progress "collecting guest results; workload status=$result"
 if [ "$result" = 124 ]; then
     printf 'Guest workload exceeded its %ss deadline; this is a timeout, not evidence of a guest crash.\n' "$workload_budget" >&2

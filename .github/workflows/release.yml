@@ -61,7 +61,7 @@ jobs:
       # The same gate as a pull request's CI, through the same chore
       # tasks: the siblings at their pinned refs (rust-fs-core for its
       # scripts), the oracle tools, the kernel-made fixtures in
-      # the fs-linux-test-harness VM (ubuntu-latest is x86_64 with KVM),
+      # the fs-linux-test-harness VM (the gate picks an x86_64 runner with KVM),
       # lint, and the whole suite -- which includes the e2fsck checks of
       # the mkfs.ext4 tool (tests/mkfs_bin_fsck_oracle.rs) that used to
       # be a job of their own here.
@@ -103,8 +103,11 @@ jobs:
   # and attaches them to this tag's release. This repository once carried
   # its own copy of all of that, and the family's copies drifted.
   #
-  # Pinned to a commit SHA, with the tag it stood for beside it: the called
-  # workflow runs with the grants below, and a tag can be moved. core-ref
+  # Pinned to a commit SHA: the called workflow runs with the grants below, and
+  # a tag can be moved. The SHA is the first whose every job, each package leg
+  # included, takes its runner from its own gate; no tag has it yet. Between
+  # core-ref's tag and this SHA core changed only workflows and their test, so
+  # the scripts the called workflow runs are the same files. core-ref
   # is the tag chores.yml pins the sibling to, and toolchain the one
   # rust-toolchain.toml pins; tests/ci_profile.rs holds all three to that.
   #
@@ -118,7 +121,7 @@ jobs:
       contents: write
       id-token: write
       attestations: write
-    uses: antimatter-studios/rust-fs-core/.github/workflows/release-cli.yml@eb057d1ba40ddfd78007660ea58ecd24181627bd # v0.5.1
+    uses: antimatter-studios/rust-fs-core/.github/workflows/release-cli.yml@9116ea999ed57f835cd1cf9933f8e575dae42a4c # main after v0.5.1: every job gated
     with:
       core-ref: v0.5.1
       toolchain: 1.95.0
