@@ -43,8 +43,10 @@ jobs:
         with:
           persist-credentials: false
       - name: C toolchain for the gated runner
-        if: runner.os == 'Linux'
-        run: bash scripts/ci-ensure-packages.sh --via sudo build-essential
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            bash scripts/ci-ensure-packages.sh --via sudo build-essential
+          fi
 
       - name: verify tag matches Cargo.toml version
         run: |
