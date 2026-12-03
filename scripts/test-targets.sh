@@ -20,7 +20,7 @@
 #           executable, so running them again would prove nothing new. The
 #           unit suites stay in: their tier is the debug build.
 #   guest-fast   every target except the suites in kernel-saves and lwext4
-#   guest-saves  only the kernel-saves and lwext4 suites, with real disk waits
+#   guest-saves  kernel-saves, lwext4 and the disk-wait witness, with real waits
 #
 # DERIVED FROM THE TESTS THEMSELVES, not from a list someone has to keep:
 # a test names a fixture by its test-disks/ path or through
@@ -116,8 +116,12 @@ for f in "$REPO"/tests/*.rs; do
             ;;
     esac
 done
-if [[ "$tier" == guest-saves && "${#filters[@]}" == 0 ]]; then
-    echo "test-targets.sh: guest-saves selected no suites" >&2
-    exit 1
+if [[ "$tier" == guest-saves ]]; then
+    if [[ "${#filters[@]}" == 0 ]]; then
+        echo "test-targets.sh: guest-saves selected no suites" >&2
+        exit 1
+    fi
+    # Run the pipe witness in both modes so it checks the real refusal too.
+    filters+=(disk_wait::the_wait_for_the_disk_is_skipped_only_where_the_tier_asks)
 fi
 printf '%s\n' ${targets[@]+"${targets[@]}"} -- "${filters[@]}"

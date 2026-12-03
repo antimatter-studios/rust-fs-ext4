@@ -1,18 +1,10 @@
 #[test]
 fn the_guest_suite_runs_unchanged_tests_with_guest_local_scratch() {
     let runner = include_str!("../scripts/guest-suite.sh");
-    for args in [
-        "--guest-fast",
-        "--guest-saves",
-        "--locked --profile test-opt \"$@\"",
-    ] {
-        assert!(
-            runner.contains(&format!(
-                "bash scripts/guest-scratch.sh scripts/test.sh {args}"
-            )),
-            "the guest suite must isolate scratch before running {args}"
-        );
-    }
+    assert!(runner.contains("source scripts/guest-test-tiers.sh\n    run_guest_test_tiers"));
+    assert!(runner.contains(
+        "bash scripts/guest-scratch.sh scripts/test.sh --locked --profile test-opt \"$@\""
+    ));
 }
 
 #[test]

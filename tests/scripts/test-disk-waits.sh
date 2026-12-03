@@ -72,10 +72,25 @@ grep -Fqx 'suites::lwext4_cross_validate::lwext4_reads_back_what_this_crate_wrot
 # An inherited value must not suppress the real waits in the saving tier.
 FS_EXT4_TEST_SKIP_DISK_WAIT=inherited list --guest-saves --list > "$work/guest-saves"
 EXPECTED_WAIT=skipped list --guest-fast --list > "$work/guest-fast"
+pipe_case='disk_wait::the_wait_for_the_disk_is_skipped_only_where_the_tier_asks: test'
+check_fast_listing() {
+    grep -Fqx 'suites::guest_scratch_contract::guest_scratch_is_local_guarded_and_unmounted: test' "$1" ||
+        fail "guest-fast listing is missing its scratch contract test"
+    [ "$(grep -Fxc "$pipe_case" "$1")" -eq 1 ] ||
+        fail "guest-fast must list the disk-wait witness once"
+}
+check_fast_listing "$work/guest-fast"
+: > "$work/empty-fast"
+if (check_fast_listing "$work/empty-fast") > "$work/empty-fast.err" 2>&1; then
+    fail "an empty guest-fast listing passed"
+fi
+grep -Fqx 'FAIL  guest-fast listing is missing its scratch contract test' "$work/empty-fast.err"
+
+{ cat "$work/native-saves"; printf '%s\n' "$pipe_case"; } | LC_ALL=C sort > "$work/expected-saves"
 LC_ALL=C sort "$work/guest-saves" > "$work/guest-saves.sorted"
-diff -u "$work/native-saves" "$work/guest-saves.sorted"
-# Keep duplicates in the comparison so a case run twice fails too.
+diff -u "$work/expected-saves" "$work/guest-saves.sorted"
+# Only the pipe witness runs twice, to check both disk-wait modes.
 LC_ALL=C sort "$work/all" > "$work/all.sorted"
-LC_ALL=C sort "$work/guest-fast" "$work/guest-saves" > "$work/guest.sorted"
+{ grep -vxF "$pipe_case" "$work/guest-fast"; cat "$work/guest-saves"; } | LC_ALL=C sort > "$work/guest.sorted"
 diff -u "$work/all.sorted" "$work/guest.sorted"
-echo "PASS  $(wc -l < "$work/all" | tr -d ' ') guest test names, $(wc -l < "$work/guest-saves" | tr -d ' ') with native real waits"
+echo "PASS  $(wc -l < "$work/all" | tr -d ' ') guest names, pipe checked in both tiers, empty fast listing refused"
