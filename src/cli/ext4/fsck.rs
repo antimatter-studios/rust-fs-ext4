@@ -279,6 +279,7 @@ fn check(
         if let Err(e @ (fs_ext4::Error::Unsupported(_) | fs_ext4::Error::ReadOnly)) = &result {
             refused = Some(format!("repair refused: {e}"));
             findings.clear();
+            skipped.clear();
             result = run(false, &mut findings, &mut skipped);
         }
     }
@@ -459,7 +460,8 @@ mod tests {
             assert!(checked.refused.is_some());
             assert_eq!(checked.skipped.len(), 0, "skipped by the refused repair");
             assert_eq!(checked.findings.len(), 1);
-            assert!(checked.findings[0].to_compact().contains("\"inode\":6"));
+            let only = checked.findings[0].to_compact();
+            assert!(only.contains("\"inode\": 6"), "{only}");
         }
     }
 }
