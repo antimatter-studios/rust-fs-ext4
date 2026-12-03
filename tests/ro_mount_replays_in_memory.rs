@@ -162,7 +162,7 @@ fn a_read_only_mount_reads_what_the_journal_committed() {
 
     // The reference: the kernel's recovery code on a copy.
     let recovered = format!("{image}.recovered");
-    std::fs::copy(&image, &recovered).unwrap();
+    fs_ext4_test_support::copy_file_sparse(&image, &recovered).unwrap();
     oracle(e2fsck)
         .args(["-fy", &recovered])
         .judged()
@@ -213,7 +213,7 @@ fn debugfs_root_names(image: &str) -> Vec<Vec<u8>> {
 fn fresh_read_keeps_replayed_blocks_a_read_only_mount_cannot_checkpoint() {
     let image = image_with_committed_mkdir("fresh");
     let recovered = format!("{image}.recovered");
-    std::fs::copy(&image, &recovered).unwrap();
+    fs_ext4_test_support::copy_file_sparse(&image, &recovered).unwrap();
     fs_ext4_test_support::oracle("e2fsck")
         .args(["-fy", &recovered])
         .judged()

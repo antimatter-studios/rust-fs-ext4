@@ -212,7 +212,7 @@ fn pristine(tag: &str, image: &str, kernel: &Kernel) {
 /// `top/mid`'s directory block zeroed on a copy.
 fn directory_destroyed(tag: &str, image: &str, kernel: &Kernel) {
     let copy = format!("{image}.dir");
-    std::fs::copy(image, &copy).unwrap();
+    fs_ext4_test_support::copy_file_sparse(image, &copy).unwrap();
     let recovery = Recovery::open(&copy);
     let mid = recovery
         .tree
@@ -237,7 +237,7 @@ fn directory_destroyed(tag: &str, image: &str, kernel: &Kernel) {
     drop(file);
 
     let repaired = format!("{copy}.fsck");
-    std::fs::copy(&copy, &repaired).unwrap();
+    fs_ext4_test_support::copy_file_sparse(&copy, &repaired).unwrap();
     oracle("e2fsck")
         .args(["-fy"])
         .arg(&repaired)

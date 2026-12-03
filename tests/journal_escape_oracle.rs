@@ -219,7 +219,7 @@ fn a_file_shaped_like_a_transaction_is_not_replayed_as_one() {
 
     // This crate's replay, on a copy, first.
     let copy = format!("{image}.crate");
-    std::fs::copy(&image, &copy).unwrap();
+    fs_ext4_test_support::copy_file_sparse(&image, &copy).unwrap();
     {
         let fs = Filesystem::mount(Arc::new(FileDevice::open_rw(&copy).unwrap())).unwrap();
         fs_ext4::journal_apply::replay_if_dirty(&fs).unwrap();

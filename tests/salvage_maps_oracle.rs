@@ -317,7 +317,7 @@ fn write_at(image: &str, offset: u64, bytes: &[u8]) {
 /// A copy of `image`, beside it, to damage one way.
 fn copy_of(image: &str, what: &str) -> String {
     let copy = format!("{image}.{what}");
-    std::fs::copy(image, &copy).unwrap();
+    fs_ext4_test_support::copy_file_sparse(image, &copy).unwrap();
     copy
 }
 

@@ -81,7 +81,7 @@ fn a_symlink_mid_path_is_followed_as_the_kernel_follows_it() {
         stderr(&filled)
     );
     let kernel_img = format!("{img}.kernel");
-    std::fs::copy(&img, &kernel_img).expect("copy the filled volume");
+    fs_ext4_test_support::copy_file_sparse(&img, &kernel_img).expect("copy the filled volume");
 
     // Each removal goes through at least one link mid-path; the last names
     // a symlink as its final component, which is removed, not followed.
@@ -251,7 +251,7 @@ find dirlink/ -mindepth 1 -maxdepth 1 -printf 'entry:%f|%i\n'
     assert_eq!(json_field(&report, "inode"), kernel["link"], "{report}");
 
     let kernel_img = format!("{img}.kernel");
-    std::fs::copy(&img, &kernel_img).expect("copy the filled volume");
+    fs_ext4_test_support::copy_file_sparse(&img, &kernel_img).expect("copy the filled volume");
     let kernel = listing(&guest_kernel_write(
         &kernel_img,
         &format!("cd \"$MNT\"\nunlink dirlink/x\nunlink dirlink\n{LISTING}"),

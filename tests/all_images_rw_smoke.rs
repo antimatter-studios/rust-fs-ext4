@@ -121,7 +121,7 @@ fn run_round_trip(image_basename: &str) {
         env!("CARGO_MANIFEST_DIR"),
         image_basename
     );
-    fs::copy(&src, &scratch).expect("copy fixture to scratch");
+    fs_ext4_test_support::copy_file_sparse(&src, &scratch).expect("copy fixture to scratch");
 
     let result = std::panic::catch_unwind(|| {
         let (_ctx, fs, _size) = mount_rw(&scratch);
