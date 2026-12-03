@@ -144,4 +144,14 @@ chmod +x "$work/bootstrap/curl"
     fail "bootstrapping rustup installed a default compiler"
 grep -Fxq "$CARGO_HOME/bin" "$GITHUB_PATH" || fail "bootstrapping rustup did not update PATH"
 
+# The unit job compiles the two largest test programs side by side unless cargo
+# is held to one job, and the runner host kills what reclaims the most memory.
+python3 - .github/workflows/ci.yml <<'PY' || fail "the unit job does not hold cargo to one compiler at a time"
+import sys, yaml
+unit = yaml.safe_load(open(sys.argv[1]))["jobs"]["unit"]
+tier = [s for s in unit["steps"] if s.get("run", "").strip() == "chore test:unit"]
+sys.exit(not tier or any(
+    {**unit.get("env", {}), **s.get("env", {})}.get("CARGO_BUILD_JOBS") != "1" for s in tier))
+PY
+
 echo "PASS  CI installs one Rust compiler and refreshes apt only for missing build packages"
