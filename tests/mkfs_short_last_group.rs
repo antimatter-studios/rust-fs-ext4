@@ -21,7 +21,7 @@ use fs_ext4::mkfs::{self, FormatOptions};
 use fs_ext4::Filesystem;
 use std::sync::Arc;
 
-mod sparse_device;
+use crate::sparse_device;
 use sparse_device::Sparse;
 
 const BS: u32 = 4096;

@@ -5,7 +5,7 @@
 //!
 //! What e2fsprogs makes of the same writes is tests/cli_fs_write_oracle.rs.
 
-mod cli_support;
+use crate::cli_support;
 
 use cli_support::*;
 

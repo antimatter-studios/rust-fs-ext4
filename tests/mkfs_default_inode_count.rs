@@ -19,7 +19,7 @@ use fs_ext4::features::FsFlavor;
 use fs_ext4::mkfs::{self, FormatOptions};
 use fs_ext4::Filesystem;
 
-mod sparse_device;
+use crate::sparse_device;
 use sparse_device::Sparse;
 
 fn formats_with(

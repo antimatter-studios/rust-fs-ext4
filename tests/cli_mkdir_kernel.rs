@@ -16,7 +16,7 @@
 //! directory and a dangling one with more path after it are not compared;
 //! `tests/cli/test-write.sh` holds what `fs.ext4` does with them.
 
-mod cli_support;
+use crate::cli_support;
 
 use cli_support::*;
 use fs_ext4_test_support::{assert_e2fsck_clean, guest_kernel_write, oracle};

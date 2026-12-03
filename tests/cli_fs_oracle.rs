@@ -3,7 +3,7 @@
 //! sizes, types and bytes `fs.ext4` reports must be the ones e2fsprogs
 //! wrote, and `get` must agree with `dumpe2fs -h` on the superblock.
 
-mod cli_support;
+use crate::cli_support;
 
 use cli_support::*;
 use fs_ext4_test_support::{assert_e2fsck_clean, oracle};

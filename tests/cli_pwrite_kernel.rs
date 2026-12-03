@@ -20,7 +20,7 @@
 //! image byte-identical. The fourth writes into files the kernel keeps
 //! inline, one write staying inside the inode and one past what it holds.
 
-mod cli_support;
+use crate::cli_support;
 
 use cli_support::*;
 use fs_ext4_test_support::{assert_e2fsck_clean, guest_kernel_write, oracle};

@@ -4,7 +4,7 @@
 //! times at nanosecond resolution. A time the inode cannot hold is refused
 //! for its own item, never truncated into one it can.
 
-mod cli_support;
+use crate::cli_support;
 
 use cli_support::*;
 use fs_ext4_test_support::{assert_e2fsck_clean, guest_kernel_write, oracle};

@@ -380,7 +380,7 @@ chore test:vm         # the whole suite, compiled and run INSIDE the VM
 chore test            # everything, as CI runs it
 chore lint            # fmt + clippy -D warnings
 
-./scripts/test.sh --test <name>   # one integration binary, e.g. repro_wants_dir_symlinks
+./scripts/test.sh --test main -- suites::repro_wants_dir_symlinks::  # one integration suite
 ```
 
 **The oracle tools are never run on the host.** Not on a Mac, not on

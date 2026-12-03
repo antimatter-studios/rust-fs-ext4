@@ -16,11 +16,12 @@ TARGET_ROOT = pathlib.Path("/benchmark-target")
 
 def workload_plan(workload):
     if workload == "single":
-        return {"targets": ["--test", "capi_basic"], "profile": [],
-                "filter": ["mount_and_umount_basic_image", "--exact", "--nocapture"], "floor": 1}
+        return {"targets": ["--test", "main"], "profile": [],
+                "filter": ["suites::capi_basic::mount_and_umount_basic_image", "--exact", "--nocapture"], "floor": 1}
     if workload == "smoke":
-        return {"targets": ["--lib", "--test", "ro_compat_write_guard"], "profile": [],
-                "filter": ["--skip", "needs_host::"], "floor": 440}
+        return {"targets": ["--lib", "--test", "main"], "profile": [],
+                "filter": ["--skip", "needs_host::"],
+                "test_filters": {"main": ["suites::ro_compat_write_guard::"]}, "floor": 440}
     if workload == "full":
         return {"targets": [], "profile": ["--profile", "test-opt"], "filter": [], "floor": 1078}
     raise ValueError(f"unsupported workload: {workload}")
@@ -99,10 +100,12 @@ def verify(manifest, arch, workload):
 
 def run_tests(manifest, arch, workload):
     verify(manifest, arch, workload)
+    plan = workload_plan(workload)
     for artifact in manifest["artifacts"]:
         if artifact["test"]:
             print(f"Running prebuilt {artifact['name']} ({arch})", flush=True)
-            status = subprocess.run([artifact["path"], *workload_plan(workload)["filter"]], check=False).returncode
+            filters = plan.get("test_filters", {}).get(artifact["name"], plan["filter"])
+            status = subprocess.run([artifact["path"], *filters], check=False).returncode
             if status:
                 return status if status > 0 else 128 - status
     return 0

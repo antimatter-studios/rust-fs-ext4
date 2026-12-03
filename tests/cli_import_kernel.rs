@@ -1,5 +1,5 @@
 //! Bounded import publication judged by the independent guest kernel and e2fsck.
-mod cli_support;
+use crate::cli_support;
 #[path = "../src/cli/ext4/device.rs"]
 #[cfg(feature = "cli")]
 #[allow(dead_code)]
@@ -146,7 +146,10 @@ fn killed_after_persistence_keeps_old_name_and_reports_complete_staging() {
     let mut child = std::process::Command::new(this_binary)
         .args([
             "--exact",
-            "killed_after_persistence_keeps_old_name_and_reports_complete_staging",
+            concat!(
+                "suites::cli_import_kernel::",
+                "killed_after_persistence_keeps_old_name_and_reports_complete_staging"
+            ),
         ])
         .env(CHILD, &img)
         .env("EXT4_IMPORT_CRASH_SOURCE", &src)

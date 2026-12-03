@@ -220,15 +220,11 @@ chore_min_version: 0.6.0
 #                                                    lines, so one more
 #                                                    compared fixture is a
 #                                                    visible step
-#     suite     2,827 / 140,724    3,700 / 183,000   ~31% / ~30%: the whole
-#                                                    native suite, so every
-#                                                    tier above it grows this
-#                                                    one too. RE-MEASURED for
-#                                                    #443 on the x86_64 CI job
-#                                                    of run 36701295909 (its
-#                                                    suite.log artifact), 724
-#                                                    bytes over 140,000.
-#                                                    Was 2,220 / 107,754
+#     suite     1,466 / 113,606    1,680 / 130,000   ~14%: the rest of the
+#                                                    suite, without the oracle,
+#                                                    kernel and lwext4 suites.
+#                                                    MEASURED 2026-12-02 on Linux
+#                                                    x86_64, all 1,411 passing
 #     scripts      28 /   1,427       50 /   3,000   ~75%: three tests
 #     wasm         77 /   3,648      170 /   8,000   Cold in CI: the log of run
 #                                                    46565129114 without its
@@ -513,7 +509,7 @@ tasks:
     # rather than listed here. CI runs this job with no fixtures present,
     # which is what proves the split.
     cmds:
-      - 'EXPECT_OVERFLOW_CHECKS=1 ../rust-fs-core/scripts/tier.sh test:unit unit 1390 81000 -- scripts/test.sh --locked $(scripts/test-targets.sh unit)'
+      - 'FS_EXT4_TEST_SKIP_DISK_WAIT=1 EXPECT_OVERFLOW_CHECKS=1 ../rust-fs-core/scripts/tier.sh test:unit unit 1390 81000 -- scripts/test.sh --locked $(scripts/test-targets.sh unit)'
       # #536 and #538 each add one boundary/error-mapping regression in inode_api.rs.
       # #559 adds one trailing-slash lookup regression in inode_api.rs.
       - 'bash ../rust-fs-core/scripts/test-floor.sh unit 443'
@@ -558,7 +554,7 @@ tasks:
     # rather than skipped inside the tests, so what does not run there is
     # visible in the workflow rather than hidden in a green log.
     cmds:
-      - '../rust-fs-core/scripts/tier.sh test:images images 1400 60000 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh images)'
+      - 'FS_EXT4_TEST_SKIP_DISK_WAIT=1 ../rust-fs-core/scripts/tier.sh test:images images 1400 60000 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh images)'
       - 'bash ../rust-fs-core/scripts/test-floor.sh images 450'
 
   test:oracle:
@@ -580,7 +576,9 @@ tasks:
     # boot that did not finish.
     cmds:
       - scripts/tools.sh --check
-      - '../rust-fs-core/scripts/tier.sh test:oracle oracle 3800 295000 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh oracle) -- --show-output'
+      # No wait for the disk at the end of a flush (tests/disk_wait): the tools read
+      # what the host holds, written out or not. The kernel and lwext4 tiers wait.
+      - 'FS_EXT4_TEST_SKIP_DISK_WAIT=1 ../rust-fs-core/scripts/tier.sh test:oracle oracle 3800 295000 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh oracle) --show-output'
       - 'bash ../rust-fs-core/scripts/test-floor.sh oracle 140'
 
   test:kernel:
@@ -611,8 +609,11 @@ tasks:
     # 40603891696 (kernel.log) for PR #602, all 70 tests passing; the
     # 940 / 66000 cap failed it with exit 65. 1180 / 86000 keeps about 30%
     # headroom over that log, replacing 940 / 66000.
+    # RE-MEASURED: 768 lines and 85718 bytes on 2026-12-02, all 88 tests
+    # passing, which is 84082 bytes at the CI checkout's shorter path. 96000
+    # is about 14% above that, replacing 86000.
     cmds:
-      - '../rust-fs-core/scripts/tier.sh test:kernel kernel 1180 86000 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh kernel) -- --show-output'
+      - '../rust-fs-core/scripts/tier.sh test:kernel kernel 1180 96000 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh kernel) --show-output'
       # 27 executed in the merge queue on 2026-10-17 (run 38991557768);
       # cli_ls_recursive_kernel.rs adds one, cli_rm_kernel.rs two,
       # cli_mv_kernel.rs two, cli_ln_kernel.rs two, cli_mkdir_kernel.rs
@@ -643,7 +644,7 @@ tasks:
     #
     # AND IT CARRIES A FLOOR. A budget fails a tier that prints too much;
     # nothing fails a tier that prints too little because it RAN too
-    # little. This tier is one test binary: if scripts/test-targets.sh
+    # little. This tier selects one integration suite: if scripts/test-targets.sh
     # stops selecting it, `cargo test` matches nothing, exits 0 and prints
     # a green `0 passed`. The floor is what turns that red. MEASURED, like
     # the budgets, and raised rather than lowered: eight tests ran on this
@@ -652,7 +653,7 @@ tasks:
     # zero, not a refactor that merges two tests into one.
     cmds:
       - scripts/tools.sh --check
-      - '../rust-fs-core/scripts/tier.sh test:lwext4 lwext4 85 6800 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh lwext4) -- --show-output'
+      - '../rust-fs-core/scripts/tier.sh test:lwext4 lwext4 85 6800 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh lwext4) --show-output'
       - 'bash ../rust-fs-core/scripts/test-floor.sh lwext4 7'
 
   tools:wasm:
@@ -760,14 +761,17 @@ tasks:
         "{{.CHORE_EXE}}" test:native
 
   test:native:
-    desc: 'The suite on this (Linux) host: unit (debug), the oracles, the kernel oracles, everything (release), the scripts'
+    desc: 'The suite on this (Linux) host: unit (debug), the oracles, the kernel oracles, everything else (release), the scripts'
     # Checks for the host tools and the fixtures FIRST and fails naming
     # the task that provides them, rather than letting several hundred
     # tests each fail on the same missing image.
     #
-    # test:oracle and test:kernel run before the whole suite, which runs
-    # those tests again: the price (a minute) of their evidence being in
-    # every log, and of `test` staying plainly "everything".
+    # EVERY TEST RUNS, ONCE PER BUILD. The last tier runs every target in
+    # test-opt less the suites test:oracle, test:kernel and test:lwext4 have
+    # just run from the same executable. Running those again took 20 to 24
+    # minutes of a homelab job and 5 to 7 of a hosted one. The unit suites
+    # run twice on purpose: debug first, then test-opt.
+    # tests/scripts/test-suite-remainder.sh fails if a suite is in no tier.
     cmds:
       - task: test:unit
       - scripts/tools.sh --check
@@ -775,7 +779,7 @@ tasks:
       - task: test:oracle
       - task: test:kernel
       - task: test:lwext4
-      - '../rust-fs-core/scripts/tier.sh "test:native (whole suite, release)" suite 3700 183000 -- scripts/test.sh --locked --profile test-opt'
+      - 'FS_EXT4_TEST_SKIP_DISK_WAIT=1 ../rust-fs-core/scripts/tier.sh "test:native (the rest of the suite, release)" suite 1680 130000 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh rest)'
       # cli_export_kernel.rs adds two cases to the whole-suite floor.
       # cli_import_kernel.rs adds three more cases.
       # #536 adds one unit case and two kernel cases.
@@ -784,7 +788,10 @@ tasks:
       # #577 adds one kernel case.
       # cli_import_tree_kernel.rs adds two kernel cases (#550).
       # cli_import_preserve_kernel.rs adds two kernel cases (#526).
-      - 'bash ../rust-fs-core/scripts/test-floor.sh suite 1078'
+      # MEASURED 2026-12-02 without the three tiers' 353 tests: 1,411 executed,
+      # 1,466 lines / 113,606 bytes. The floor is about 95% of that, the budget
+      # about 14% above it.
+      - 'bash ../rust-fs-core/scripts/test-floor.sh suite 1340'
       - task: test:scripts
       # The command-line tools, built and staged from this checkout, then
       # tested as installed. A separate invocation because test:cli reads
@@ -840,7 +847,7 @@ tasks:
     cmds:
       - |
         set -eu
-        bash ../rust-fs-core/scripts/tier.sh test:scripts scripts 53 3021 -- bash -c '
+        bash ../rust-fs-core/scripts/tier.sh test:scripts scripts 63 3570 -- bash -c '
           set -eu
           for t in tests/scripts/*.sh; do
             echo "== $t"

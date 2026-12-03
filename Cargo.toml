@@ -2,6 +2,7 @@
 name = "rust-fs-ext4"
 version = "0.8.0"
 edition = "2021"
+autotests = false
 # The oldest toolchain the library and the binaries build on, so an older
 # one gets cargo's "requires rustc" message rather than a wall of E0658.
 # Measured, not guessed: 1.89 is where `File::try_lock` and
@@ -67,6 +68,25 @@ crate-type = ["staticlib", "rlib"]
 name = "rust-fs-ext4"
 path = "src/cli/main.rs"
 required-features = ["cli"]
+
+[[test]]
+name = "main"
+path = "tests/main.rs"
+
+# Owns a process-wide panic hook and can exit on a stuck decoder.
+[[test]]
+name = "fuzz_decoders"
+path = "tests/fuzz_decoders.rs"
+
+# Temporarily overrides the process-wide panic hook during the sweep.
+[[test]]
+name = "fuzz_smoke"
+path = "tests/fuzz_smoke.rs"
+
+# Uses the browser-only wasm-bindgen test runner.
+[[test]]
+name = "wasm"
+path = "tests/wasm.rs"
 
 [features]
 # The command-line tools and nothing else. The plumbing they share --
@@ -138,8 +158,12 @@ codegen-units = 1
 opt-level = 3
 panic = "unwind"  # required for catch_unwind at FFI boundary (see src/capi.rs)
 
+[profile.test]
+debug = "line-tables-only"
+
 [profile.test-opt]
 inherits = "release"
+debug = "line-tables-only"
 lto = false
 codegen-units = 16
 

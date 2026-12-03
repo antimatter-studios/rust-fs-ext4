@@ -3,7 +3,7 @@
 //! byte. Kernel-made 1 KiB and 4 KiB volumes cover the limit and both sides
 //! of it; refused library and CLI calls must leave the image byte-identical.
 
-mod cli_support;
+use crate::cli_support;
 
 use cli_support::*;
 use fs_ext4::block_io::FileDevice;

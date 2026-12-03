@@ -9,8 +9,8 @@ mod oracle;
 pub mod verdict;
 
 pub use kernel::{
-    guest_kernel_report, guest_kernel_stopped, guest_kernel_try_write, guest_kernel_write,
-    sha256_file, sha256_hex, Stopped,
+    guest_kernel_capture_crash, guest_kernel_report, guest_kernel_stopped, guest_kernel_try_write,
+    guest_kernel_write, sha256_file, sha256_hex, Stopped,
 };
 pub use lwext4::{
     lwext4_refusal, lwext4_report, lwext4_write, Report, PATCH as LWEXT4_PATCH, PIN as LWEXT4_PIN,

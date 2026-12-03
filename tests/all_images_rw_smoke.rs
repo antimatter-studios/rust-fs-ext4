@@ -4,7 +4,7 @@
 //! read it back, verify, unlink, unmount.
 //!
 //! One #[test] fn per image gives clean per-image PASS/FAIL output from
-//! `cargo test --test all_images_rw_smoke -- --nocapture`.
+//! `cargo test --test main -- suites::all_images_rw_smoke:: --nocapture`.
 
 #![allow(unused_unsafe)]
 

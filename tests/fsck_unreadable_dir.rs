@@ -11,7 +11,7 @@
 //! the directory's 12-byte extent header is zeroed and the inode checksum
 //! restamped, so the inode itself verifies and only its extent tree is wrong.
 
-mod unreadable_dir;
+use crate::unreadable_dir;
 
 use fs_ext4::block_io::FileDevice;
 use fs_ext4::features::FsFlavor;

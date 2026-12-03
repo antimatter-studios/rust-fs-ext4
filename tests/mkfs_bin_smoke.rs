@@ -15,9 +15,9 @@
 //! against an external Linux consistency-checker lives in the parent
 //! repo's GitHub Actions config when one is wired up.
 
+use crate::cli_support;
 use fs_ext4::block_io::FileDevice;
 use fs_ext4::fs::Filesystem;
-mod cli_support;
 
 use cli_support::tool;
 use std::{io::Write, sync::Arc};
