@@ -72,17 +72,18 @@ chore_min_version: 0.6.0
 #   in full, including the per-call `[oracle vm]` evidence that `--show-output`
 #   produces. What changed is where it is read from.
 #
-#   Each tier carries an OUTPUT BUDGET -- a line and a byte count that fails
-#   the run (exit 65) when the tier prints more than it is allowed to, told
-#   apart from a failing suite by its status. Every budget below is MEASURED.
+#   Each tier carries an OUTPUT BUDGET -- a line and a byte count. A passing
+#   tier up to 10% over either budget WARNS. More than 10% over either budget
+#   fails with exit 65. A failing suite keeps its own status. Every budget
+#   below is MEASURED.
 #
 #   WHERE THE MEASUREMENTS COME FROM. The rows were first measured on an arm64
 #   KVM host for #257 and the oracle row again on the x86_64 CI job of #146.
 #   Four of them were re-measured for #422 from the retained tier-logs-*
 #   artifacts of run 36400527061, the CI run of a branch based on main at
 #   05d683c, because they had grown to within 8-19% of caps that stood still
-#   -- and a tier one line over its cap fails with exit 65 and nothing red
-#   inside it, which is the hardest failure here to read from a verdict line.
+#   -- and at the time one line over a cap failed with exit 65, even when
+#   every test passed.
 #   CI is the place to measure: its absolute paths are longer than a
 #   developer's and its colour codes cost bytes, so a host measurement
 #   flatters the row.
@@ -298,6 +299,9 @@ vars:
   # `ls --recursive` shares with every driver (rust-fs-core#406).
   # v0.5.1 has the three API layers (`layers` feature, rust-fs-core#454).
   FS_CORE_REF: v0.5.1
+  # The sibling supplies the shared scripts from rust-fs-core #557, where a
+  # passing tier warns up to 10% over budget and fails above that.
+  FS_CORE_SCRIPTS_REF: e033ec9ced4089707fbba0c38d8b19d2d8ae43f0
   LINUX_HARNESS_URL: https://github.com/antimatter-studios/fs-linux-test-harness.git
   # v0.3.0 is the release with `vm.sh session`, which the test runner runs
   # cargo through so a run ends however its command ends; v0.2.0 answers it
@@ -388,7 +392,7 @@ tasks:
         common="$(git rev-parse --path-format=absolute --git-common-dir)"
         siblings_root="$(cd "$common/../.." && pwd)"
         printf '%s\t%s\t%s\n' \
-          rust-fs-core          '{{.FS_CORE_URL}}'       '{{.FS_CORE_REF}}' \
+          rust-fs-core          '{{.FS_CORE_URL}}'       '{{.FS_CORE_SCRIPTS_REF}}' \
           fs-linux-test-harness '{{.LINUX_HARNESS_URL}}' '{{.LINUX_HARNESS_REF}}' \
         | while IFS="$(printf '\t')" read -r name url ref; do
             dir="$siblings_root/$name"
@@ -516,7 +520,7 @@ tasks:
 
   # EVERY TIER SAYS HOW FEW TESTS STILL COUNT AS HAVING RUN IT (#271).
   #
-  # `tier.sh` fails a tier that PRINTS more than its budget; nothing
+  # `tier.sh` fails a tier that PRINTS more than 110% of its budget; nothing
   # failed a tier that printed almost nothing because it RAN almost
   # nothing. The tiers select their targets by grep in
   # `scripts/test-targets.sh`, so a helper renamed or a predicate edited
@@ -650,10 +654,10 @@ tasks:
     # and its output inside a number that is supposed to mean "e2fsprogs
     # agreed". It is separate for the same reason `kernel` is.
     #
-    # AND IT CARRIES A FLOOR. A budget fails a tier that prints too much;
-    # nothing fails a tier that prints too little because it RAN too
-    # little. This tier selects one integration suite: if scripts/test-targets.sh
-    # stops selecting it, `cargo test` matches nothing, exits 0 and prints
+    # AND IT CARRIES A FLOOR. A budget fails a tier that prints more than
+    # 110% of its limit. The floor fails a tier that RAN too little. This
+    # tier selects one integration suite: if scripts/test-targets.sh stops
+    # selecting it, `cargo test` matches nothing, exits 0 and prints
     # a green `0 passed`. The floor is what turns that red. MEASURED, like
     # the budgets, and raised rather than lowered: eight tests ran on this
     # arm64 KVM host and in the pull request that added the tier, and the
@@ -888,10 +892,9 @@ tasks:
       - 'include/*.h'
       # fs_core.h is a source of ours because we ship it (see the cp below).
       # THIS PATH AND THE cp MUST AGREE, and nothing checks that they do.
-      # The sibling is pinned at the release Cargo.toml names (FS_CORE_REF;
-      # tests/ci_profile.rs holds the two equal), so its header is the one
-      # the linked core was built with; under a local `[patch]` it is the
-      # patched core itself.
+      # The sibling script pin includes the release Cargo.toml names
+      # (FS_CORE_REF) and carries the same header. Under a local `[patch]`
+      # this is the header from the patched core itself.
       - '../rust-fs-core/include/fs_core.h'
       # The build reads the lock and every line of core it links, so each is a
       # source: a lock-only bump, or a sibling re-pinned under an unchanged

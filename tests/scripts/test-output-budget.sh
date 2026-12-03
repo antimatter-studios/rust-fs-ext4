@@ -50,7 +50,7 @@ for tier in test:unit test:images test:oracle test:kernel test:lwext4 test:wasm 
     fi
 done
 
-# --- 2. A budget that is breached fails the run. ---------------------------
+# --- 2. A budget warns up to 10% over and fails above. ---------------------
 # The wrapper is rust-fs-core's, run in place from the sibling the way its
 # tier.sh runs it.
 budget="$REPO/../rust-fs-core/scripts/output-budget.sh"
@@ -60,13 +60,31 @@ else
     work="$(mktemp -d "$REPO/tmp/output-budget-test.XXXXXX")"
     trap 'rm -rf "$work"' EXIT
 
-    # Passed, but printed too much: status 65, distinct from a failing suite.
-    out="$("$budget" --log "$work/loud.log" --max-lines 5 --label loud \
-              -- sh -c 'i=0; while [ $i -lt 40 ]; do echo line $i; i=$((i+1)); done' 2>&1)"
+    # Exactly 10% over either budget warns. One more line or byte fails.
+    for unit in lines bytes; do
+        case "$unit" in
+            lines) count=-l; emit='for ((i = 0; i < $1; i++)); do printf "line\n"; done' ;;
+            bytes) count=-c; emit='printf "%*s" "$1" x' ;;
+        esac
+        out="$("$budget" --log "$work/$unit.log" "--max-$unit" 10 --label "$unit" \
+                  -- bash -c "$emit" emit 11 2>&1)"
+        rc=$?
+        [ "$rc" = 0 ] || note "a passing run at 110% of its $unit budget exited $rc, expected 0"
+        case "$out" in *"WARNING over budget: $unit printed 11 $unit (budget 10, fails above 11)"*) ;; *) note "missing $unit warning: $out" ;; esac
+        [ "$(wc "$count" < "$work/$unit.log" | tr -d ' ')" = 11 ] || note "the log did not keep all 11 $unit"
+
+        out="$("$budget" --log "$work/$unit.log" "--max-$unit" 10 --label "$unit" \
+                  -- bash -c "$emit" emit 12 2>&1)"
+        rc=$?
+        [ "$rc" = 65 ] || note "a passing run at 120% of its $unit budget exited $rc, expected 65"
+        case "$out" in *"FAILED, more than 10% over budget: $unit passed, but printed 12 $unit (budget 10, fails above 11)"*) ;; *) note "missing $unit failure: $out" ;; esac
+    done
+
+    # A failing command keeps its own status even when it exceeds the budget.
+    "$budget" --log "$work/loudbad.log" --max-bytes 10 --label loudbad \
+        -- bash -c 'printf "%12s" x; exit 7' >/dev/null 2>&1
     rc=$?
-    [ "$rc" = 65 ] || note "a run over its line budget exited $rc, not 65"
-    case "$out" in *"printed 40 lines (budget 5)"*) ;; *) note "the breach did not name the count: $out" ;; esac
-    [ "$(wc -l < "$work/loud.log" | tr -d ' ')" = 40 ] || note "the log did not keep every line"
+    [ "$rc" = 7 ] || note "a failing run over its budget exited $rc, expected 7"
 
     # Under budget: one verdict line, and the output is NOT on the terminal.
     out="$("$budget" --log "$work/quiet.log" --max-lines 5 --label quiet -- echo hello 2>&1)"
@@ -101,4 +119,4 @@ if [ "$fails" -gt 0 ]; then
     echo "FAIL  $fails output-budget violation(s)" >&2
     exit 1
 fi
-echo "PASS  every test tier is budgeted, and a breached budget fails the run"
+echo "PASS  every test tier warns up to 10% over budget and fails above"
