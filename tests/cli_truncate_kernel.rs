@@ -23,7 +23,7 @@
 use crate::cli_support;
 
 use cli_support::*;
-use fs_ext4_test_support::{assert_e2fsck_clean, guest_kernel_write, oracle};
+use fs_ext4_test_support::{assert_e2fsck_clean, guest_kernel_write_replaceable, oracle};
 use std::{collections::BTreeMap, path::Path};
 
 /// Every regular file in the root of the kernel's mount, one line each:
@@ -143,7 +143,7 @@ fn truncate_sets_lengths_the_kernel_then_sees() {
         }
     }
     fill.push_str(&format!("sync -f \"$MNT\"\n{LISTING}"));
-    let before = listing(&guest_kernel_write(&img, &fill));
+    let before = listing(&guest_kernel_write_replaceable(&img, &fill));
     assert_eq!(before["twin-hole"].size, 300000, "{before:?}");
 
     for (name, _, lengths) in &cases {
@@ -156,7 +156,7 @@ fn truncate_sets_lengths_the_kernel_then_sees() {
 
     assert_e2fsck_clean(&img, "the volume fs.ext4 truncate left");
 
-    let after = listing(&guest_kernel_write(
+    let after = listing(&guest_kernel_write_replaceable(
         &img,
         &format!("cd \"$MNT\"\n{LISTING}"),
     ));
@@ -249,7 +249,7 @@ fn truncate_refuses_what_the_kernel_refuses() {
         let relative = path.strip_prefix('/').unwrap_or(path);
         script.push_str(&format!("refuse '{relative}'\n"));
     }
-    let out = guest_kernel_write(&img, &script);
+    let out = guest_kernel_write_replaceable(&img, &script);
     assert!(
         out.status.success(),
         "the kernel could not fill the volume or try the refusals:\n{}{}",
@@ -301,7 +301,7 @@ fn truncate_of_a_block_mapped_file_grows_and_will_not_shrink() {
          sync -f \"$MNT\"\n\
          {LISTING}"
     );
-    let before = listing(&guest_kernel_write(&img, &fill));
+    let before = listing(&guest_kernel_write_replaceable(&img, &fill));
     assert_eq!(before["twin"].size, 65536, "{before:?}");
 
     // The driver cannot shrink a block-mapped file: exit 3, nothing on
@@ -320,7 +320,7 @@ fn truncate_of_a_block_mapped_file_grows_and_will_not_shrink() {
 
     truncate(&img, "/ours", 65536);
     assert_e2fsck_clean(&img, "the volume fs.ext4 grew a block-mapped file on");
-    let after = listing(&guest_kernel_write(
+    let after = listing(&guest_kernel_write_replaceable(
         &img,
         &format!("cd \"$MNT\"\n{LISTING}"),
     ));
@@ -373,7 +373,7 @@ fn truncate_refuses_sizes_past_the_mapping_limit_the_kernel_enforces() {
         // Bisect the kernel's largest length on the tiny sparse volume
         // (2^50 bytes is past every layout here), then require the next
         // byte to be refused as too large.
-        let kernel = guest_kernel_write(
+        let kernel = guest_kernel_write_replaceable(
             &img,
             "cd \"$MNT\"\n\
              : > kernel-limit\n\

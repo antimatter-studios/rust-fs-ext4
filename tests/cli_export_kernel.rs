@@ -10,7 +10,7 @@ use cli_support::*;
 use fs_ext4::block_io::FileDevice;
 use fs_ext4::Filesystem;
 use fs_ext4_test_support::{
-    assert_e2fsck_clean, guest_kernel_write, oracle, sha256_file, sha256_hex,
+    assert_e2fsck_clean, guest_kernel_write_replaceable, oracle, sha256_file, sha256_hex,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -21,7 +21,7 @@ fn kernel_image(tag: &str) -> (String, String) {
         .args(["-q", "-F", "-b", "4096", &img])
         .output();
     assert!(made.status.success(), "mkfs.ext4: {}", stderr(&made));
-    let out = guest_kernel_write(
+    let out = guest_kernel_write_replaceable(
         &img,
         "cd \"$MNT\"\n\
          : > empty\n\
