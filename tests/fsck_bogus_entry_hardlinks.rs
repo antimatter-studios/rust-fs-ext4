@@ -104,7 +104,8 @@ fn two_dir_typed_links_to_one_file() -> (String, u32) {
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     );
-    fs::copy(&src, &path).unwrap_or_else(|e| panic!("copy {src} -> {path}: {e}"));
+    fs_ext4_test_support::copy_file_sparse(&src, &path)
+        .unwrap_or_else(|e| panic!("copy {src} -> {path}: {e}"));
 
     let file_ino = {
         let fs = mount(&path);

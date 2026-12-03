@@ -180,7 +180,7 @@ find . -mindepth 1 -printf '/%P\0%y\0%s\0%i\0'
         ("cycle", "ln / /a/deep/root", "/a/deep/root"),
     ] {
         let damaged = image_path(&format!("ls-recursive-{fault}"));
-        std::fs::copy(&img, &damaged).unwrap();
+        fs_ext4_test_support::copy_file_sparse(&img, &damaged).unwrap();
         oracle("debugfs")
             .args(["-w", "-R", request, &damaged])
             .output();
@@ -225,7 +225,7 @@ find . -mindepth 1 -printf '/%P\0%y\0%s\0%i\0'
     // A directory whose contents cannot be found: listed, then the walk
     // stops on it, keeping what came before.
     let unreadable = image_path("ls-recursive-unreadable");
-    std::fs::copy(&img, &unreadable).unwrap();
+    fs_ext4_test_support::copy_file_sparse(&img, &unreadable).unwrap();
     destroy_extent_header(&unreadable, a);
     let before = fs_ext4_test_support::snapshot_file(&unreadable).unwrap();
     let out = bounded(&unreadable);

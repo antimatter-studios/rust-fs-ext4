@@ -108,8 +108,8 @@ fn a_wrong_dotdot_under_a_bad_checksum_is_repaired_as_e2fsck_repairs_it() {
 
     let theirs = format!("{root}.e2fsck.img");
     let ours = format!("{root}.ours.img");
-    std::fs::copy(&image, &theirs).unwrap();
-    std::fs::copy(&image, &ours).unwrap();
+    fs_ext4_test_support::copy_file_sparse(&image, &theirs).unwrap();
+    fs_ext4_test_support::copy_file_sparse(&image, &ours).unwrap();
 
     // The oracle: what e2fsck finds, and what it writes.
     let judged = fs_ext4_test_support::oracle("e2fsck")

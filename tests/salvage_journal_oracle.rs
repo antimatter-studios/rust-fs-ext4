@@ -101,7 +101,7 @@ fn payload(block_size: usize) -> Vec<u8> {
 /// finds the same copies, the first escaped, both restoring to the payload.
 fn written_transaction(tag: &str, image: &str, block_size: u64, blocks: u64) {
     let copy = format!("{image}.jw");
-    std::fs::copy(image, &copy).unwrap();
+    fs_ext4_test_support::copy_file_sparse(image, &copy).unwrap();
     let data = format!("{image}.payload");
     let payload = payload(block_size as usize);
     std::fs::write(&data, &payload).unwrap();
@@ -204,7 +204,7 @@ fn check(tag: &str, kind: &str, args: &[&str], checksummed: bool) {
     .unwrap();
     drop(file);
     let repaired = format!("{image}.fsck");
-    std::fs::copy(&image, &repaired).unwrap();
+    fs_ext4_test_support::copy_file_sparse(&image, &repaired).unwrap();
     oracle("e2fsck")
         .args(["-fy"])
         .arg(&repaired)

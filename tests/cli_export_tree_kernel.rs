@@ -137,7 +137,7 @@ fn recursive_export_reports_a_damaged_file_and_keeps_exporting_the_tree() {
     let (source, sums) = kernel_tree("export-tree-damaged-source", false);
     let original = fs_ext4_test_support::snapshot_file(&source).unwrap();
     let damaged = image_path("export-tree-damaged-copy");
-    std::fs::copy(&source, &damaged).unwrap();
+    fs_ext4_test_support::copy_file_sparse(&source, &damaged).unwrap();
     let bad_path = "/tree/big";
     let ino = {
         let fs = Filesystem::mount(Arc::new(FileDevice::open(&damaged).unwrap())).unwrap();

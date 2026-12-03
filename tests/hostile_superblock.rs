@@ -35,7 +35,8 @@ fn copy_to_tmp(tag: &str) -> String {
     let src = fs_ext4_test_support::fixture(env!("CARGO_MANIFEST_DIR"), "ext4-no-csum.img");
     let dst =
         fs_ext4_test_support::temp_path!("fs_ext4_hostile_{}_{n}_{tag}.img", std::process::id());
-    fs::copy(&src, &dst).unwrap_or_else(|e| panic!("copy {src} -> {dst}: {e}"));
+    fs_ext4_test_support::copy_file_sparse(&src, &dst)
+        .unwrap_or_else(|e| panic!("copy {src} -> {dst}: {e}"));
     dst
 }
 

@@ -154,7 +154,7 @@ fn healthy(tag: &str, image: &str, listed: &Listed) {
 
 fn damaged(tag: &str, image: &str, listed: &Listed) {
     let copy = format!("{image}.damaged");
-    std::fs::copy(image, &copy).unwrap();
+    fs_ext4_test_support::copy_file_sparse(image, &copy).unwrap();
     let (sub_block, other_at, block_size) = {
         let volume = Ext4Volume::open(FileDevice::open(&copy).unwrap()).unwrap();
         let block_size = volume.geometry().unwrap().allocation_unit;

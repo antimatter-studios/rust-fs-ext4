@@ -50,7 +50,8 @@ fn writes_to_the_kernels_inline_files_leave_e2fsck_clean() {
     let src = fs_ext4_test_support::fixture(env!("CARGO_MANIFEST_DIR"), "ext4-inline.img");
     let image =
         fs_ext4_test_support::temp_path!("fs_ext4_inline_writes_{}.img", std::process::id());
-    std::fs::copy(&src, &image).unwrap_or_else(|e| panic!("copy {src} -> {image}: {e}"));
+    fs_ext4_test_support::copy_file_sparse(&src, &image)
+        .unwrap_or_else(|e| panic!("copy {src} -> {image}: {e}"));
 
     let fs = Filesystem::mount(Arc::new(FileDevice::open_rw(&image).unwrap())).unwrap();
     for path in ["/tiny.txt", "/medium.txt"] {

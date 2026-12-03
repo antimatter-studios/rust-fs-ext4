@@ -240,17 +240,36 @@ pub fn copy_file_sparse(source: impl AsRef<Path>, destination: impl AsRef<Path>)
         // Start the sparse copy with an empty file even if cloning failed partway.
         destination.set_len(0)?;
     }
+    const SPARSE_BLOCK: usize = 4096;
+    const ZERO_BLOCK: [u8; SPARSE_BLOCK] = [0; SPARSE_BLOCK];
     let mut buffer = vec![0; IMAGE_COMPARE_BUFFER_SIZE];
     let mut offset = 0u64;
-    loop {
-        let count = source.read(&mut buffer)?;
-        if count == 0 {
-            break;
+    while offset < length {
+        // Fill each buffer completely so a short read can't shift block boundaries.
+        let count = (length - offset).min(buffer.len() as u64) as usize;
+        let chunk = &mut buffer[..count];
+        source.read_exact(chunk)?;
+
+        // Write consecutive data blocks together. A single metadata block
+        // should not turn its surrounding 1 MiB buffer into disk writes.
+        let mut data_start = 0;
+        let mut data_end = 0;
+        for (index, block) in chunk.chunks(SPARSE_BLOCK).enumerate() {
+            let start = index * SPARSE_BLOCK;
+            if block != &ZERO_BLOCK[..block.len()] {
+                if data_start == data_end {
+                    data_start = start;
+                }
+                data_end = start + block.len();
+            } else if data_start != data_end {
+                destination.seek(SeekFrom::Start(offset + data_start as u64))?;
+                destination.write_all(&chunk[data_start..data_end])?;
+                data_start = data_end;
+            }
         }
-        let chunk = &buffer[..count];
-        if chunk.iter().any(|byte| *byte != 0) {
-            destination.seek(SeekFrom::Start(offset))?;
-            destination.write_all(chunk)?;
+        if data_start != data_end {
+            destination.seek(SeekFrom::Start(offset + data_start as u64))?;
+            destination.write_all(&chunk[data_start..data_end])?;
         }
         offset += count as u64;
     }

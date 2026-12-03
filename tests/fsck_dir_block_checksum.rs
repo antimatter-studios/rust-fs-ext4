@@ -49,7 +49,8 @@ fn fixture_copy(name: &str, tag: &str) -> String {
     let src = fs_ext4_test_support::fixture(env!("CARGO_MANIFEST_DIR"), name);
     let dst =
         fs_ext4_test_support::temp_path!("fs_ext4_fsck_dircsum_{tag}_{}.img", std::process::id());
-    std::fs::copy(&src, &dst).unwrap_or_else(|e| panic!("copy {src} -> {dst}: {e}"));
+    fs_ext4_test_support::copy_file_sparse(&src, &dst)
+        .unwrap_or_else(|e| panic!("copy {src} -> {dst}: {e}"));
     dst
 }
 
