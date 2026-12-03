@@ -341,3 +341,18 @@ fn a_block_whose_extents_overlap_is_reported_and_left_alone() {
     assert_eq!(report.repaired_count, 0);
     assert_eq!(place(&disk, &fs, ino, block), ExtentTailPlace::OldPlace);
 }
+
+/// A caller may build the report field by field: a field added to it would break that.
+#[test]
+fn the_report_can_be_built_outside_the_crate() {
+    let built = fs_ext4::fsck::AuditReport {
+        anomalies: Vec::new(),
+        inodes_visited: 0,
+        entries_scanned: 0,
+        directories_scanned: 0,
+        anomalies_count: 0,
+        initial_anomalies_count: 0,
+        repaired_count: 0,
+    };
+    assert!(built.is_clean());
+}

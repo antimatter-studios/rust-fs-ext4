@@ -177,3 +177,75 @@ fn a_destroyed_root_is_found_and_left_uncorrected() {
     let (code, json) = fsck(&["-y", &img]);
     assert_eq!(code, Some(4), "{json}");
 }
+
+/// A file whose root says its tree is deeper than it is: its block cannot be repaired.
+/// Both it and the sound file beside it carry their checksum in the old place.
+#[test]
+fn a_block_that_cannot_be_repaired_is_named_and_the_rest_are_repaired() {
+    use fs_ext4::block_io::{BlockDevice, FileDevice};
+    use fs_ext4::checksum::linux_crc32c;
+    use fs_ext4::Filesystem;
+    use std::sync::Arc;
+
+    let img = image_path("skipped");
+    ok(tool("mkfs.ext4").args(["-q", "-b", "2048", "--size", "32M", "--text", &img]));
+    let open = || {
+        let dev = Arc::new(FileDevice::open_rw(&img).unwrap());
+        Filesystem::mount(dev as Arc<dyn BlockDevice>).unwrap()
+    };
+    let fs = open();
+    let mut files = Vec::new();
+    for name in ["/sound", "/deep"] {
+        let ino = fs.apply_create(name, 0o644).unwrap();
+        for n in 0..6 {
+            fs.apply_pwrite(name, n * 4 * 2048, &[b'a'; 100]).unwrap();
+        }
+        files.push(ino);
+    }
+    fs.finish().unwrap();
+    let fs = open();
+    let mut blocks = Vec::new();
+    for &ino in &files {
+        let (inode, _) = fs.read_inode_verified(ino).unwrap();
+        let nodes =
+            fs_ext4::extent::collect_all_with_nodes(&inode.block, fs.dev.as_ref(), 2048).unwrap();
+        let block = nodes.1[0];
+        let mut bytes = vec![0; 2048];
+        fs.dev.read_at(block * 2048, &mut bytes).unwrap();
+        let slots = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
+        bytes[12 + 12 * slots..].fill(0);
+        let sum = [
+            &ino.to_le_bytes()[..],
+            &inode.generation.to_le_bytes(),
+            &bytes[..2044],
+        ]
+        .iter()
+        .fold(fs.csum.seed, |c, part| linux_crc32c(c, part));
+        bytes[2044..].copy_from_slice(&sum.to_le_bytes());
+        fs.dev.write_at(block * 2048, &bytes).unwrap();
+        blocks.push(block);
+    }
+    let deep = files[1];
+    let (inode, mut raw) = fs.read_inode_verified(deep).unwrap();
+    raw[0x28 + 6..0x28 + 8].copy_from_slice(&3u16.to_le_bytes());
+    let sum = fs.csum.compute_inode_checksum(deep, inode.generation, &raw);
+    let (lo, hi) = sum.unwrap();
+    raw[0x7c..0x7e].copy_from_slice(&lo.to_le_bytes());
+    raw[0x82..0x84].copy_from_slice(&hi.to_le_bytes());
+    fs.write_inode_raw(deep, &raw).unwrap();
+    drop(fs);
+
+    let (code, json) = fsck(&["-y", &img]);
+    assert_eq!(code, Some(4), "{json}");
+    assert_eq!(json_field(&json, "mode"), "repair");
+    assert_eq!(json_field(&json, "repaired"), "1", "{json}");
+    let skipped = &json[json.find("\"skipped\"").expect("skipped")..];
+    let skipped = &skipped[..skipped.find(']').expect("a list")];
+    assert!(skipped.contains(&format!("\"inode\": {deep},")), "{json}");
+    assert!(
+        skipped.contains(&format!("\"block\": {},", blocks[1])),
+        "{json}"
+    );
+    assert!(skipped.contains("\"reason\": \"I/O error"), "{json}");
+    assert_eq!(skipped.matches("\"inode\"").count(), 1, "{json}");
+}
