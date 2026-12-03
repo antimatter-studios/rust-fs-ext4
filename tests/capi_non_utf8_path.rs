@@ -45,7 +45,7 @@ fn scratch() -> PathBuf {
         "fs_ext4_capi_nonutf8_{}_{n}.img",
         std::process::id()
     ));
-    fs::copy(
+    fs_ext4_test_support::copy_file_sparse(
         fs_ext4_test_support::fixture(env!("CARGO_MANIFEST_DIR"), "ext4-basic.img"),
         &dst,
     )

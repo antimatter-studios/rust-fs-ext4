@@ -29,7 +29,7 @@ fn scratch() -> PathBuf {
         "fs_ext4_capi_pwrite_{}_{n}.img",
         std::process::id()
     ));
-    fs::copy(SRC, &dst).unwrap();
+    fs_ext4_test_support::copy_file_sparse(SRC, &dst).unwrap();
     dst
 }
 

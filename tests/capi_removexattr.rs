@@ -20,7 +20,7 @@ fn scratch(tag: &str) -> PathBuf {
         "fs_ext4_capi_rmxattr_{tag}_{}_{n}.img",
         std::process::id()
     ));
-    fs::copy(SRC, &dst).expect("copy src");
+    fs_ext4_test_support::copy_file_sparse(SRC, &dst).expect("copy src");
     dst
 }
 

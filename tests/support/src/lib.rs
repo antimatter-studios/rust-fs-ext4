@@ -219,10 +219,25 @@ pub fn snapshot_file(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     Ok(snapshot)
 }
 
+/// Makes a writable image copy, sharing extents on Linux when supported.
 pub fn copy_file_sparse(source: impl AsRef<Path>, destination: impl AsRef<Path>) -> io::Result<()> {
     let mut source = fs::File::open(source)?;
     let length = source.metadata()?.len();
     let mut destination = fs::File::create(destination)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+
+        // SAFETY: Both descriptors stay open for the call. FICLONE takes
+        // the writable destination fd and the readable source fd by value.
+        let result =
+            unsafe { libc::ioctl(destination.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) };
+        if result == 0 {
+            return Ok(());
+        }
+        // Start the sparse copy with an empty file even if cloning failed partway.
+        destination.set_len(0)?;
+    }
     let mut buffer = vec![0; IMAGE_COMPARE_BUFFER_SIZE];
     let mut offset = 0u64;
     loop {

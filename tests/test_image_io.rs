@@ -76,12 +76,21 @@ fn comparisons_detect_length_mismatches_and_empty_files() {
 
 #[test]
 fn sparse_copy_truncates_an_existing_destination_and_preserves_trailing_holes() {
-    let source = image("copy-source", 1024 * 1024 + 7);
+    let chunk = 1024 * 1024;
+    let source = image("copy-source", 3 * chunk + 7);
     write_at(&source, 0, b"head");
-    let destination = image("copy-destination", 3 * 1024 * 1024);
-    write_at(&destination, 1024 * 1024, b"stale");
+    write_at(&source, chunk - 2, b"edge");
+    // Both allocated zero bytes and the unwritten tail must read as zeros.
+    write_at(&source, 2 * chunk, &vec![0; chunk as usize]);
+    let destination = image("copy-destination", 4 * chunk);
+    write_at(&destination, 2 * chunk, b"stale");
     copy_file_sparse(&source, &destination).unwrap();
     assert_files_equal(&source, &destination);
+    write_at(&destination, chunk - 1, b"X");
+    assert_eq!(
+        first_different_offset(&source, &destination).unwrap(),
+        Some(chunk - 1)
+    );
 }
 
 #[test]

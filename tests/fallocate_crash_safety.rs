@@ -19,7 +19,8 @@ fn copy_to_tmp(name: &str, tag: &str) -> String {
         "fs_ext4_falloc_crash_{}_{tag}_{n}.img",
         std::process::id()
     );
-    fs::copy(&src, &dst).unwrap_or_else(|e| panic!("copy {src} -> {dst}: {e}"));
+    fs_ext4_test_support::copy_file_sparse(&src, &dst)
+        .unwrap_or_else(|e| panic!("copy {src} -> {dst}: {e}"));
     dst
 }
 

@@ -29,7 +29,7 @@ fn scratch_image() -> PathBuf {
         "fs_ext4_capi_rename_{}_{n}.img",
         std::process::id()
     ));
-    std::fs::copy(src_image(), &dst).expect("copy src image");
+    fs_ext4_test_support::copy_file_sparse(src_image(), &dst).expect("copy src image");
     dst
 }
 

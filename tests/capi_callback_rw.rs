@@ -97,7 +97,7 @@ fn fresh_dev() -> Arc<DevCtx> {
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     );
-    std::fs::copy(&source, &path)
+    fs_ext4_test_support::copy_file_sparse(&source, &path)
         .unwrap_or_else(|e| panic!("copy fixture image {source} to {path}: {e}"));
     let file = OpenOptions::new()
         .read(true)

@@ -144,7 +144,7 @@ enum Effect {
 /// the number of writes the create issued, and what it did to the index.
 fn create_with_cut(fixture: &str, name: &str, cut: usize, tag: &str) -> (String, usize, Effect) {
     let image = format!("{fixture}.{tag}");
-    std::fs::copy(fixture, &image).unwrap();
+    fs_ext4_test_support::copy_file_sparse(fixture, &image).unwrap();
     let device = Arc::new(CutDevice {
         inner: FileDevice::open_rw(&image).unwrap(),
         budget: AtomicUsize::new(usize::MAX),
@@ -246,7 +246,7 @@ fn every_write_cut_inside_an_htree_index_drop_leaves_a_clean_volume() {
     // mkfs picks a fresh hash seed, so the replay below starts from a copy
     // of this volume rather than a second mkfs.
     let probe = format!("{fixture}.probe");
-    std::fs::copy(&fixture, &probe).unwrap();
+    fs_ext4_test_support::copy_file_sparse(&fixture, &probe).unwrap();
     let drops_at = {
         let fs = Filesystem::mount(Arc::new(FileDevice::open_rw(&probe).unwrap())).unwrap();
         assert_eq!(

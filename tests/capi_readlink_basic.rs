@@ -231,7 +231,7 @@ fn readlink_of_an_oversize_target_sets_errno() {
     let src = fs_ext4_test_support::fixture(env!("CARGO_MANIFEST_DIR"), IMAGE);
     let img =
         fs_ext4_test_support::temp_path!("fs_ext4_readlink_oversize_{}.img", std::process::id());
-    std::fs::copy(&src, &img).expect("copy fixture");
+    fs_ext4_test_support::copy_file_sparse(&src, &img).expect("copy fixture");
     {
         let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_rw(&img).expect("open_rw"));
         let fs = Filesystem::mount(dev.clone()).expect("mount");

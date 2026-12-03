@@ -18,7 +18,7 @@ fn scratch() -> PathBuf {
         "fs_ext4_capi_truncate_deep_{}_{n}.img",
         std::process::id()
     ));
-    fs::copy(&src, &dst).expect("copy src");
+    fs_ext4_test_support::copy_file_sparse(&src, &dst).expect("copy src");
     dst
 }
 

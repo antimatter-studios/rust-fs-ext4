@@ -35,7 +35,7 @@ fn scratch_image(tag: &str) -> PathBuf {
         "fs_ext4_capi_rename_overwrite_{tag}_{}_{n}.img",
         std::process::id()
     ));
-    fs::copy(SRC_IMAGE, &dst).expect("copy src image");
+    fs_ext4_test_support::copy_file_sparse(SRC_IMAGE, &dst).expect("copy src image");
     dst
 }
 
