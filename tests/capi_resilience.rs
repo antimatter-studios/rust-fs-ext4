@@ -216,16 +216,16 @@ fn random_bit_flips_in_data_area_handled_cleanly() {
 
 #[test]
 fn fully_zeroed_image_rejected_cleanly() {
-    let p = corrupted_copy("all-zero", |file, length| {
-        let zeros = [0; 1024 * 1024];
-        let mut offset = 0;
-        while offset < length {
-            let count = (length - offset).min(zeros.len() as u64) as usize;
-            file.seek(SeekFrom::Start(offset)).unwrap();
-            file.write_all(&zeros[..count]).unwrap();
-            offset += count as u64;
-        }
-    });
+    let length = fs::metadata(good_image())
+        .expect("source image metadata")
+        .len();
+    let p = fs_ext4_test_support::temp_dir().join(format!(
+        "ext4rs-resilience-all-zero-{}.img",
+        std::process::id()
+    ));
+    File::create(&p)
+        .and_then(|file| file.set_len(length))
+        .expect("size the all-zero image");
     hammer_all_entry_points(p.to_str().unwrap());
     let _ = fs::remove_file(&p);
 }
