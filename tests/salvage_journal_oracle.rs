@@ -6,7 +6,8 @@
 //! journal is clean, nothing is left to replay, and every copy it holds is
 //! of a block already checkpointed. Then:
 //!
-//! - every copy [`scan_journal`] finds of the kernel's checkpointed
+//! - [`scan_journal`] finds at least seven committed sequences, one for
+//!   each synced fill step. Every copy it finds of the checkpointed
 //!   transactions belongs to a committed transaction, and on
 //!   `metadata_csum` ext4, whose journal checksums every tag, passes its
 //!   tag checksum, which covers the copy's bytes and so where they are;
@@ -34,10 +35,10 @@ use std::collections::BTreeSet;
 const FILL: &str = r#"
 cd "$MNT"
 mkdir d
-for i in 1 2 3 4 5 6; do echo "file $i" > "d/f$i"; sync; done
+for i in 1 2 3 4 5 6; do echo "file $i" > "d/f$i"; sync -f "$MNT"; done
 mkdir e
 touch e/x
-sync
+sync -f "$MNT"
 "#;
 
 fn make(tag: &str, kind: &str, args: &[&str]) -> String {
@@ -58,7 +59,13 @@ fn make(tag: &str, kind: &str, args: &[&str]) -> String {
         "[{tag}] mkfs.{kind}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    guest_kernel_write(&image, FILL);
+    let out = guest_kernel_write(&image, FILL);
+    assert!(
+        out.status.success(),
+        "[{tag}] kernel could not populate {image} (status {:?}):\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
     image
 }
 
@@ -160,10 +167,16 @@ fn check(tag: &str, kind: &str, args: &[&str], checksummed: bool) {
     } else {
         Integrity::Unchecked
     };
+    let mut committed_sequences = BTreeSet::new();
     for copy in &scan.copies {
         assert_eq!(copy.integrity, want, "[{tag}] {copy:?}");
         assert!(copy.committed, "[{tag}] {copy:?}");
+        committed_sequences.insert(copy.sequence);
     }
+    assert!(
+        committed_sequences.len() >= 7,
+        "[{tag}] expected at least seven committed sequences from the synced fill steps, got {committed_sequences:?}"
+    );
     written_transaction(tag, &image, u64::from(sb.block_size()), sb.blocks_count);
 
     // /d's directory block, zeroed in place, read back from the journal.

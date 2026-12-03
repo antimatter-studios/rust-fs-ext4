@@ -13,6 +13,8 @@
 //! The kernel then mounts the volume again, and its `getfattr` must list
 //! the names and values those three calls left.
 
+// test-disk-waits: real
+
 use fs_ext4::capi::*;
 use fs_ext4_test_support::{assert_e2fsck_clean, guest_kernel_write, oracle, temp_path};
 use std::collections::BTreeMap;
@@ -24,7 +26,6 @@ printf 'raw names\n' > f
 setfattr -n user.plain -v 0x706c61696e f
 setfattr -n "$(printf 'user.raw-\377')" -v 0x7261770a f
 setfattr -n "$(printf 'trusted.raw-\376')" -v 0x01fe f
-sync
 "#;
 
 /// Every attribute of `/f`, one `D|NAME=VALUE` line each, as the guest's

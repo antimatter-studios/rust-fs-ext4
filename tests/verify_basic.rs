@@ -139,7 +139,6 @@ fn verify_detects_corrupted_superblock_magic() {
         f.seek(SeekFrom::Start(1024 + 0x0C)).expect("seek");
         let bogus_free: u32 = 0xFFFF_FFFE;
         f.write_all(&bogus_free.to_le_bytes()).expect("write");
-        f.sync_all().expect("sync");
     }
 
     let dev = Arc::new(FileDevice::open(path.to_str().unwrap()).expect("open ro"));

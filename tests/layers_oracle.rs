@@ -20,6 +20,8 @@
 //!
 //! The kernel runs in the harness VM; the test fails without it.
 
+// test-disk-waits: real
+
 use fs_core::layers::conformance::{
     check_damaged, check_files_against_candidates, check_healthy, Expected, Limits,
 };
@@ -56,7 +58,6 @@ for spec in "a.txt 1" "dir/b.txt 300" "dir/sub/c.txt 5000" "dir/sub/d.txt 70000"
 done
 head -c 1000000 /dev/urandom > dir/random
 ln -s a.txt link
-sync
 find . -path ./lost+found -prune -o -type f -printf 'file %s %P\n'
 find . -path ./lost+found -prune -o -type f -exec sha256sum {} +
 "#;
@@ -276,7 +277,6 @@ fn hard_links_are_named_parent_claims() {
 mkdir "$MNT/dir" "$MNT/other"
 echo linked > "$MNT/dir/b.txt"
 ln "$MNT/dir/b.txt" "$MNT/other/hard"
-sync
 "#,
     );
     let volume = Ext4Volume::open(FileDevice::open(&image).unwrap()).unwrap();

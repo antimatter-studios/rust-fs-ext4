@@ -86,6 +86,17 @@ pub fn image_path(tag: &str) -> String {
     path
 }
 
+/// Remove disposable files once their last assertion passes.
+pub fn discard_files(paths: impl IntoIterator<Item = impl AsRef<Path>>) {
+    if std::env::var_os("RFE_KEEP_IMAGES").is_none() {
+        for path in paths {
+            let path = path.as_ref();
+            std::fs::remove_file(path)
+                .unwrap_or_else(|error| panic!("remove {}: {error}", path.display()));
+        }
+    }
+}
+
 /// A fresh path, not yet created, on a filesystem that keeps sub-second
 /// times: what `--preserve=times` reads them from or writes them to. The
 /// scratch root is the repository's `tmp`, and when the suite runs in the

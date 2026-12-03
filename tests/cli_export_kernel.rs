@@ -2,6 +2,8 @@
 //! harness VM. The damaged copy keeps a readable inode but no readable
 //! extent tree, so a failed transfer must leave no published destination.
 
+// test-disk-waits: real
+
 use crate::cli_support;
 
 use cli_support::*;
@@ -27,8 +29,7 @@ fn kernel_image(tag: &str) -> (String, String) {
          mkdir dir\n\
          ln -s big link\n\
          mkfifo pipe\n\
-         sha256sum empty big\n\
-         sync\n",
+         sha256sum empty big\n",
     );
     assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
     assert_e2fsck_clean(&img, "the kernel-written export source");
@@ -77,6 +78,7 @@ fn export_matches_kernel_digests_and_shared_publication_rules() {
         ])));
         assert_eq!(json_field(&replaced, "replaced"), "true");
         assert_eq!(sha256_file(&dest).unwrap(), want);
+        discard_files([&dest]);
     }
 
     for path in ["/dir", "/link", "/pipe", "/missing"] {
@@ -122,6 +124,7 @@ fn export_matches_kernel_digests_and_shared_publication_rules() {
         None,
         "export wrote the source"
     );
+    discard_files([Path::new(&img), before.as_path(), Path::new(&embedded)]);
 }
 
 #[test]
@@ -157,4 +160,5 @@ fn unreadable_export_never_publishes_or_replaces_a_destination() {
         let name = entry.unwrap().file_name().to_string_lossy().into_owned();
         assert!(!name.starts_with(&stem), "staging file remained: {name}");
     }
+    discard_files([&img, &dest]);
 }

@@ -272,7 +272,6 @@ fn flip_to_ext3_flavor(path: &std::path::Path) {
     feat |= HAS_JOURNAL_BIT;
     f.seek(SeekFrom::Start(off)).expect("seek sb feat_compat");
     f.write_all(&feat.to_le_bytes()).expect("write feat_compat");
-    f.sync_all().expect("sync");
 }
 
 #[test]
