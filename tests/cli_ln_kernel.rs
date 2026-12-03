@@ -269,6 +269,7 @@ fn refused_as_the_kernel_refuses(img: &str, setup: &str, cases: &[Case]) {
         "cd \"$MNT\"\n\
          {setup}\
          build=\"$(mktemp -d)\"\n\
+         trap 'rm -rf -- \"$build\"' EXIT\n\
          cat > \"$build/ln.c\" <<'EOF'\n\
          {LN_C}\
          EOF\n\
@@ -284,7 +285,7 @@ fn refused_as_the_kernel_refuses(img: &str, setup: &str, cases: &[Case]) {
          }}\n"
     );
     if setup.contains("many") {
-        script.push_str("\"$build/ln\" m many m 64999\nsync\n");
+        script.push_str("\"$build/ln\" m many m 64999\n");
     }
     for (i, (is_symbolic, target, path)) in cases.iter().enumerate() {
         let (call, target) = if *is_symbolic {
@@ -465,7 +466,7 @@ fn ln_refuses_what_the_kernel_refuses() {
     ];
     refused_as_the_kernel_refuses(
         &fresh_volume("ln-kernel-refusals-1k", 1024),
-        "printf g > g\nsync\n",
+        "printf g > g\n",
         &cases,
     );
 }
