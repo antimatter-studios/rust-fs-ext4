@@ -197,3 +197,28 @@ fn a_system_block_the_bitmap_calls_free_is_not_allocated() {
         fs.apply_symlink(&"t".repeat(100), "/s")
     });
 }
+
+#[test]
+fn a_bitmap_that_fails_its_checksum_is_not_changed() {
+    let dev = volume();
+    let data = {
+        let fs = mount(&dev);
+        let ino = fs.apply_create("/f", 0o644).unwrap();
+        fs.apply_pwrite("/f", 0, &[1; 8 * BS as usize]).unwrap();
+        fs.apply_create("/empty", 0o644).unwrap();
+        let (inode, _) = fs.read_inode_verified(ino).unwrap();
+        fs.map_inode_logical(&inode, 0).unwrap().unwrap()
+    };
+    clear_bitmap(&dev, false, data as usize, false);
+    refused(&dev, "a new file's blocks", |fs| {
+        fs.apply_pwrite("/empty", 0, &[9; 8 * BS as usize])
+    });
+    refused(&dev, "unlink", |fs| fs.apply_unlink("/f"));
+
+    let dev = volume();
+    mount(&dev).apply_create("/f", 0o644).unwrap();
+    clear_bitmap(&dev, true, 10, false);
+    refused(&dev, "a new file's inode", |fs| {
+        fs.apply_create("/h", 0o644)
+    });
+}

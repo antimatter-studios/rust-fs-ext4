@@ -56,6 +56,9 @@ pub(crate) struct BlockBuffer {
     pub fresh: std::collections::BTreeSet<u64>,
     /// Replaced extent nodes kept allocated until their new parent is durable.
     retired_extent_nodes: Vec<u64>,
+    /// Finishing what a crash cut short. Without a journal a cut can leave a
+    /// bitmap newer than its checksum, and recovery is what puts that right.
+    pub(crate) recovering: bool,
 }
 
 impl BlockBuffer {
@@ -74,6 +77,7 @@ impl BlockBuffer {
             ro_compat_first: 0,
             fresh: std::collections::BTreeSet::new(),
             retired_extent_nodes: Vec::new(),
+            recovering: false,
         }
     }
 
@@ -1550,6 +1554,7 @@ impl Filesystem {
         for (at, &orphan_ino) in chain.iter().enumerate() {
             let next = chain.get(at + 1).copied().unwrap_or(0);
             let mut buf = BlockBuffer::new(bs);
+            buf.recovering = true;
             if let Some((ino, dtime)) = unstamped.take() {
                 self.buffer_stamp_dtime(&mut buf, ino, dtime)?;
             }
@@ -3729,6 +3734,7 @@ impl Filesystem {
     ) -> Result<u64> {
         self.refuse_system_blocks(start, len)?;
         for (gi, bit_start, chunk) in self.group_chunks(start, len)? {
+            self.verify_bitmap(buf, gi, false)?;
             let bitmap_block = self.groups[gi].block_bitmap;
             {
                 let bm = buf.get_mut(self, bitmap_block)?;
@@ -3993,6 +3999,7 @@ impl Filesystem {
         // Unlike an uninit inode bitmap, "all blocks free" is not the
         // starting point: the group keeps its own fixed metadata in use
         // (see the comment above `alloc::uninit_group_used_ranges`).
+        self.verify_bitmap(buf, gi, false)?;
         let was_uninit = self.clear_bgd_uninit_flag_if_set(buf, gi, BgdUninitFlag::Block)?;
         // The bitmap block of a group that was BLOCK_UNINIT holds nothing
         // meaningful: it starts from what the flag stood for, which is the
@@ -4087,6 +4094,51 @@ impl Filesystem {
         Ok(())
     }
 
+    /// Refuse a group's bitmap that fails its checksum, the first time `buf`
+    /// touches it. Changing one and stamping it again would make its wrong
+    /// bits look right, and the files they name would be given away.
+    fn verify_bitmap(&self, buf: &BlockBuffer, gi: usize, inode_bitmap: bool) -> Result<()> {
+        let (block, coverage, lo_off, hi_off, uninit) = if inode_bitmap {
+            (
+                self.groups[gi].inode_bitmap,
+                self.sb.inodes_per_group,
+                0x1A,
+                0x3A,
+                bgd::BgdFlags::INODE_UNINIT,
+            )
+        } else {
+            (
+                self.groups[gi].block_bitmap,
+                self.sb.blocks_per_group,
+                0x18,
+                0x38,
+                bgd::BgdFlags::BLOCK_UNINIT,
+            )
+        };
+        if !self.csum.enabled || buf.recovering || buf.dirty.contains_key(&block) {
+            return Ok(());
+        }
+        let (bgt_block, off) = self.sb.descriptor_location(gi as u64);
+        let descriptors = self.buffered_block(buf, bgt_block)?;
+        let half =
+            |at: usize| u16::from_le_bytes([descriptors[off + at], descriptors[off + at + 1]]);
+        if half(0x12) & uninit.bits() != 0 {
+            return Ok(());
+        }
+        let bitmap = self.read_block(block)?;
+        let end = (coverage as usize).div_ceil(8).min(bitmap.len());
+        let csum = crate::checksum::linux_crc32c(self.csum.seed, &bitmap[..end]);
+        let matches = csum as u16 == half(lo_off)
+            && (self.sb.desc_size < 0x40 || (csum >> 16) as u16 == half(hi_off));
+        if matches {
+            Ok(())
+        } else {
+            Err(Error::BadChecksum {
+                what: "group bitmap",
+            })
+        }
+    }
+
     /// Recompute a group's bitmap checksum (inode or block) after its bitmap
     /// block changed, then refresh the BGD checksum. metadata_csum stores the
     /// bitmap crc split lo + hi in the descriptor (inode: 0x1A/0x3A, block:
@@ -4150,6 +4202,7 @@ impl Filesystem {
             return Err(Error::InvalidInode(ino));
         }
         let bit = ((ino - 1) % ipg) as u64;
+        self.verify_bitmap(buf, gi, true)?;
         let bitmap_block = self.groups[gi].inode_bitmap;
         {
             let bm = buf.get_mut(self, bitmap_block)?;
@@ -4192,6 +4245,7 @@ impl Filesystem {
         // hand: creating a file/directory whose parent lands in a
         // previously-untouched group corrupted the parent on the very next
         // allocation, every time, until this was fixed.
+        self.verify_bitmap(buf, gi, true)?;
         let was_uninit = self.clear_bgd_uninit_flag_if_set(buf, gi, BgdUninitFlag::Inode)?;
         let bm = buf.get_mut(self, bitmap_block)?;
         if was_uninit {
