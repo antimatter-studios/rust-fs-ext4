@@ -713,7 +713,9 @@ fn audit_extent_blocks(
 }
 
 /// Report `inode` when its `i_blocks` is not the count of the blocks it holds. A tree
-/// that cannot be walked is not this finding's to say.
+/// that cannot be walked is not this finding's to say. When its xattrs cannot be read,
+/// so the EA-inode charge is not known, what the tree and the xattr block hold is still
+/// a floor: an `i_blocks` below it is reported, with `held` that floor.
 fn audit_blocks_count(
     fs: &Filesystem,
     ino: u32,
@@ -722,11 +724,16 @@ fn audit_blocks_count(
     on_finding: &mut dyn FnMut(&Anomaly),
     report: &mut AuditReport,
 ) {
-    let Ok(held) = blocks_held(fs.dev.as_ref(), &fs.sb, inode, raw) else {
+    let charge = ea_inode_charge(fs.dev.as_ref(), &fs.sb, inode, raw).ok();
+    let Ok(held) = blocks_held(fs.dev.as_ref(), &fs.sb, inode, charge.unwrap_or(0)) else {
         return;
     };
     let held = i_blocks_for(&fs.sb, inode, held);
-    if held != inode.blocks {
+    let wrong = match charge {
+        Some(_) => held != inode.blocks,
+        None => inode.blocks < held,
+    };
+    if wrong {
         on_finding(&Anomaly::BlocksCountWrong {
             ino,
             stored: inode.blocks,
@@ -751,20 +758,14 @@ pub(crate) fn i_blocks_for(sb: &Superblock, inode: &Inode, blocks: u64) -> u64 {
 
 /// How many filesystem blocks `inode` holds, as `i_blocks` counts them: the data
 /// blocks its extent tree or block map points at, the tree's index and leaf blocks or
-/// the map's indirect blocks, its external xattr block, and, on an `ea_inode` volume,
-/// each of its xattr values held in an EA inode, charged to the owner as the value's
-/// length rounded up to whole blocks. An inode whose data lives in `i_block` -- inline
-/// data, a fast symlink, a device -- holds no data blocks. `raw` is the inode's bytes,
-/// for its in-inode xattrs.
-///
-/// The EA-inode charge was observed, not documented: on an `ea_inode` volume e2fsprogs
-/// made, `e2fsck -fn` accepts an owner's `i_blocks` only with each such value counted
-/// this way (review of #715).
+/// the map's indirect blocks, its external xattr block, and `ea_charge`, the blocks of
+/// the xattr values it owns in EA inodes ([`ea_inode_charge`]). An inode whose data
+/// lives in `i_block` -- inline data, a fast symlink, a device -- holds no data blocks.
 pub(crate) fn blocks_held(
     dev: &dyn crate::block_io::BlockDevice,
     sb: &Superblock,
     inode: &Inode,
-    raw: &[u8],
+    ea_charge: u64,
 ) -> Result<u64> {
     let block_size = sb.block_size();
     // A symlink target shorter than `i_block` is held in it (the format
@@ -786,16 +787,34 @@ pub(crate) fn blocks_held(
         map.data_runs.iter().map(|r| u64::from(r.len)).sum::<u64>()
             + map.indirect_blocks.len() as u64
     };
-    let ea_inodes = if sb.feature_incompat & features::Incompat::EA_INODE.bits() != 0 {
-        crate::xattr::read_all(dev, inode, raw, sb.inode_size, block_size)?
+    Ok(data + u64::from(inode.file_acl != 0) + ea_charge)
+}
+
+/// The blocks `inode`'s `i_blocks` is charged for the xattr values it owns in EA
+/// inodes, on an `ea_inode` volume: each value's length rounded up to whole blocks.
+/// Zero on any other volume. An error when its in-inode xattrs or its xattr block
+/// cannot be read. `raw` is the inode's bytes, for its in-inode xattrs.
+///
+/// The charge was observed, not documented: on an `ea_inode` volume e2fsprogs made,
+/// `e2fsck -fn` accepts an owner's `i_blocks` only with each such value counted this
+/// way (review of #715).
+pub(crate) fn ea_inode_charge(
+    dev: &dyn crate::block_io::BlockDevice,
+    sb: &Superblock,
+    inode: &Inode,
+    raw: &[u8],
+) -> Result<u64> {
+    if sb.feature_incompat & features::Incompat::EA_INODE.bits() == 0 {
+        return Ok(0);
+    }
+    let block_size = u64::from(sb.block_size());
+    Ok(
+        crate::xattr::read_all(dev, inode, raw, sb.inode_size, sb.block_size())?
             .iter()
             .filter(|e| e.value_inum != 0)
-            .map(|e| u64::from(e.value_size).div_ceil(u64::from(block_size)))
-            .sum()
-    } else {
-        0
-    };
-    Ok(data + u64::from(inode.file_acl != 0) + ea_inodes)
+            .map(|e| u64::from(e.value_size).div_ceil(block_size))
+            .sum(),
+    )
 }
 
 /// Whether an extent block's header and entries are sound: its magic, its entry count

@@ -1838,7 +1838,8 @@ impl Filesystem {
     /// Legacy indirect mappings still cannot be planned here: leave their
     /// blocks allocated instead of deleting a named file. An extent tree
     /// the planner refuses -- a node that fails its checksum or does not
-    /// describe a valid tree -- returns `None` having staged nothing, and
+    /// describe a valid tree, or xattrs that cannot be read on an `ea_inode`
+    /// volume -- returns `None` having staged nothing, and
     /// the caller keeps the member at the head of the chain: corrupt
     /// metadata is neither freed around nor dropped from the orphan list.
     fn buffer_finish_interrupted_truncate(
@@ -1852,6 +1853,15 @@ impl Filesystem {
         let mut freed_blocks: u64 = 0;
 
         if parsed.has_extents() {
+            // The xattr values the file owns in EA inodes are charged to its
+            // `i_blocks`. Read before anything is staged, so xattrs that do
+            // not read leave the file whole at the head of the chain, as a
+            // tree the planner refuses does.
+            let Ok(ea_charge) =
+                crate::fsck::ea_inode_charge(self.dev.as_ref(), &self.sb, parsed, &raw)
+            else {
+                return Ok(None);
+            };
             // old == new: `plan_truncate_shrink` works from the logical
             // end that `new_size` implies, so passing i_size for both
             // frees precisely what lies past the file's declared end.
@@ -1890,7 +1900,7 @@ impl Filesystem {
                     dev: self.dev.as_ref(),
                     block_size: bs,
                 };
-                let held = crate::fsck::blocks_held(&staged, &self.sb, &cut, &raw)?;
+                let held = crate::fsck::blocks_held(&staged, &self.sb, &cut, ea_charge)?;
                 let new_blocks = crate::fsck::i_blocks_for(&self.sb, &cut, held);
                 Self::patch_inode_size_and_blocks(&mut raw, parsed.size, new_blocks)?;
             }
@@ -10313,6 +10323,72 @@ mod tests {
         );
         let report = crate::fsck::audit(&fs, u32::MAX, u32::MAX).expect("audit");
         assert!(report.anomalies.is_empty(), "{:?}", report.anomalies);
+    }
+
+    /// A truncate orphan on an `ea_inode` volume whose xattr block does not
+    /// read: its EA-inode charge cannot be counted, so recovery leaves it
+    /// whole at the head of the chain and the mount goes on, as it does for
+    /// a tree the planner refuses (review of #715: the mount failed with
+    /// "xattr block magic mismatch"). The audit still holds its `i_blocks`
+    /// to what the tree and the xattr block hold, as a floor.
+    #[test]
+    fn a_truncate_orphan_whose_xattrs_do_not_read_is_left_whole_and_the_mount_goes_on() {
+        let dev = formatted();
+        let (owner, xb, data) = {
+            let fs = mount(&dev);
+            let owner = fs.apply_create("/owner.txt", 0o644).expect("create");
+            fs.apply_pwrite("/owner.txt", 0, &vec![0xAB; 4 * BS as usize])
+                .expect("write");
+            let xb = give_xattr_block(&fs, owner);
+            let (inode, _) = fs.read_inode_verified(owner).expect("owner");
+            let data = fs.extent_tree_runs(owner, &inode).expect("runs");
+            plant_orphan(&fs, owner, 1, Some(u64::from(BS)));
+            (owner, xb, data)
+        };
+        dev.write_at(xb * u64::from(BS), &[0u8; 4])
+            .expect("break the magic");
+        set_incompat_bit(&dev, crate::features::Incompat::EA_INODE.bits());
+
+        let fs = Filesystem::mount(dev.clone()).expect("the mount goes on");
+        assert_eq!(
+            fs.orphan_list().expect("orphan_list"),
+            vec![owner],
+            "the orphan stays at the head of the chain"
+        );
+        let (inode, mut raw) = fs.read_inode_verified(owner).expect("owner");
+        assert_eq!(inode.blocks, 5 * u64::from(BS / 512), "i_blocks untouched");
+        for (start, len) in data {
+            for b in start..start + len {
+                assert!(block_bit_set(&fs, b), "block {b} was freed");
+            }
+        }
+
+        let blocks_count = |fs: &Filesystem| -> Vec<crate::fsck::Anomaly> {
+            crate::fsck::audit(fs, u32::MAX, u32::MAX)
+                .expect("audit")
+                .anomalies
+                .into_iter()
+                .filter(|a| matches!(a, crate::fsck::Anomaly::BlocksCountWrong { .. }))
+                .collect()
+        };
+        assert_eq!(blocks_count(&fs), vec![], "five blocks is the floor, met");
+        Filesystem::patch_inode_size_and_blocks(&mut raw, inode.size, u64::from(BS / 512))
+            .expect("patch");
+        let mut buf = BlockBuffer::new(BS);
+        fs.finalize_inode_raw(owner, inode.generation, &mut raw)
+            .expect("finalize");
+        fs.buffer_write_inode(&mut buf, owner, &raw)
+            .expect("write inode");
+        fs.commit_block_buffer(buf).expect("commit");
+        assert_eq!(
+            blocks_count(&fs),
+            vec![crate::fsck::Anomaly::BlocksCountWrong {
+                ino: owner,
+                stored: u64::from(BS / 512),
+                held: 5 * u64::from(BS / 512),
+            }],
+            "below the floor is reported"
+        );
     }
 
     /// Unjournaled recovery of a truncate orphan whose extent leaf is
