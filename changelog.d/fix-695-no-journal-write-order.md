@@ -9,5 +9,9 @@
   before the rest. A punch that moves the extent root into a new leaf no longer
   takes that leaf from the blocks it frees, which the inode on disk still maps,
   and a block bitmap is written whole only after the pointers, so a cut never
-  leaves blocks the file still maps marked free (#695). A cut inside a leaf
+  leaves blocks the file still maps marked free. A descriptor that clears
+  `BLOCK_UNINIT` or `INODE_UNINIT` now reaches the disk before anything that
+  points into its group: written after, a cut left a file's new block or a
+  new directory's inode in a group every reader took for empty, and the next
+  write handed it out again (#695). A cut inside a leaf
   split can still leave the moved extents mapped twice (#704).

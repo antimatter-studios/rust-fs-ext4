@@ -3665,6 +3665,35 @@ impl Filesystem {
         Ok(())
     }
 
+    /// The blocks the descriptors in `uninit_cleared` vouch for once
+    /// written: for a group whose `BLOCK_UNINIT` goes down, its block
+    /// bitmap; for one whose `INODE_UNINIT` goes down, its inode bitmap and
+    /// its inode table.
+    fn vouched_by_uninit_clears(
+        &self,
+        uninit_cleared: &BTreeMap<usize, u16>,
+    ) -> std::collections::BTreeSet<u64> {
+        let on_disk = self.allocation_groups();
+        let bs = u64::from(self.sb.block_size());
+        let table_blocks =
+            (u64::from(self.sb.inodes_per_group) * u64::from(self.sb.inode_size)).div_ceil(bs);
+        let mut vouched = std::collections::BTreeSet::new();
+        for (&gi, &flags) in uninit_cleared {
+            let (Some(before), Some(group)) = (on_disk.get(gi), self.groups.get(gi)) else {
+                continue;
+            };
+            let cleared = before.flags & !flags;
+            if cleared & bgd::BgdFlags::BLOCK_UNINIT.bits() != 0 {
+                vouched.insert(group.block_bitmap);
+            }
+            if cleared & bgd::BgdFlags::INODE_UNINIT.bits() != 0 {
+                vouched.insert(group.inode_bitmap);
+                vouched.extend(group.inode_table..group.inode_table + table_blocks);
+            }
+        }
+        vouched
+    }
+
     /// Group `gi`'s block bitmap as committed: the bitmap block as last
     /// written, or for a group still `BLOCK_UNINIT` on disk the bitmap that
     /// flag stands for.
@@ -4385,9 +4414,13 @@ impl Filesystem {
                 .keys()
                 .map(|&gi| self.sb.descriptor_location(gi as u64).0)
                 .collect();
-            if let Err(e) =
-                self.write_direct(buf.dirty, &buf.fresh, &descriptors, buf.ro_compat_first)
-            {
+            if let Err(e) = self.write_direct(
+                buf.dirty,
+                &buf.fresh,
+                &buf.uninit_cleared,
+                &descriptors,
+                buf.ro_compat_first,
+            ) {
                 // Part of the commit may be on disk and none of it is in
                 // `uninit_cleared`: stop this mount writing (#319).
                 self.direct_commit_failed
@@ -4399,36 +4432,37 @@ impl Filesystem {
         }
     }
 
-    /// Write a committed buffer straight to the device, in five flushed
-    /// stages, for a mount with no journal.
+    /// Write a committed buffer straight to the device, in six flushed
+    /// stages, for a mount with no journal. The rule throughout: a block
+    /// reaches the disk only after everything it points at or vouches for.
     ///
     /// 0. **Features the other blocks need** (`ro_compat_first`, see
     ///    [`BlockBuffer::ro_compat_first`]), set in the superblock on disk
-    ///    and nothing else of it changed, so the stage-5 markers still go
-    ///    last.
+    ///    and nothing else of it changed, so the superblock's markers still
+    ///    go last.
     /// 1. **The blocks this commit allocated** (`fresh`) -- new extent tree
-    ///    nodes, new data and directory blocks -- and each changed block
-    ///    bitmap as it stands on disk with only those allocations added. Nothing on disk points at
-    ///    them yet, so they can go in any order, and they have to be on disk
-    ///    before whatever will point at them. In block-number order a parent
-    ///    index node or the inode table could go first, and a cut in between
-    ///    left a pointer to a block holding stale bytes: the next read failed
-    ///    on the extent header and `e2fsck` cleared the node with the data it
-    ///    mapped (#695).
-    /// 2. **Everything else** -- inode tables, the existing extent and
+    ///    nodes, new data and directory blocks -- with each changed block
+    ///    bitmap as it stands on disk plus only those allocations, and the
+    ///    bitmaps and inode table blocks of a group whose uninit flag this
+    ///    commit clears. Nothing on disk points at any of them yet. In
+    ///    block-number order a parent index node or the inode table could go
+    ///    first, and a cut in between left a pointer to a block holding stale
+    ///    bytes: the next read failed on the extent header and `e2fsck`
+    ///    cleared the node with the data it mapped (#695).
+    /// 2. **The descriptor blocks that clear an uninit flag** (`descriptors`),
+    ///    after the bitmaps they vouch for and before anything points into
+    ///    their group. Before the bitmap, a cut left `BLOCK_UNINIT` down over
+    ///    a bitmap still holding whatever the flag licensed leaving there,
+    ///    and the next mount trusted it (#319). After the pointers, a cut
+    ///    left an inode naming a block in a group every reader still took
+    ///    for empty: the next write took the block, and the file read
+    ///    another file's bytes (#695).
+    /// 3. **Everything else** -- inode tables, the existing extent and
     ///    directory blocks that now point at the new ones, data overwritten
     ///    in place.
-    /// 3. **The block bitmaps, whole.** Only now does nothing on disk map
+    /// 4. **The block bitmaps, whole.** Only now does nothing on disk map
     ///    the blocks they free; written earlier, a cut left blocks the old
     ///    inode still mapped marked free (#695).
-    /// 4. **The descriptor blocks that clear an uninit flag** (`descriptors`).
-    ///    The map iterates by block number and the descriptor table sits
-    ///    near the front of the volume, so it went out before the bitmap it
-    ///    vouches for. A failure in between left `BLOCK_UNINIT` down over a
-    ///    bitmap still holding whatever the flag licensed leaving there, and
-    ///    the next mount trusted it (#319). Written after the bitmaps, a
-    ///    failure anywhere earlier leaves the flag standing, and the flag
-    ///    tells every reader to ignore the bitmap.
     /// 5. **The superblock, last.** It carries the markers that say work is
     ///    finished -- `s_last_orphan` cleared, the free counts credited --
     ///    and block 0 came first. A crash after it and before the inode
@@ -4440,6 +4474,7 @@ impl Filesystem {
         &self,
         mut dirty: std::collections::BTreeMap<u64, Vec<u8>>,
         fresh: &std::collections::BTreeSet<u64>,
+        uninit_cleared: &BTreeMap<usize, u16>,
         descriptors: &std::collections::BTreeSet<u64>,
         ro_compat_first: u32,
     ) -> Result<()> {
@@ -4452,12 +4487,17 @@ impl Filesystem {
         let bs = self.sb.block_size() as u64;
         let sb_block = crate::superblock::SUPERBLOCK_OFFSET / bs;
         let superblock = dirty.remove(&sb_block);
-        let (late, rest): (Vec<_>, Vec<_>) = dirty
+        let (vouching, rest): (Vec<_>, Vec<_>) = dirty
             .into_iter()
             .partition(|(block, _)| descriptors.contains(block));
+        // What a descriptor that clears an uninit flag vouches for: the
+        // group's block bitmap, or its inode bitmap and inode table. Nothing
+        // on disk is allocated in such a group but its own metadata, so the
+        // staged bytes free nothing and may go out with the new blocks.
+        let vouched = self.vouched_by_uninit_clears(uninit_cleared);
         let (mut new, rest): (Vec<_>, Vec<_>) = rest
             .into_iter()
-            .partition(|(block, _)| fresh.contains(block));
+            .partition(|(block, _)| fresh.contains(block) || vouched.contains(block));
         // A block bitmap can both take blocks this commit points at and give
         // back blocks the inode on disk still maps. Written before the
         // pointers, it marks still-mapped blocks free; after them, it leaves
@@ -4486,9 +4526,9 @@ impl Filesystem {
         }
         for stage in [
             new,
+            vouching,
             early,
             bitmaps,
-            late,
             superblock.map(|b| (sb_block, b)).into_iter().collect(),
         ] {
             if stage.is_empty() {
