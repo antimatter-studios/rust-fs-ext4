@@ -7,6 +7,9 @@ use crate::error::{Error, Result};
 use crate::features;
 use crate::inode::{set_inode_time, Inode, InodeTime};
 use crate::superblock::Superblock;
+#[cfg(any(feature = "cli", test))]
+mod atomic_write;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -2189,6 +2192,14 @@ impl Filesystem {
     /// one whose generation is not the
     /// one `r` carries (freed and reused).
     pub(crate) fn live_inode(&self, r: InodeRef) -> Result<(Inode, Vec<u8>)> {
+        let (inode, raw) = self.allocated_inode(r)?;
+        if inode.links_count == 0 {
+            return Err(Error::Stale);
+        }
+        Ok((inode, raw))
+    }
+
+    fn allocated_inode(&self, r: InodeRef) -> Result<(Inode, Vec<u8>)> {
         let ino = r.ino;
         let reserved = ino < self.sb.first_inode && ino != crate::path::EXT4_ROOT_INODE;
         if ino == 0 || ino > self.sb.inodes_count || reserved {
@@ -2200,7 +2211,7 @@ impl Filesystem {
             return Err(Error::Stale);
         }
         let (inode, raw) = self.read_inode_verified(ino)?;
-        if inode.links_count == 0 || inode.mode == 0 {
+        if inode.mode == 0 {
             return Err(Error::Stale);
         }
         if r.generation.is_some_and(|g| g != inode.generation) {
@@ -5504,6 +5515,15 @@ impl Filesystem {
             return Err(Error::AlreadyExists);
         }
 
+        let (new_ino, buf) = self.buffer_new_file_inode(parent_ino)?;
+        Ok(NewInodePlan {
+            new_ino,
+            parent_ino,
+            parent_inode,
+            buf,
+        })
+    }
+    fn buffer_new_file_inode(&self, parent_ino: u32) -> Result<(u32, BlockBuffer)> {
         let parent_group = (parent_ino - 1) / self.sb.inodes_per_group;
         let bs = self.sb.block_size();
         let mut bitmap_reader = |block: u64| self.read_block(block);
@@ -5531,12 +5551,7 @@ impl Filesystem {
             plan.sb.free_inodes_delta,
         )?;
 
-        Ok(NewInodePlan {
-            new_ino,
-            parent_ino,
-            parent_inode,
-            buf,
-        })
+        Ok((new_ino, buf))
     }
 
     /// Create a new regular file at `path` with permission bits `mode`
@@ -6524,10 +6539,28 @@ impl Filesystem {
         offset: u64,
         data: &[u8],
     ) -> Result<u64> {
-        self.refuse_write()?;
         let r = r.into();
+        self.pwrite_inode(r, offset, data, false)
+    }
+
+    fn pwrite_inode(
+        &self,
+        r: InodeRef,
+        offset: u64,
+        data: &[u8],
+        orphan_stage: bool,
+    ) -> Result<u64> {
+        self.refuse_write()?;
         let ino = r.ino;
-        let (inode, mut raw) = self.live_inode(r)?;
+        let (inode, mut raw) = if orphan_stage {
+            let (inode, raw) = self.allocated_inode(r)?;
+            if self.sb.last_orphan != ino || inode.links_count != 0 {
+                return Err(Error::Stale);
+            }
+            (inode, raw)
+        } else {
+            self.live_inode(r)?
+        };
         if !inode.is_file() {
             return Err(Error::InvalidArgument(
                 "pwrite target is not a regular file",
@@ -6572,7 +6605,7 @@ impl Filesystem {
                 let take = max_chunk.min(len - chunk_off);
                 let s = chunk_off as usize;
                 let e = (chunk_off + take) as usize;
-                self.apply_pwrite_ino_locked(r, offset + chunk_off, &data[s..e])?;
+                self.pwrite_inode(r, offset + chunk_off, &data[s..e], orphan_stage)?;
                 chunk_off += take;
             }
             let (after, _) = self.read_inode_verified(ino)?;
@@ -7742,34 +7775,15 @@ impl Filesystem {
             // kept in step with the branch it suppresses.
             let mut parent_nlink: BTreeMap<u32, i32> = BTreeMap::new();
 
-            // 1. Pop the existing dst entry from dst_parent so the
-            //    in-place add below has somewhere to land.
-            self.buffer_remove_dir_entry(&mut buf, dst_parent_ino, &dst_parent_inode, dst_name)?;
-
-            // 2. Add the new dst entry pointing at src_ino. Try in-place
-            //    first; if no block has room, mirror the dst_extends
-            //    fall-back from the non-replace path.
-            let dst_extends = match self.buffer_add_dir_entry_inplace(
+            self.buffer_install_rename_destination(
                 &mut buf,
                 dst_parent_ino,
                 &dst_parent_inode,
                 dst_name,
                 src_ino,
                 dir_type,
-            ) {
-                Ok(()) => false,
-                Err(Error::OutOfBounds) => true,
-                Err(e) => return Err(e),
-            };
-            if dst_extends {
-                self.extend_dir_and_add_entry(
-                    &mut buf,
-                    dst_parent_ino,
-                    dst_name,
-                    src_ino,
-                    dir_type,
-                )?;
-            }
+                true,
+            )?;
 
             // 3. Remove src entry from its parent, as step 2 left it: read
             //    through the buffer, for the same reason as below (#392).
@@ -7797,44 +7811,14 @@ impl Filesystem {
                 self.finalize_inode_raw(dst_old_ino, dst_old_inode.generation, &mut dst_old_raw)?;
                 self.buffer_write_inode(&mut buf, dst_old_ino, &dst_old_raw)?;
             } else {
-                let bs = self.sb.block_size();
-                let sectors_per_block = bs as u64 / 512;
-                let mut freed_sectors: u64 = 0;
-                if dst_old_inode.has_extents() {
-                    freed_sectors +=
-                        self.buffer_free_runs(&mut buf, &destination_runs)? * sectors_per_block;
-                } else {
-                    // A block-mapped file or directory being replaced: its
-                    // blocks were left allocated.
-                    freed_sectors +=
-                        self.buffer_free_block_map(&mut buf, &dst_old_inode)? * sectors_per_block;
-                }
-                if dst_old_inode.file_acl != 0 {
-                    freed_sectors += self
-                        .buffer_release_xattr_block(&mut buf, dst_old_inode.file_acl)?
-                        * sectors_per_block;
-                }
-
-                self.buffer_free_inode_slot(&mut buf, dst_old_ino)?;
-                if dst_is_dir {
-                    // Reaped a directory → bg_used_dirs_count -= 1.
-                    let dst_old_gi = ((dst_old_ino - 1) / self.sb.inodes_per_group) as usize;
-                    self.buffer_patch_bgd_counters(&mut buf, dst_old_gi, 0, 0, -1)?;
-                }
-                let freed_blocks = freed_sectors.checked_div(sectors_per_block).unwrap_or(0);
-                self.buffer_patch_sb_counters(&mut buf, freed_blocks as i64, 1)?;
-
-                // Zero the inode body, set dtime = now, preserve generation.
-                let inode_size = self.sb.inode_size as usize;
-                let old_gen = dst_old_inode.generation;
-                for b in &mut dst_old_raw[..inode_size] {
-                    *b = 0;
-                }
-                let dtime = self.dtime_now();
-                dst_old_raw[0x14..0x18].copy_from_slice(&dtime.to_le_bytes());
-                dst_old_raw[0x64..0x68].copy_from_slice(&old_gen.to_le_bytes());
-                self.finalize_inode_raw(dst_old_ino, old_gen, &mut dst_old_raw)?;
-                self.buffer_write_inode(&mut buf, dst_old_ino, &dst_old_raw)?;
+                self.buffer_reap_rename_destination(
+                    &mut buf,
+                    dst_old_ino,
+                    &dst_old_inode,
+                    &mut dst_old_raw,
+                    &destination_runs,
+                    false,
+                )?;
 
                 // Dir-replaces-dir: dst_parent loses the removed subdir's
                 // `..` reference → -1 nlink. Recorded unconditionally;
@@ -7859,23 +7843,15 @@ impl Filesystem {
         let mut buf = BlockBuffer::new(self.sb.block_size());
         let mut parent_nlink: BTreeMap<u32, i32> = BTreeMap::new();
 
-        let dst_extends = match self.buffer_add_dir_entry_inplace(
+        self.buffer_install_rename_destination(
             &mut buf,
             dst_parent_ino,
             &dst_parent_inode,
             dst_name,
             src_ino,
             dir_type,
-        ) {
-            Ok(()) => false,
-            Err(Error::OutOfBounds) => true,
-            Err(e) => return Err(e),
-        };
-
-        if dst_extends {
-            // Dest parent full → grow it in this transaction.
-            self.extend_dir_and_add_entry(&mut buf, dst_parent_ino, dst_name, src_ino, dir_type)?;
-        }
+            false,
+        )?;
 
         // The source parent as the add above left it, read through the
         // buffer. When it is also the destination and the add split a full
@@ -7897,6 +7873,70 @@ impl Filesystem {
         // come from what is actually on disk now.
         self.apply_parent_nlink_deltas(&mut buf, &parent_nlink)?;
         self.commit_block_buffer(buf)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn buffer_install_rename_destination(
+        &self,
+        buf: &mut BlockBuffer,
+        parent: u32,
+        parent_inode: &Inode,
+        name: &[u8],
+        source: u32,
+        kind: crate::dir::DirEntryType,
+        replace: bool,
+    ) -> Result<()> {
+        if replace {
+            self.buffer_remove_dir_entry(buf, parent, parent_inode, name)?;
+        }
+        match self.buffer_add_dir_entry_inplace(buf, parent, parent_inode, name, source, kind) {
+            Err(Error::OutOfBounds) => {
+                self.extend_dir_and_add_entry(buf, parent, name, source, kind)
+            }
+            result => result,
+        }
+    }
+
+    fn buffer_reap_rename_destination(
+        &self,
+        buf: &mut BlockBuffer,
+        dst_old_ino: u32,
+        dst_old_inode: &Inode,
+        dst_old_raw: &mut [u8],
+        destination_runs: &[(u64, u64)],
+        transfer_xattrs: bool,
+    ) -> Result<()> {
+        let dst_is_dir = dst_old_inode.is_dir();
+        let mut freed_blocks = if dst_old_inode.has_extents() {
+            self.buffer_free_runs(buf, destination_runs)?
+        } else {
+            self.buffer_free_block_map(buf, dst_old_inode)?
+        };
+        if dst_old_inode.file_acl != 0 && !transfer_xattrs {
+            freed_blocks += self.buffer_release_xattr_block(buf, dst_old_inode.file_acl)?;
+        }
+
+        self.buffer_free_inode_slot(buf, dst_old_ino)?;
+        if dst_is_dir {
+            // Reaped a directory → bg_used_dirs_count -= 1.
+            let dst_old_gi = ((dst_old_ino - 1) / self.sb.inodes_per_group) as usize;
+            self.buffer_patch_bgd_counters(buf, dst_old_gi, 0, 0, -1)?;
+        }
+        self.buffer_patch_sb_counters(buf, freed_blocks as i64, 1)?;
+
+        // Zero the inode body, set dtime = now, preserve generation.
+        let inode_size = self.sb.inode_size as usize;
+        let old_gen = dst_old_inode.generation;
+        for b in &mut dst_old_raw[..inode_size] {
+            *b = 0;
+        }
+        let dtime = self.dtime_now();
+        dst_old_raw[0x14..0x18].copy_from_slice(&dtime.to_le_bytes());
+        dst_old_raw[0x64..0x68].copy_from_slice(&old_gen.to_le_bytes());
+        self.finalize_inode_raw(dst_old_ino, old_gen, dst_old_raw)?;
+        self.buffer_write_inode(buf, dst_old_ino, dst_old_raw)?;
+
+        Ok(())
     }
 
     /// True if directory `ancestor` is `dir` or lies on its `..` chain to

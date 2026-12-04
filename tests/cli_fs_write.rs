@@ -157,3 +157,61 @@ fn set_label_rewrites_the_label_and_leaves_the_volume_clean() {
         "a refused label changed the image"
     );
 }
+
+#[test]
+fn write_atomic_help_describes_positional_crash_behavior() {
+    let help = stdout(&ok(tool("fs.ext4").args(["dummy.img", "write", "--help"])));
+    assert!(help.contains("--atomic"), "{help}");
+    assert!(help.split_whitespace().collect::<Vec<_>>().join(" ").contains(
+        "A crash or power loss part-way through can leave that range half written: part old bytes, part new."
+    ), "{help}");
+}
+
+#[test]
+fn write_atomic_refuses_legacy_volumes_without_writing() {
+    use fs_ext4::{
+        block_io::{BlockDevice, FileDevice},
+        features::{FsFlavor, Incompat},
+        mkfs,
+        superblock::SUPERBLOCK_OFFSET,
+    };
+
+    for (flavor, extent_volume, reason) in [
+        (FsFlavor::Ext2, false, "this ext4 volume has no journal"),
+        (
+            FsFlavor::Ext3,
+            false,
+            "/f is block-mapped (ext2/ext3 style)",
+        ),
+        (FsFlavor::Ext3, true, "/f is block-mapped (ext2/ext3 style)"),
+    ] {
+        const SIZE: u64 = 32 << 20;
+        let img = sized_image("legacy-atomic", SIZE);
+        let dev = FileDevice::open_rw(&img).unwrap();
+        mkfs::format_filesystem_with_flavor(&dev, None, None, SIZE, 4096, flavor).unwrap();
+        drop(dev);
+        assert!(fs_write(&img, "/f", b"legacy contents").status.success());
+        if extent_volume {
+            // An upgraded volume advertises extents even though old
+            // inodes can still hold indirect block maps.
+            let dev = FileDevice::open_rw(&img).unwrap();
+            let at = SUPERBLOCK_OFFSET + 0x60;
+            let mut field = [0; 4];
+            dev.read_at(at, &mut field).unwrap();
+            let incompat = u32::from_le_bytes(field) | Incompat::EXTENTS.bits();
+            dev.write_at(at, &incompat.to_le_bytes()).unwrap();
+            dev.flush().unwrap();
+        }
+        let before = fs_ext4_test_support::snapshot_file(&img).unwrap();
+        let out = tool("fs.ext4")
+            .args([&img, "write", "--atomic", "/f"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+        assert!(stderr(&out).contains(reason), "{}", stderr(&out));
+        assert_eq!(
+            fs_ext4_test_support::first_different_offset(&img, before).unwrap(),
+            None
+        );
+    }
+}

@@ -81,6 +81,32 @@ struct Layout {
     csum_v3: bool,
 }
 
+impl Layout {
+    fn for_journal(jsb: &JournalSuperblock) -> Self {
+        let checksummed = jsb.uses_csum_v2_or_v3();
+        Self {
+            tag_bytes: jsb.tag_bytes(),
+            uses_64bit: jsb.uses_64bit(),
+            tail_bytes: if checksummed { BLOCK_TAIL_BYTES } else { 0 },
+            seed: checksummed.then(|| jsb.csum_seed()),
+            csum_v3: jsb.feature_incompat & JbdIncompat::CSUM_V3.bits() != 0,
+        }
+    }
+
+    /// The tags after the descriptor header and before its checksum tail.
+    fn tags_per_descriptor(self, block_size: u32) -> usize {
+        let usable = block_size as usize - 12 - self.tail_bytes;
+        (usable / self.tag_bytes).max(1)
+    }
+}
+
+/// Journal blocks needed by a transaction carrying only writes.
+#[cfg(any(feature = "cli", test))]
+pub(crate) fn write_only_block_count(jsb: &JournalSuperblock, writes: usize) -> usize {
+    let tags = Layout::for_journal(jsb).tags_per_descriptor(jsb.block_size);
+    writes + writes.div_ceil(tags) + 1
+}
+
 /// Transaction builder. Call [`Transaction::add_write`] to buffer a mutated
 /// fs block; call [`Transaction::add_revoke`] to mark an older block's
 /// contents as unreachable; call [`Transaction::commit`] to serialise.
@@ -182,14 +208,7 @@ impl Transaction {
                 "transaction was begun for a different journal layout",
             ));
         }
-        let checksummed = jsb.uses_csum_v2_or_v3();
-        self.serialize(Layout {
-            tag_bytes: jsb.tag_bytes(),
-            uses_64bit: jsb.uses_64bit(),
-            tail_bytes: if checksummed { BLOCK_TAIL_BYTES } else { 0 },
-            seed: checksummed.then(|| jsb.csum_seed()),
-            csum_v3: jsb.feature_incompat & JbdIncompat::CSUM_V3.bits() != 0,
-        })
+        self.serialize(Layout::for_journal(jsb))
     }
 
     fn serialize(&self, layout: Layout) -> Result<Vec<Vec<u8>>> {
@@ -200,7 +219,10 @@ impl Transaction {
         // by its own data blocks and each ending in a LAST_TAG. Emit as many as
         // the write set needs instead of failing the whole write.
         if !self.writes.is_empty() {
-            for chunk in self.writes.chunks(self.tags_per_descriptor(layout)) {
+            for chunk in self
+                .writes
+                .chunks(layout.tags_per_descriptor(self.block_size))
+            {
                 out.push(self.build_descriptor_block(chunk, layout)?);
                 for w in chunk {
                     out.push(logged_copy(&w.bytes));
@@ -214,13 +236,6 @@ impl Transaction {
         }
         out.push(self.build_commit_block(layout)?);
         Ok(out)
-    }
-
-    /// How many tags fit in one descriptor block: after its 12-byte header,
-    /// and before the checksum tail a checksummed journal reserves.
-    fn tags_per_descriptor(&self, layout: Layout) -> usize {
-        let usable = self.block_size as usize - 12 - layout.tail_bytes;
-        (usable / layout.tag_bytes).max(1)
     }
 
     /// How many revoke records fit in one revoke block: after its header and

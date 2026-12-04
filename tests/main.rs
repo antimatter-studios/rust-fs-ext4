@@ -110,6 +110,8 @@ mod suites {
     mod cli_stat_kernel;
     mod cli_transfer_xattrs_kernel;
     mod cli_truncate_kernel;
+    mod cli_write_atomic;
+    mod cli_write_atomic_oracle;
     mod cli_xattr_kernel;
     mod commit_cache_bounded;
     mod deep_dir_extent_nodes_are_distinct;

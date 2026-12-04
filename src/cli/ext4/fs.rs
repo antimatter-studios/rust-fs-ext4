@@ -226,6 +226,12 @@ fn command() -> Cmd {
                         .help("Write into the existing file starting this many bytes in, truncating nothing"),
                 )
                 .arg(
+                    Arg::new("atomic")
+                        .long("atomic")
+                        .action(ArgAction::SetTrue)
+                        .help("Publish a complete replacement in one journal transaction"),
+                )
+                .arg(
                     Arg::new("path")
                         .value_name("PATH")
                         .required(true)
@@ -236,7 +242,18 @@ fn command() -> Cmd {
                      tar cf - ./dir | fs.ext4 disk.img write /backup.tar\n  \
                      fs.ext4 src.img read /f | fs.ext4 dst.img write /f\n  \
                      printf 'v2' | fs.ext4 disk.img write --at 4096 /data.bin\n\n\
-                     The parent directory must exist. An existing file is replaced.\n\n\
+                     The parent directory must exist. Plain write overwrites an existing file \
+                     in place. --atomic publishes a new inode in one journal transaction, so \
+                     after recovery PATH has either the old or the complete new contents. It \
+                     refuses volumes without an internal journal, block-mapped volumes or files, \
+                     files with several names, files whose attributes cannot be preserved, and \
+                     replacements whose publication exceeds the journal capacity (exit 3). \
+                     Replacement preserves mode, owner, extended attributes, project ID and \
+                     supported inode flags. It sets modification and change time to the time of \
+                     the write and initializes access and creation time on the new inode.\n\n\
+                     write --at changes the file in place. A crash or power loss part-way through \
+                     can leave that range half written: part old bytes, part new. --atomic does not \
+                     apply to it.\n\n\
                      With --at the bytes go into a regular file that is there, starting that \
                      many bytes in (a position inside the file; --offset stays where the \
                      filesystem starts in TARGET). Nothing else in the file changes, and a \
@@ -559,6 +576,14 @@ fn run(matches: &ArgMatches) -> Result<Outcome, CliError> {
             sub.get_one::<OsString>("name").map(os_bytes),
             sub.get_one("output"),
         ),
+        "write" if sub.get_flag("atomic") => {
+            if sub.get_one::<u64>("at").is_some() {
+                return Err(CliError::not_implemented(
+                    "--atomic does not apply to --at, which writes in place",
+                ));
+            }
+            write_atomic(target, offset, path_arg(sub))
+        }
         "write" => match sub.get_one::<u64>("at") {
             Some(&at) => write_at(target, offset, path_arg(sub), at),
             None => write(target, offset, path_arg(sub)),
@@ -1626,6 +1651,86 @@ fn write(target: &OsString, offset: u64, path: &[u8]) -> Result<Outcome, CliErro
             }
         }
     })?;
+    Ok(write_report(name, created, size))
+}
+
+/// Validate against a read-only mount before opening the image for writing.
+fn write_atomic(target: &OsString, offset: u64, path: &[u8]) -> Result<Outcome, CliError> {
+    let path_name = utf8_path(path)?;
+    let (parent, name) = super::import::split_destination(path)?;
+    let report_atomic_error = |error| match error {
+        fs_ext4::Error::Unsupported(reason) => {
+            CliError::not_implemented(format!("--atomic: {path_name}: {reason}"))
+        }
+        error => driver_error(path, error),
+    };
+    let check = |fs: &Filesystem| {
+        if fs.sb.feature_compat & Compat::HAS_JOURNAL.bits() == 0 || fs.sb.journal_inode == 0 {
+            return Err(CliError::not_implemented(
+                "--atomic: this ext4 volume has no journal, so a file cannot be replaced in one step; nothing was written",
+            ));
+        }
+        let block_mapped = || {
+            CliError::not_implemented(format!(
+            "--atomic: {path_name} is block-mapped (ext2/ext3 style), so it cannot be replaced in one step; nothing was written"
+        ))
+        };
+        if !fs.flavor.uses_extents() {
+            return Err(block_mapped());
+        }
+        let error = |e| driver_error(path, e);
+        let dir = fs.lookup_dir_path_bytes(parent).map_err(error)?;
+        let parent = fs.stat_ino(dir).map_err(error)?;
+        match fs.lookup_at(dir, name) {
+            Ok(ino) => {
+                let inode = fs.stat_ino(ino).map_err(error)?;
+                if !inode.is_file() {
+                    return Err(error(if inode.is_dir() {
+                        fs_ext4::Error::IsADirectory
+                    } else {
+                        fs_ext4::Error::InvalidArgument("not a regular file")
+                    }));
+                }
+                if !inode.has_extents() {
+                    return Err(block_mapped());
+                }
+                super::import::refuse_several_names(path, inode.links_count, "--atomic")?;
+                if inode.flags & (InodeFlags::IMMUTABLE | InodeFlags::APPEND).bits() != 0 {
+                    return Err(CliError::not_implemented(format!(
+                        "--atomic: {path_name} is immutable or append-only; nothing was written"
+                    )));
+                }
+                if !Filesystem::atomic_write_preserves_flags(&inode) {
+                    return Err(CliError::not_implemented(format!(
+                        "--atomic: {path_name} has inode flags that cannot be preserved on replacement; nothing was written"
+                    )));
+                }
+            }
+            Err(fs_ext4::Error::NotFound) => {}
+            Err(e) => return Err(error(e)),
+        }
+        Ok(InodeRef::new(dir, parent.generation))
+    };
+    {
+        let fs = open(target, offset)?;
+        let dir = check(&fs)?;
+        fs.check_atomic_write_publication(dir, name)
+            .map_err(report_atomic_error)?;
+    }
+    let mut data = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut data)
+        .map_err(|e| CliError::failed(format!("read stdin: {e}")))?;
+    let mut fs = super::device::mount(target, offset, true)?;
+    let dir = check(&fs)?;
+    let (created, size) = fs
+        .apply_atomic_write(dir, name, &data)
+        .map_err(report_atomic_error)?;
+    fs.finish()
+        .map_err(|e| CliError::failed(format!("{path_name}: finishing the write: {e}")))?;
+    Ok(write_report(path_name, created, size))
+}
+
+fn write_report(name: &str, created: bool, size: u64) -> Outcome {
     let report = Json::object([
         ("path", Json::from(name)),
         ("bytes", Json::from(size)),
@@ -1635,7 +1740,7 @@ fn write(target: &OsString, offset: u64, path: &[u8]) -> Result<Outcome, CliErro
         "{} {name} ({size} bytes)",
         if created { "created" } else { "replaced" }
     );
-    Ok(Outcome::report(report).with_text(text))
+    Outcome::report(report).with_text(text)
 }
 
 /// Create one directory, mode 0755. Its parent must exist, and so must

@@ -67,6 +67,7 @@ fs.ext4 disk.img read /etc/fstab > fstab
 fs.ext4 disk.img xattr /usr/bin/ping
 fs.ext4 disk.img xattr /usr/bin/ping security.capability > caps.bin
 fs.ext4 disk.img write /notes.txt < notes.txt
+fs.ext4 disk.img write --atomic /notes.txt < notes.txt
 printf 'v2' | fs.ext4 disk.img write --at 4096 /data.bin
 fs.ext4 disk.img mkdir /backup
 fs.ext4 disk.img mkdir -p /backup/2026/10
@@ -118,6 +119,18 @@ rust-fs-ext4 doctor                        # is every tool on PATH ours?
   the bytes stored: an ACL is ext4's compact form, and the tail of an
   inline file or directory is listed as `system.data`, which a mounted
   Linux does not show. Setting and removing attributes are not offered.
+- **`write PATH`** creates a file from stdin or overwrites the existing
+  file in place. The parent directory must exist.
+- **`write --atomic PATH`** stages stdin in a new inode and publishes it
+  with one journal transaction. After a crash and recovery, PATH has
+  either the old contents or the complete new contents. For a new PATH,
+  it is either absent or complete. Replacement preserves mode, owner,
+  extended attributes, project ID and supported inode flags. Modification
+  and change times become the time of the write, and the new inode gets
+  fresh access and creation times. The command exits 3 before writing if
+  the volume lacks an internal journal, the volume or file is block-mapped,
+  the file has several names, its inode flags prevent a safe replacement,
+  or publication of the replacement exceeds the journal capacity.
 - **`write --at BYTES PATH`** writes stdin into the regular file PATH
   names, starting that many bytes in, and truncates nothing: only the
   bytes written change, and a write past the end grows the file, the gap
@@ -129,6 +142,9 @@ rust-fs-ext4 doctor                        # is every tool on PATH ours?
   file are refused for the reason Linux gives, before the image is opened
   for writing; a block-mapped (ext2/ext3-style) or encrypted file is
   refused with exit 3: this driver cannot write into one.
+  `write --at` changes the file in place. A crash or power loss part-way
+  through can leave that range half written: part old bytes, part new.
+  `--atomic` does not apply to it.
 - **`mkdir --parents`** (`-p`) makes every missing directory on the way to
   PATH, mode 0755, and reports `{"path": ..., "created": [...]}` listing
   those it made: none, with nothing written, when the chain is already
