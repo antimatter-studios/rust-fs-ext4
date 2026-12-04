@@ -1541,9 +1541,52 @@ impl Filesystem {
                 unstamped = Some((orphan_ino, final_dtime));
             }
             self.buffer_patch_sb_last_orphan(&mut buf, next)?;
-            self.commit_block_buffer(buf)?;
+            // WITHOUT A JOURNAL, THE INODE GOES OUT AFTER WHAT IT FREES
+            // (#696, review of #703). The inode is the only record of which
+            // blocks the member held, and its table can sit before a later
+            // group's bitmap on disk. Written in one pass, a cut between
+            // them left that group's descriptor credited, its bits still set
+            // and the inode zeroed: the retry had nothing to free, and the
+            // blocks stayed allocated to nothing. So the bitmaps,
+            // descriptors and tree blocks are committed first, with the
+            // inode still whole, and the inode table and the superblock
+            // after; a cut in the first leaves a retry that frees the same
+            // blocks again and recounts.
+            if self.journal.is_none() {
+                let naming = self.split_off_inode_tables_and_superblock(&mut buf);
+                self.commit_block_buffer(buf)?;
+                self.commit_block_buffer(naming)?;
+            } else {
+                self.commit_block_buffer(buf)?;
+            }
         }
         Ok(reclaimed)
+    }
+
+    /// Move the inode table blocks and the superblock out of `buf` into a
+    /// buffer of their own, to be committed after it. Everything else --
+    /// bitmaps, descriptors and the uninit flags they clear, tree and xattr
+    /// blocks -- stays in `buf`.
+    fn split_off_inode_tables_and_superblock(&self, buf: &mut BlockBuffer) -> BlockBuffer {
+        let bs = u64::from(self.sb.block_size());
+        let table_blocks =
+            (u64::from(self.sb.inodes_per_group) * u64::from(self.sb.inode_size)).div_ceil(bs);
+        let sb_block = crate::superblock::SUPERBLOCK_OFFSET / bs;
+        let names = |block: u64| {
+            block == sb_block
+                || self
+                    .groups
+                    .iter()
+                    .any(|g| block >= g.inode_table && block < g.inode_table + table_blocks)
+        };
+        let mut naming = BlockBuffer::new(self.sb.block_size());
+        let moved: Vec<u64> = buf.dirty.keys().copied().filter(|&b| names(b)).collect();
+        for block in moved {
+            if let Some(bytes) = buf.dirty.remove(&block) {
+                naming.put(block, bytes);
+            }
+        }
+        naming
     }
 
     /// Set `ino`'s `i_dtime` in `buf`, keeping its checksum right.
@@ -9802,6 +9845,119 @@ mod tests {
             total.unwrap_or(0) > 1,
             "the recovery commit must span several writes to cut"
         );
+    }
+
+    /// Unjournaled orphan recovery whose orphan sits in one group and its
+    /// blocks in another, cut after every write, leaves the free counts
+    /// equal to the bitmaps and no block held by nothing (#696, review of
+    /// #703).
+    ///
+    /// The commit went out in block order, so the first group's inode table
+    /// -- the only record of which blocks the orphan held -- could reach the
+    /// disk before the second group's block bitmap. A cut between them left
+    /// the second group's descriptor credited, its bitmap bits still set and
+    /// the inode zeroed: the retry freed nothing, and the blocks stayed
+    /// allocated to nothing with the counts too high. The orphan here also
+    /// has an extent tree leaf, since its extents do not fit in the inode.
+    #[test]
+    fn unjournaled_recovery_of_an_orphan_whose_blocks_are_in_another_group_survives_every_cut() {
+        const V: u64 = 64 * 1024 * 1024;
+        const SMALL: u64 = 2048;
+        let dev = MemDev::new(V);
+        crate::mkfs::format_filesystem(dev.as_ref(), Some("orphan"), None, V, SMALL as u32)
+            .expect("format");
+        let group1_free_bits = |fs: &Filesystem| {
+            let bpg = u64::from(fs.sb.blocks_per_group);
+            let first = u64::from(fs.sb.first_data_block) + bpg;
+            let bits = bpg.min(fs.sb.blocks_count - first) as u32;
+            let bitmap = fs.read_block(fs.groups[1].block_bitmap).expect("bitmap");
+            crate::fsck::count_zero_bits_le(&bitmap, bits)
+        };
+        let free1_before;
+        let planted = {
+            let fs = mount(&dev);
+            assert!(fs.journal.is_none(), "fixture: the unjournaled path");
+            assert!(fs.groups.len() >= 2, "fixture: two groups");
+            // Fill the first group, so the orphan's blocks land in the second.
+            fs.apply_create("/fill", 0o644).expect("create fill");
+            let live = crate::bgd::read_all(fs.dev.as_ref(), &fs.sb, &fs.csum).expect("bgds");
+            let free0 = u64::from(live[0].free_blocks_count);
+            fs.apply_pwrite("/fill", 0, &vec![0x11u8; ((free0 - 8) * SMALL) as usize])
+                .expect("fill");
+            free1_before = group1_free_bits(&mount(&dev));
+            let ino = fs.apply_create("/gone.txt", 0o644).expect("create");
+            // Eight runs with holes between them: more than the inode's
+            // four extents, so the tree has a leaf block.
+            for i in 0..8u64 {
+                fs.apply_pwrite("/gone.txt", i * 3 * SMALL, &[0xAB; 2 * SMALL as usize])
+                    .expect("write");
+            }
+            let (inode, _) = fs.read_inode_verified(ino).expect("inode");
+            let runs = fs.extent_tree_runs(ino, &inode).expect("runs");
+            let held: u64 = runs.iter().map(|r| r.1).sum();
+            assert_eq!(held, 17, "fixture: 16 data blocks and one extent leaf");
+            assert!(
+                ino <= fs.sb.inodes_per_group,
+                "fixture: the inode in group 0"
+            );
+            let group1 = u64::from(fs.sb.first_data_block) + u64::from(fs.sb.blocks_per_group);
+            assert!(
+                runs.iter().any(|r| r.0 >= group1),
+                "fixture: blocks in group 1, got {runs:?}"
+            );
+            ino
+        };
+        {
+            let fs = mount(&dev);
+            let (root, _) = fs.read_inode_verified(2).expect("root");
+            let mut buf = BlockBuffer::new(fs.sb.block_size());
+            fs.buffer_remove_dir_entry(&mut buf, 2, &root, b"gone.txt")
+                .expect("remove the name");
+            fs.commit_block_buffer(buf).expect("commit");
+            plant_orphan(&fs, planted, 0, None);
+        }
+        let snapshot = dev.bytes.lock().unwrap().clone();
+
+        let mut total = None;
+        let mut failures = Vec::new();
+        for cut in 0.. {
+            let image = MemDev::new(V);
+            *image.bytes.lock().unwrap() = snapshot.clone();
+            let crash = std::sync::Arc::new(CrashDev {
+                inner: image.clone(),
+                budget: cut,
+                writes: std::sync::atomic::AtomicUsize::new(0),
+            });
+            drop(Filesystem::mount(crash.clone()).expect("mount through the cut"));
+            let written = crash.writes.load(std::sync::atomic::Ordering::SeqCst);
+            total.get_or_insert(written);
+
+            drop(mount(&image));
+            let fs = mount(&image);
+            if !fs.orphan_list().expect("orphan_list").is_empty() {
+                failures.push(format!("cut {cut}: the orphan is still on the chain"));
+            }
+            if fs.inode_bit_is_set(planted).expect("inode bitmap") {
+                failures.push(format!("cut {cut}: the orphan is still allocated"));
+            }
+            let report = crate::fsck::audit(&fs, u32::MAX, u32::MAX).expect("audit");
+            if !report.anomalies.is_empty() {
+                failures.push(format!("cut {cut}: {:?}", report.anomalies));
+            }
+            // Every block the orphan held is free again in the bitmap, not
+            // left set with nothing naming it.
+            let free1 = group1_free_bits(&fs);
+            if free1 != free1_before {
+                failures.push(format!(
+                    "cut {cut}: group 1 has {free1} free blocks, {free1_before} before the orphan"
+                ));
+            }
+            if cut >= written {
+                break;
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(total.unwrap_or(0) > 2, "recovery must span several writes");
     }
 
     /// Journaled orphan recovery, cut after every write, leaves an image
