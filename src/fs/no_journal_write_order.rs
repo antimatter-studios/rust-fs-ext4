@@ -268,3 +268,124 @@ fn extent_punch_root_promotion_survives_write_cuts() {
     });
     assert!(wrong.is_empty(), "{writes} writes:\n{}", wrong.join("\n"));
 }
+
+/// Group `gi`'s descriptor on `dev`, with `set` or-ed into its flags and
+/// its checksum recomputed.
+fn set_group_flags(dev: &Arc<RecordingDev>, gi: usize, set: u16) {
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    let bs = u64::from(fs.sb.block_size());
+    let (bgt_block, off) = fs.sb.descriptor_location(gi as u64);
+    let ds = fs.sb.desc_size as usize;
+    let mut raw = fs.read_block(bgt_block).unwrap();
+    let flags = u16::from_le_bytes(raw[off + 0x12..off + 0x14].try_into().unwrap()) | set;
+    raw[off + 0x12..off + 0x14].copy_from_slice(&flags.to_le_bytes());
+    if let Some(c) =
+        crate::checksum::group_desc_csum(&fs.sb, &fs.csum, gi as u32, &raw[off..off + ds])
+    {
+        raw[off + 0x1e..off + 0x20].copy_from_slice(&c.to_le_bytes());
+    }
+    drop(fs);
+    dev.write_at(bgt_block * bs, &raw).unwrap();
+}
+
+/// A 2 KiB-block volume (this crate's mkfs makes more than one group only
+/// from 2 KiB up) of three groups whose group 0 is full and whose
+/// group 1 is untouched and `BLOCK_UNINIT`, its bitmap block zeroed as a
+/// lazy mkfs leaves it, and a one-block `/f` in group 0. Returns the
+/// device and `/f`'s inode.
+fn volume_before_an_uninit_group() -> (Arc<RecordingDev>, u32) {
+    const SIZE: u64 = 80 << 20;
+    const BS: u64 = 2048;
+    let dev = RecordingDev::new(vec![0; SIZE as usize]);
+    crate::mkfs::format_filesystem(dev.as_ref(), None, Some([0x61; 16]), SIZE, BS as u32).unwrap();
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    assert!(fs.journal.is_none(), "the volume has no journal");
+    assert!(fs.groups.len() >= 2, "{} groups", fs.groups.len());
+    let untouched = fs.groups[1].free_blocks_count;
+    let ino = fs.apply_create("/f", 0o644).unwrap();
+    fs.apply_pwrite_ino(ino, 0, &[0x47; BS as usize]).unwrap();
+    let filler = fs.apply_create("/filler", 0o644).unwrap();
+    drop(fs);
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    let room = u64::from(fs.groups[0].free_blocks_count);
+    fs.apply_pwrite_ino(filler, 0, &vec![0x33; (room * BS) as usize])
+        .unwrap();
+    drop(fs);
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    assert_eq!(fs.groups[0].free_blocks_count, 0, "group 0 is full");
+    assert_eq!(
+        fs.groups[1].free_blocks_count, untouched,
+        "group 1 is untouched"
+    );
+    let bitmap = fs.groups[1].block_bitmap;
+    drop(fs);
+    dev.write_at(bitmap * BS, &[0; BS as usize]).unwrap();
+    set_group_flags(&dev, 1, crate::bgd::BgdFlags::BLOCK_UNINIT.bits());
+    (dev, ino)
+}
+
+/// A write whose block lands in a group still `BLOCK_UNINIT` on disk. Until
+/// the descriptor that clears the flag is on disk, every reader takes the
+/// group as empty, so a cut after the inode names the block and before the
+/// descriptor left a live block free: the next write took it, and the file
+/// read the other file's bytes.
+#[test]
+fn a_cut_inside_a_write_into_an_uninit_group_leaves_no_live_block_free() {
+    let (dev, ino) = volume_before_an_uninit_group();
+    let pristine = dev.bytes.lock().unwrap().clone();
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    assert!(fs.allocation_groups()[1]
+        .flags()
+        .contains(crate::bgd::BgdFlags::BLOCK_UNINIT));
+    let old = read_file(pristine.clone(), ino).unwrap();
+    dev.recording.store(true, Ordering::SeqCst);
+    fs.apply_pwrite_ino(ino, 4 * 2048, &[0xa5; 2048]).unwrap();
+    dev.recording.store(false, Ordering::SeqCst);
+    assert!(
+        !fs.allocation_groups()[1]
+            .flags()
+            .contains(crate::bgd::BgdFlags::BLOCK_UNINIT),
+        "the write allocated in group 1"
+    );
+    drop(fs);
+    let new = read_file(dev.bytes.lock().unwrap().clone(), ino).unwrap();
+    let writes = dev.writes.lock().unwrap().clone();
+
+    let mut wrong = Vec::new();
+    for cut in 0..=writes.len() {
+        let mut image = pristine.clone();
+        for (offset, bytes) in &writes[..cut] {
+            let start = *offset as usize;
+            image[start..start + bytes.len()].copy_from_slice(bytes);
+        }
+        // An unrelated write after the remount must not take a live block.
+        let cut_dev = RecordingDev::new(image);
+        {
+            let fs = Filesystem::mount(cut_dev.clone()).unwrap();
+            let other = fs.apply_create("/other", 0o644).unwrap();
+            fs.apply_pwrite_ino(other, 0, &[0x5a; 8 * 2048]).unwrap();
+        }
+        let image = cut_dev.bytes.lock().unwrap().clone();
+        match read_file(image.clone(), ino) {
+            Ok(data) if data == old || data == new => {}
+            Ok(_) => wrong.push(format!(
+                "cut after write {cut} of {}: /f is neither old nor new",
+                writes.len()
+            )),
+            Err(e) => wrong.push(format!("cut after write {cut} of {}: {e}", writes.len())),
+        }
+        let errors = verify_errors(image);
+        if !errors.is_empty() {
+            wrong.push(format!(
+                "cut after write {cut} of {}: verify: {errors:?}",
+                writes.len()
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} writes:\n{}",
+        writes.len(),
+        wrong.join("\n")
+    );
+}
