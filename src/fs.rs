@@ -1500,6 +1500,10 @@ impl Filesystem {
 
         if chain.is_empty() {
             let mut buf = BlockBuffer::new(bs);
+            // A cut after everything but the superblock leaves a head that
+            // is already reclaimed, and descriptors that already hold its
+            // credit: the superblock's totals are taken from them (#696).
+            self.buffer_derive_free_counts(&mut buf)?;
             self.buffer_patch_sb_last_orphan(&mut buf, 0)?;
             return self.commit_block_buffer(buf).map(|()| 0);
         }
@@ -1510,7 +1514,7 @@ impl Filesystem {
             if let Some((ino, dtime)) = unstamped.take() {
                 self.buffer_stamp_dtime(&mut buf, ino, dtime)?;
             }
-            let Some((blocks, final_dtime, deleted)) =
+            let Some((_freed, final_dtime, deleted)) =
                 self.buffer_recover_orphan(&mut buf, orphan_ino, next)?
             else {
                 // AN ORPHAN THIS CANNOT RECLAIM STAYS AT THE HEAD (CodeRabbit
@@ -1522,7 +1526,14 @@ impl Filesystem {
                 self.commit_block_buffer(buf)?;
                 break;
             };
-            self.buffer_patch_sb_counters(&mut buf, blocks as i64, i32::from(deleted))?;
+            // NOT A DELTA (#696). Without a journal this member may be a
+            // retry of a commit cut part way, whose descriptor already
+            // carries the credit while the superblock does not, or the other
+            // way round. Adding `blocks` again counted the same blocks free
+            // twice, and too high a free count lets a later allocation take
+            // blocks still in use. The counts are read off the bitmaps this
+            // commit leaves instead, which a retry reaches again unchanged.
+            self.buffer_derive_free_counts(&mut buf)?;
             reclaimed += usize::from(deleted);
             if next == 0 {
                 self.buffer_stamp_dtime(&mut buf, orphan_ino, final_dtime)?;
@@ -3870,6 +3881,99 @@ impl Filesystem {
             sb[0x3FC..0x400].copy_from_slice(&csum.to_le_bytes());
         }
         Ok(())
+    }
+
+    /// Set the free counts from the bitmaps: every group whose block or
+    /// inode bitmap `buf` stages gets the free counts that bitmap holds, and
+    /// the superblock gets the sum of every group's descriptor, as staged
+    /// in `buf` or as on disk.
+    ///
+    /// For a commit that may repeat one cut short (#696): the result is the
+    /// same however much of the earlier attempt reached the disk, where a
+    /// delta added to whatever the descriptors held counted it twice. A
+    /// group still flagged uninit for a bitmap keeps its count, since that
+    /// bitmap's bytes stand for nothing.
+    fn buffer_derive_free_counts(&self, buf: &mut BlockBuffer) -> Result<()> {
+        let bpg = u64::from(self.sb.blocks_per_group);
+        let ipg = self.sb.inodes_per_group;
+        let first_data = u64::from(self.sb.first_data_block);
+        let desc_size = self.sb.desc_size;
+        for (gi, group) in self.groups.iter().enumerate() {
+            let blocks_staged = buf.dirty.contains_key(&group.block_bitmap);
+            let inodes_staged = buf.dirty.contains_key(&group.inode_bitmap);
+            if !blocks_staged && !inodes_staged {
+                continue;
+            }
+            let (desc_block, off) = self.sb.descriptor_location(gi as u64);
+            let desc = {
+                let block = buf.get_mut(self, desc_block)?;
+                let raw = block
+                    .get(off..off + desc_size as usize)
+                    .ok_or(Error::Corrupt("group descriptor exceeds its block"))?;
+                BlockGroupDescriptor::parse(raw, desc_size)?
+            };
+            let flags = desc.flags();
+            let mut blocks_delta = 0i64;
+            if blocks_staged && !flags.contains(bgd::BgdFlags::BLOCK_UNINIT) {
+                let group_first = first_data + gi as u64 * bpg;
+                let bits = bpg.min(self.sb.blocks_count.saturating_sub(group_first)) as u32;
+                let free = crate::fsck::count_zero_bits_le(&buf.dirty[&group.block_bitmap], bits);
+                blocks_delta = i64::from(free) - i64::from(desc.free_blocks_count);
+            }
+            let mut inodes_delta = 0i64;
+            if inodes_staged && !flags.contains(bgd::BgdFlags::INODE_UNINIT) {
+                let free = crate::fsck::count_zero_bits_le(&buf.dirty[&group.inode_bitmap], ipg);
+                inodes_delta = i64::from(free) - i64::from(desc.free_inodes_count);
+            }
+            if blocks_delta != 0 || inodes_delta != 0 {
+                let to_i32 = |d: i64| {
+                    i32::try_from(d).map_err(|_| Error::Corrupt("group free count out of range"))
+                };
+                self.buffer_patch_bgd_counters(
+                    buf,
+                    gi,
+                    to_i32(blocks_delta)?,
+                    to_i32(inodes_delta)?,
+                    0,
+                )?;
+            }
+        }
+
+        // The superblock's totals: every descriptor, staged or on disk.
+        let mut read: HashMap<u64, Vec<u8>> = HashMap::new();
+        let (mut free_blocks, mut free_inodes) = (0u64, 0u64);
+        for gi in 0..self.groups.len() {
+            let (desc_block, off) = self.sb.descriptor_location(gi as u64);
+            let block = match buf.dirty.get(&desc_block) {
+                Some(b) => b,
+                None => {
+                    if let std::collections::hash_map::Entry::Vacant(e) = read.entry(desc_block) {
+                        e.insert(self.read_block(desc_block)?);
+                    }
+                    &read[&desc_block]
+                }
+            };
+            let raw = block
+                .get(off..off + desc_size as usize)
+                .ok_or(Error::Corrupt("group descriptor exceeds its block"))?;
+            let desc = BlockGroupDescriptor::parse(raw, desc_size)?;
+            free_blocks += u64::from(desc.free_blocks_count);
+            free_inodes += u64::from(desc.free_inodes_count);
+        }
+        let bs = u64::from(self.sb.block_size());
+        let sb_offset = crate::superblock::SUPERBLOCK_OFFSET;
+        let (cur_blocks, cur_inodes) = {
+            let block = buf.get_mut(self, sb_offset / bs)?;
+            let off = (sb_offset % bs) as usize;
+            let sb = &block[off..off + 1024];
+            let lo = u64::from(u32::from_le_bytes(sb[0x0C..0x10].try_into().unwrap()));
+            let hi = u64::from(u32::from_le_bytes(sb[0x158..0x15C].try_into().unwrap()));
+            let inodes = u32::from_le_bytes(sb[0x10..0x14].try_into().unwrap());
+            ((hi << 32) | lo, u64::from(inodes))
+        };
+        let inodes_delta = i32::try_from(free_inodes as i64 - cur_inodes as i64)
+            .map_err(|_| Error::Corrupt("superblock free inode count out of range"))?;
+        self.buffer_patch_sb_counters(buf, free_blocks as i64 - cur_blocks as i64, inodes_delta)
     }
 
     /// Buffer-side OR of `bits` into the SB's `s_feature_compat` (0x5C).
@@ -9554,6 +9658,18 @@ mod tests {
         assert_eq!(inode.size, 0, "its body is gone");
     }
 
+    /// fsck finds nothing after the retry of a cut recovery: every group's
+    /// free counts equal its bitmaps, and the superblock's equal their sum
+    /// (#696), as well as every structural check.
+    fn assert_audit_clean(fs: &Filesystem, cut: usize) {
+        let report = crate::fsck::audit(fs, u32::MAX, u32::MAX).expect("audit");
+        assert!(
+            report.anomalies.is_empty(),
+            "cut {cut}: after the retry, fsck finds {:?}",
+            report.anomalies
+        );
+    }
+
     /// A device that drops every write after the first `budget`, as power
     /// loss would, and reports success for them.
     struct CrashDev {
@@ -9664,25 +9780,11 @@ mod tests {
                         .is_empty(),
                     "cut {cut}: the next mount left the orphan on the chain"
                 );
-                // Free-count drift is allowed: a retry credits the counts a
-                // crashed attempt already credited, and `e2fsck -p` fixes
-                // "free blocks count wrong" silently. Anything else is not.
-                let report = crate::fsck::audit(&fs, u32::MAX, u32::MAX).expect("audit");
-                let serious: Vec<_> = report
-                    .anomalies
-                    .iter()
-                    .filter(|a| {
-                        !matches!(
-                            a,
-                            crate::fsck::Anomaly::BlockGroupFreeCountDrift { .. }
-                                | crate::fsck::Anomaly::SuperblockFreeCountDrift { .. }
-                        )
-                    })
-                    .collect();
-                assert!(
-                    serious.is_empty(),
-                    "cut {cut}: after the retry, fsck finds {serious:?}"
-                );
+                // Free-count drift included (#696): a retry that credited
+                // the counts a crashed attempt had already credited left
+                // them too high, and a later allocation could take blocks
+                // still in use.
+                assert_audit_clean(&fs, cut);
                 // Reclaimed means free in the inode bitmap. A crash between
                 // that bit and the inode table can leave the body unzeroed
                 // with no deletion time, which `e2fsck -p` stamps silently;
@@ -9774,22 +9876,7 @@ mod tests {
                 !fs.inode_bit_is_set(planted).expect("inode bitmap"),
                 "cut {cut}: after the retry the orphan is still allocated"
             );
-            let report = crate::fsck::audit(&fs, u32::MAX, u32::MAX).expect("audit");
-            let serious: Vec<_> = report
-                .anomalies
-                .iter()
-                .filter(|a| {
-                    !matches!(
-                        a,
-                        crate::fsck::Anomaly::BlockGroupFreeCountDrift { .. }
-                            | crate::fsck::Anomaly::SuperblockFreeCountDrift { .. }
-                    )
-                })
-                .collect();
-            assert!(
-                serious.is_empty(),
-                "cut {cut}: after the retry, fsck finds {serious:?}"
-            );
+            assert_audit_clean(&fs, cut);
             // And the journal still takes a transaction after recovery.
             fs.apply_create("/after.txt", 0o644)
                 .unwrap_or_else(|e| panic!("cut {cut}: a write after recovery failed: {e:?}"));
@@ -9899,22 +9986,7 @@ mod tests {
                     "cut {cut}: orphan {ino} is still allocated and named by nothing"
                 );
             }
-            let report = crate::fsck::audit(&fs, u32::MAX, u32::MAX).expect("audit");
-            let serious: Vec<_> = report
-                .anomalies
-                .iter()
-                .filter(|a| {
-                    !matches!(
-                        a,
-                        crate::fsck::Anomaly::BlockGroupFreeCountDrift { .. }
-                            | crate::fsck::Anomaly::SuperblockFreeCountDrift { .. }
-                    )
-                })
-                .collect();
-            assert!(
-                serious.is_empty(),
-                "cut {cut}: after the retry, fsck finds {serious:?}"
-            );
+            assert_audit_clean(&fs, cut);
             if cut >= written {
                 break;
             }

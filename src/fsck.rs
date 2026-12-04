@@ -943,7 +943,7 @@ fn audit_free_counts(
 /// "reserved/allocated" and are NOT counted, even when the bitmap
 /// happens to have them at zero — matches the ext4 convention for
 /// trailing reserved bits in a partial group.
-fn count_zero_bits_le(buf: &[u8], total_bits: u32) -> u32 {
+pub(crate) fn count_zero_bits_le(buf: &[u8], total_bits: u32) -> u32 {
     let full_bytes = (total_bits / 8) as usize;
     let mut free: u32 = 0;
     for i in 0..full_bytes {
