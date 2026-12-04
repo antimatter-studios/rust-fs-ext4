@@ -26,13 +26,22 @@ note() { echo "FAIL  $*" >&2; fails=$(( fails + 1 )); }
 # list is the contract; a tier not named here is not checked, so adding one
 # means adding it here too -- which is the one registration this file asks
 # for, and it is in the same file as the assertion.
-for tier in test:unit test:images test:oracle test:kernel test:lwext4 test:wasm test:vm; do
-    # The task's own block: from its name to the next top-level task.
-    block="$(awk -v t="  $tier:" '
+task_block() {
+    awk -v t="  $1:" '
         $0 == t { inside = 1; next }
-        inside && /^  [a-z][a-z:_-]*:$/ { inside = 0 }
+        inside && /^  [a-z][a-z0-9:_-]*:$/ { exit }
         inside { print }
-    ' "$REPO/chores.yml")"
+    ' "$REPO/chores.yml"
+}
+
+# The public kernel task dispatches to two separately budgeted tiers.
+kernel_calls="$(task_block test:kernel | grep '^      - ')"
+if [[ "$kernel_calls" != $'      - task: test:kernel-read\n      - task: test:kernel-saves' ]]; then
+    note "test:kernel must run both budgeted kernel tiers in order"
+fi
+
+for tier in test:unit test:images test:oracle test:kernel-read test:kernel-saves test:lwext4 test:wasm test:vm; do
+    block="$(task_block "$tier")"
 
     if [ -z "$block" ]; then
         note "chores.yml has no task '$tier' (or it moved) -- the budget check cannot see it"
@@ -45,7 +54,7 @@ for tier in test:unit test:images test:oracle test:kernel test:lwext4 test:wasm 
     # tier.sh LABEL LOG MAX-LINES MAX-BYTES: a zero in either position is
     # "no budget" to output-budget.sh, which is the shape this test exists
     # to refuse.
-    if ! printf '%s\n' "$block" | grep -Eq "scripts/tier\.sh +[^ ]+ +[^ ]+ +[1-9][0-9]* +[1-9][0-9]*"; then
+    if ! grep -Eq 'scripts/tier\.sh +("[^"]+"|[^" ]+) +[^ ]+ +[1-9][0-9]* +[1-9][0-9]* +--' <<<"$block"; then
         note "$tier calls tier.sh without two non-zero budgets (lines and bytes)"
     fi
 done

@@ -11,7 +11,9 @@ from pathlib import Path
 
 import yaml
 
-jobs = yaml.safe_load(Path(".github/workflows/ci.yml").read_text())["jobs"]
+workflow = yaml.safe_load(Path(".github/workflows/ci.yml").read_text())
+jobs = workflow["jobs"]
+package_wrapper = workflow["env"]["CI_APT_WRAPPER"]
 rust_args = {
     "unit": "--component rustfmt --component clippy",
     "test": "--component rustfmt --component clippy",
@@ -24,9 +26,12 @@ faults = []
 for name in sorted(c_jobs):
     steps = jobs[name]["steps"]
     runs = [step.get("run", "") for step in steps]
-    if sum(re.fullmatch(r"bash scripts/ci-ensure-packages\.sh --via [a-z]+ build-essential$", step.get("run", ""))
-           is not None and "if" not in step
-           for step in steps) != 1 or any("apt-get" in run for run in runs):
+    package_steps = [
+        run.replace('"$CI_APT_WRAPPER"', package_wrapper)
+        for step, run in zip(steps, runs) if "if" not in step
+    ]
+    if sum(re.fullmatch(r"bash scripts/ci-ensure-packages\.sh --via [a-z]+ build-essential$", run)
+           is not None for run in package_steps) != 1 or any("apt-get" in run for run in runs):
         faults.append(f"{name}: use the package guard once before building")
     if any(str(step.get("uses", "")).startswith("dtolnay/rust-toolchain@")
            for step in steps):
