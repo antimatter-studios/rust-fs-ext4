@@ -1,8 +1,8 @@
 //! A kernel oracle call stopped by a signal leaves nothing behind in the
 //! guest (#623).
 //!
-//! Every kernel test mounts a copy of its image on a loop device under
-//! `/var/tmp/fs-ext4-kernel.*`. A run stopped while that mount was in use
+//! Every kernel test mounts a copy of its image on a loop device in guest
+//! scratch. A run stopped while that mount was in use
 //! left the mount, the loop device and the directory in the guest, and
 //! they added up until the guest was rebooted. Each case here stops a
 //! call while a process is inside its mount, and asks the guest what is

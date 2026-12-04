@@ -17,7 +17,7 @@
 //! mount, walk, hash, read xattrs, unmount — and prints what it found,
 //! rather than paying a round trip per question.
 //!
-//! THE IMAGE IS COPIED INTO THE GUEST'S OWN DISK for the mount, and
+//! THE IMAGE IS COPIED INTO GUEST-LOCAL STORAGE for the mount, and
 //! copied back afterwards when the test asked for a writable mount. A
 //! loop mount reads through the page cache and writes back at its own
 //! pace; pointing that at a file on the 9p share mixes two caches over
@@ -157,6 +157,15 @@ fn assert_guest_image_path(image: &str) {
 /// leaving no mount, loop device or work directory behind.
 fn guest_script(image: &str, script: &str, mount: Mount<'_>, run: &Run) -> String {
     let options = mount.options();
+    let scratch = if std::env::var_os("FS_EXT4_KERNEL_TMPFS").is_some()
+        && !crate::oracle::in_guest()
+        && std::env::var_os("FS_EXT4_TEST_SKIP_DISK_WAIT").is_some()
+        && !matches!(mount, Mount::CaptureCrash(_))
+    {
+        GUEST_MEMORY_BACKING
+    } else {
+        ""
+    };
     let losetup = match mount {
         Mount::ReadOnly => "--read-only",
         _ => "",
@@ -218,7 +227,10 @@ trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-work="$(mktemp -d /var/tmp/fs-ext4-kernel.XXXXXX)"
+{scratch}
+if [ -z "$work" ]; then
+    work="$(mktemp -d /var/tmp/fs-ext4-kernel.XXXXXX)"
+fi
 {prepare_capture}
 mkdir -p "$work/mnt"
 cp --sparse=always "$IMG" "$work/image"
@@ -232,7 +244,7 @@ mount -t ext4 -o {options} "$loop" "$mnt"
 # started, which is what the trap stops.
 status=0
 set -m
-MNT="$mnt" IMG="$IMG" bash -euo pipefail -c {script} > {stdout} 2> {stderr} &
+MNT="$mnt" IMG="$IMG" bash -euo pipefail -c {script} > {stdout} 2> {stderr} 9>&- &
 script=$!
 set +m
 wait "$script" || status=$?
@@ -259,6 +271,26 @@ trap - EXIT"#,
         status = guest_quote(&run.status.to_string_lossy()),
     )
 }
+
+// The host's no-saves tier only needs the guest-local bytes and loop
+// device. Use tmpfs for one backing file at a time, keeping 512 MiB of
+// guest RAM free after the full file and another copy in the loop's page
+// cache fit. The no-saves setting is never used for a crash capture.
+const GUEST_MEMORY_BACKING: &str = r#"
+if [ "$(stat -f -c %T /dev/shm 2>/dev/null)" = tmpfs ]; then
+    exec 9>/run/fs-ext4-kernel-backing.lock
+    if flock -n 9; then
+        length=$(stat -Lc %s -- "$IMG")
+        image_kib=$((length / 1024 + 1))
+        available_kib=$(awk '$1 == "MemAvailable:" { print $2 }' /proc/meminfo)
+        shm_kib=$(df -k --output=avail /dev/shm | tail -n 1)
+        if [ "$shm_kib" -ge "$image_kib" ] &&
+            [ "$available_kib" -ge $((2 * image_kib + 576 * 1024)) ]; then
+            work="$(mktemp -d /dev/shm/fs-ext4-kernel.XXXXXX)"
+        fi
+    fi
+fi
+"#;
 
 // Build before mounting so compiler I/O stays outside the capture.
 const SHUTDOWN_HELPER: &str = r#"
