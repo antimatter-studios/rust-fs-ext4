@@ -1752,15 +1752,16 @@ fn the_release_tarball_is_packaged_by_core_release_cli_workflow_at_a_pinned_sha(
             .unwrap_or_else(|| panic!("release jobs.cli passes no `{name}` input"))
             .to_string()
     };
-    let core_pin = am_fs_core_versions_declared(&read_or_panic(&root.join("chores.yml")))
-        .into_iter()
-        .next()
-        .map(|(_, v)| v)
-        .expect("chores.yml declares the rust-fs-core pin");
+    let chores = read_or_panic(&root.join("chores.yml"));
+    let core_pin = chores
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("FS_CORE_REF:"))
+        .expect("chores.yml declares the rust-fs-core pin")
+        .trim();
     assert_eq!(
         input("core-ref"),
-        format!("v{core_pin}"),
-        "release jobs.cli must build against the rust-fs-core tag chores.yml pins"
+        core_pin,
+        "release jobs.cli must build against the rust-fs-core ref chores.yml pins"
     );
     let toolchain = read_or_panic(&root.join("rust-toolchain.toml"))
         .lines()
@@ -3615,7 +3616,6 @@ const FILES_THAT_PIN_AM_FS_CORE: &[&str] = &[
     "Cargo.lock",
     "fuzz/Cargo.toml",
     "fuzz/Cargo.lock",
-    "chores.yml",
 ];
 
 /// Every file that names the `rust-fs-core` this crate is built against
@@ -3664,6 +3664,30 @@ fn every_declaration_of_the_am_fs_core_pin_names_the_same_version() {
         declared.len(),
         FILES_THAT_PIN_AM_FS_CORE.len(),
     );
+
+    // Temporary git patch: both Cargo workspaces and their locks must use
+    // exactly the sibling commit, while their package versions still agree.
+    let chores = read_or_panic(&root.join("chores.yml"));
+    let core_ref = chores
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("FS_CORE_REF:"))
+        .expect("chores.yml declares FS_CORE_REF")
+        .trim();
+    assert!(core_ref.len() == 40 && core_ref.bytes().all(|b| b.is_ascii_hexdigit()));
+    for rel in ["Cargo.toml", "fuzz/Cargo.toml"] {
+        let text = read_or_panic(&root.join(rel));
+        assert!(
+            text.contains(&format!("rev = \"{core_ref}\"")),
+            "{rel} must patch core at {core_ref}"
+        );
+    }
+    for rel in ["Cargo.lock", "fuzz/Cargo.lock"] {
+        let text = read_or_panic(&root.join(rel));
+        assert!(
+            text.contains(&format!("?rev={core_ref}#{core_ref}")),
+            "{rel} must resolve core at {core_ref}"
+        );
+    }
 
     let workflows = root.join(".github/workflows");
     let mut entries: Vec<PathBuf> = std::fs::read_dir(&workflows)

@@ -3,9 +3,10 @@
 //! beside: [`Ext4Volume::open`] and the file layer reading every file.
 //!
 //! The images are volumes this crate's `mkfs` makes and its write path
-//! fills, in memory: a healthy one holding a deleted inode the way the
-//! kernel leaves one (no links, `i_dtime` set, checksum valid), and damaged
-//! copies, each with the evidence the set requires it to show:
+//! fills, in sparse scratch images on disk: a healthy one holding a deleted
+//! inode the way the kernel leaves one (no links, `i_dtime` set, checksum
+//! valid), and damaged cases, each an overlay of patches over a healthy
+//! image with the evidence the set requires it to show:
 //!
 //! - a primary superblock with a wrong magic number: a `Signature` finding;
 //! - a file's inode with a broken checksum: a candidate whose integrity
@@ -14,65 +15,62 @@
 //! - a directory's block zeroed: a `Malformed` finding;
 //! - an inode table block that cannot be read: an `Unreadable` finding.
 //!
+//! The set runs over sources (`run_sources`), so no image, healthy or
+//! damaged, is ever held in memory.
+//!
 //! No tools and no VM: the kernel-made images are judged by
 //! `tests/layers_oracle.rs`.
 
-use fs_core::layers::conformance::salvage::{run, Damaged, Driver, Evidence};
+use fs_core::layers::conformance::salvage::{
+    run_sources, DamagedSource, Evidence, Overlay, SourceDriver,
+};
 use fs_core::layers::{
     DamageKind, Extent, FileAPI, NodeKind, OpenVolume, SalvageAdapter, VolumeAPI,
 };
 use fs_core::BlockRead;
-use fs_ext4::block_io::BlockDevice;
 use fs_ext4::checksum::Checksummer;
 use fs_ext4::features::FsFlavor;
 use fs_ext4::layers::{Ext4Adapter, Ext4Volume, LayerError};
 use fs_ext4::mkfs::format_filesystem_with_flavor;
 use fs_ext4::salvage;
-use std::sync::{Arc, Mutex};
+use fs_ext4_test_support::ScratchImage;
+use std::sync::Arc;
 
-/// A whole volume in memory, readable as a source and writable for the
-/// crate's `mkfs` and write path.
-struct Memory(Mutex<Vec<u8>>);
+use crate::image_device::ImageDev;
 
-impl BlockDevice for Memory {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> fs_ext4::Result<()> {
-        let bytes = self.0.lock().unwrap();
-        buf.copy_from_slice(&bytes[offset as usize..offset as usize + buf.len()]);
-        Ok(())
-    }
-    fn write_at(&self, offset: u64, buf: &[u8]) -> fs_ext4::Result<()> {
-        let mut bytes = self.0.lock().unwrap();
-        bytes[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
-        Ok(())
+/// A scratch image, read-only, as a salvage source. It holds the image
+/// alive for as long as any source over it is.
+struct Source(Arc<ImageDev>);
+
+impl BlockRead for Source {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> fs_core::Result<()> {
+        let size = self.0.len();
+        if offset
+            .checked_add(buf.len() as u64)
+            .is_none_or(|end| end > size)
+        {
+            return Err(fs_core::Error::OutOfBounds {
+                offset,
+                len: buf.len() as u64,
+                size,
+            });
+        }
+        ScratchImage::read_at(&self.0, offset, buf).map_err(fs_core::Error::Io)
     }
     fn size_bytes(&self) -> u64 {
-        self.0.lock().unwrap().len() as u64
-    }
-    fn is_writable(&self) -> bool {
-        true
+        self.0.len()
     }
 }
 
-/// An owned copy of a source, for the strict API, which takes its source by
-/// value.
-struct Owned(Vec<u8>);
+fn source_of(image: &Arc<ImageDev>) -> Arc<dyn BlockRead> {
+    Arc::new(Source(image.clone()))
+}
 
-impl BlockRead for Owned {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> fs_core::Result<()> {
-        let end = offset
-            .checked_add(buf.len() as u64)
-            .filter(|&end| end <= self.0.len() as u64)
-            .ok_or(fs_core::Error::OutOfBounds {
-                offset,
-                len: buf.len() as u64,
-                size: self.0.len() as u64,
-            })?;
-        buf.copy_from_slice(&self.0[offset as usize..end as usize]);
-        Ok(())
-    }
-    fn size_bytes(&self) -> u64 {
-        self.0.len() as u64
-    }
+/// `len` bytes of `source` from `offset`.
+fn bytes_at(source: &dyn BlockRead, offset: u64, len: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; len];
+    source.read_at(offset, &mut bytes).unwrap();
+    bytes
 }
 
 fn pattern(seed: u8, len: usize) -> Vec<u8> {
@@ -83,7 +81,7 @@ fn pattern(seed: u8, len: usize) -> Vec<u8> {
 
 /// The healthy image, and the inode numbers the damaged cases aim at.
 struct Built {
-    image: Vec<u8>,
+    image: Arc<ImageDev>,
     file: u32,
     fragmented: u32,
     dir: u32,
@@ -92,9 +90,9 @@ struct Built {
 /// 8 MiB of 1 KiB-block ext4 (one group, metadata_csum): a few files, a
 /// directory, a symlink, a fragmented file, and a deleted inode.
 fn build() -> Built {
-    let memory = Arc::new(Memory(Mutex::new(vec![0; 8 << 20])));
+    let image = ImageDev::new("layers-conformance", 8 << 20);
     format_filesystem_with_flavor(
-        &*memory,
+        &*image,
         Some("layers"),
         Some([3; 16]),
         8 << 20,
@@ -103,7 +101,7 @@ fn build() -> Built {
     )
     .unwrap();
     let (file, fragmented, dir, doomed) = {
-        let fs = fs_ext4::Filesystem::mount(memory.clone()).unwrap();
+        let fs = fs_ext4::Filesystem::mount(image.clone()).unwrap();
         let file = fs.apply_create("/file", 0o644).unwrap();
         fs.apply_pwrite("/file", 0, &pattern(1, 3000)).unwrap();
         let dir = fs.apply_mkdir("/dir", 0o755).unwrap();
@@ -128,15 +126,14 @@ fn build() -> Built {
         fs.apply_pwrite("/doomed", 0, &pattern(9, 2500)).unwrap();
         (file, fragmented, dir, doomed)
     };
-    let at = inode_at(&memory.0.lock().unwrap(), doomed);
-    let kept = memory.0.lock().unwrap()[at.clone()].to_vec();
-    fs_ext4::Filesystem::mount(memory.clone())
+    let at = inode_at(&*source_of(&image), doomed);
+    let kept = image.read(at.start, (at.end - at.start) as usize);
+    fs_ext4::Filesystem::mount(image.clone())
         .unwrap()
         .apply_unlink("/doomed")
         .unwrap();
-    let mut image = memory.0.lock().unwrap().clone();
-    image[at].copy_from_slice(&kept);
-    delete_like_the_kernel(&mut image, doomed);
+    image.write(at.start, &kept);
+    delete_like_the_kernel(&image, doomed);
     Built {
         image,
         file,
@@ -146,29 +143,28 @@ fn build() -> Built {
 }
 
 /// Where inode `ino`'s bytes are.
-fn inode_at(image: &[u8], ino: u32) -> std::ops::Range<usize> {
-    let source = Owned(image.to_vec());
-    let sb = salvage::find_superblock(&source)
+fn inode_at(source: &dyn BlockRead, ino: u32) -> std::ops::Range<u64> {
+    let sb = salvage::find_superblock(source)
         .unwrap()
         .superblock
         .unwrap();
-    let descriptors = salvage::group_descriptors(&source, &sb, 0);
-    let record = salvage::read_inode(&source, &sb, &descriptors, ino).unwrap();
-    let start = record.location.offset as usize;
-    start..start + record.location.length as usize
+    let descriptors = salvage::group_descriptors(source, &sb, 0);
+    let record = salvage::read_inode(source, &sb, &descriptors, ino).unwrap();
+    let start = record.location.offset;
+    start..start + record.location.length
 }
 
 /// The kernel deletes an inode by removing its entry and setting `i_dtime`
 /// with no links left, keeping its mode (`tests/salvage_verbs_oracle.rs`).
 /// The crate's unlink clears the slot instead, so the caller puts the
 /// inode's bytes back and this marks them deleted, checksum recomputed.
-fn delete_like_the_kernel(image: &mut [u8], ino: u32) {
-    let at = inode_at(image, ino);
-    let mut raw = image[at.clone()].to_vec();
+fn delete_like_the_kernel(image: &Arc<ImageDev>, ino: u32) {
+    let source = source_of(image);
+    let at = inode_at(&*source, ino);
+    let mut raw = image.read(at.start, (at.end - at.start) as usize);
     raw[0x1A..0x1C].copy_from_slice(&0u16.to_le_bytes()); // i_links_count
     raw[0x14..0x18].copy_from_slice(&1_700_000_000u32.to_le_bytes()); // i_dtime
-    let source = Owned(image.to_vec());
-    let sb = salvage::find_superblock(&source)
+    let sb = salvage::find_superblock(&*source)
         .unwrap()
         .superblock
         .unwrap();
@@ -179,12 +175,12 @@ fn delete_like_the_kernel(image: &mut [u8], ino: u32) {
         raw[0x7C..0x7E].copy_from_slice(&lo.to_le_bytes());
         raw[0x82..0x84].copy_from_slice(&hi.to_le_bytes());
     }
-    image[at].copy_from_slice(&raw);
+    image.write(at.start, &raw);
 }
 
 struct Ext4;
 
-impl Driver for Ext4 {
+impl SourceDriver for Ext4 {
     type Adapter = Ext4Adapter;
     type StrictError = LayerError;
 
@@ -193,7 +189,7 @@ impl Driver for Ext4 {
             .ok()
             .and_then(|copy| copy.superblock)
             .or_else(|| {
-                salvage::find_superblock(&Owned(build().image))
+                salvage::find_superblock(&*source_of(&build().image))
                     .ok()?
                     .superblock
             })
@@ -201,10 +197,8 @@ impl Driver for Ext4 {
         Ext4Adapter::new(sb)
     }
 
-    fn strict(&self, source: &dyn BlockRead) -> Result<(), LayerError> {
-        let mut bytes = vec![0u8; source.size_bytes() as usize];
-        source.read_at(0, &mut bytes)?;
-        let volume = Ext4Volume::open(Owned(bytes))?;
+    fn strict(&self, source: Arc<dyn BlockRead>) -> Result<(), LayerError> {
+        let volume = Ext4Volume::open(source)?;
         if !volume.health()?.is_clean() {
             return Err(LayerError::Ext4(fs_ext4::Error::Corrupt(
                 "the volume reports damage",
@@ -227,90 +221,83 @@ impl Driver for Ext4 {
         Ok(())
     }
 
-    fn healthy(&self) -> Vec<u8> {
-        build().image
+    fn healthy(&self) -> Arc<dyn BlockRead> {
+        source_of(&build().image)
     }
 
-    fn damaged(&self) -> Vec<Damaged> {
+    /// Each case overlays its damage on an image of its own, as the cases
+    /// were patched copies of their own build before.
+    fn damaged(&self, _healthy: &Arc<dyn BlockRead>) -> Vec<DamagedSource> {
         let built = build();
-        let mut cases = Vec::new();
+        let source = source_of(&built.image);
+        let overlay = |offset: u64, bytes: Vec<u8>| -> Arc<dyn BlockRead> {
+            Arc::new(Overlay::new(source.clone()).patch(offset, bytes))
+        };
 
-        let mut image = built.image.clone();
-        image[1024 + 0x38..1024 + 0x3A].copy_from_slice(&[0, 0]);
-        cases.push(Damaged::new(
-            "primary superblock magic",
-            image,
-            Evidence::Damage(DamageKind::Signature),
-        ));
+        let ctime = inode_at(&*source, built.file).start + 0x20; // i_ctime
+        let flipped = bytes_at(&*source, ctime, 1)[0] ^ 0xFF;
 
-        let mut image = built.image.clone();
-        let at = inode_at(&image, built.file);
-        image[at.start + 0x20] ^= 0xFF; // i_ctime
-        cases.push(Damaged::new(
-            "inode checksum",
-            image,
-            Evidence::FailedCandidate,
-        ));
-
-        let source = Owned(built.image.clone());
-        let adapter = Ext4.salvage(&source);
+        let adapter = Ext4.salvage(&*source);
+        let sb = adapter.native().superblock().clone();
+        let descriptors = salvage::group_descriptors(&*source, &sb, 0);
         let leaf = {
-            let sb = adapter.native().superblock().clone();
-            let descriptors = salvage::group_descriptors(&source, &sb, 0);
-            let record = salvage::read_inode(&source, &sb, &descriptors, built.fragmented).unwrap();
-            let map = salvage::map_inode(&source, &sb, &record);
+            let record =
+                salvage::read_inode(&*source, &sb, &descriptors, built.fragmented).unwrap();
+            let map = salvage::map_inode(&*source, &sb, &record);
             assert!(
                 !map.map_blocks.is_empty(),
                 "the fragmented file has no leaf"
             );
-            map.map_blocks[0] as usize * 1024
+            map.map_blocks[0] * 1024
         };
-        let mut image = built.image.clone();
-        image[leaf..leaf + 1024].fill(0);
-        cases.push(Damaged::new(
-            "extent leaf zeroed",
-            image,
-            Evidence::BrokenWalk,
-        ));
-
         let dir_block = {
-            let sb = adapter.native().superblock().clone();
-            let descriptors = salvage::group_descriptors(&source, &sb, 0);
-            let record = salvage::read_inode(&source, &sb, &descriptors, built.dir).unwrap();
-            salvage::read_directory(&source, &sb, &record).blocks[0]
+            let record = salvage::read_inode(&*source, &sb, &descriptors, built.dir).unwrap();
+            salvage::read_directory(&*source, &sb, &record).blocks[0]
                 .1
-                .offset as usize
+                .offset
         };
-        let mut image = built.image.clone();
-        image[dir_block..dir_block + 1024].fill(0);
-        cases.push(Damaged::new(
-            "directory block zeroed",
-            image,
-            Evidence::Damage(DamageKind::Malformed),
-        ));
+        let table = inode_at(&*source, built.file).start / 1024 * 1024;
 
-        let table = inode_at(&built.image, built.file).start as u64 / 1024 * 1024;
-        cases.push(
-            Damaged::new(
+        vec![
+            DamagedSource::new(
+                "primary superblock magic",
+                overlay(1024 + 0x38, vec![0u8, 0]),
+                Evidence::Damage(DamageKind::Signature),
+            ),
+            DamagedSource::new(
+                "inode checksum",
+                overlay(ctime, vec![flipped]),
+                Evidence::FailedCandidate,
+            ),
+            DamagedSource::new(
+                "extent leaf zeroed",
+                overlay(leaf, vec![0u8; 1024]),
+                Evidence::BrokenWalk,
+            ),
+            DamagedSource::new(
+                "directory block zeroed",
+                overlay(dir_block, vec![0u8; 1024]),
+                Evidence::Damage(DamageKind::Malformed),
+            ),
+            DamagedSource::new(
                 "inode table block unreadable",
-                built.image.clone(),
+                source.clone(),
                 Evidence::Damage(DamageKind::Unreadable),
             )
             .unreadable(Extent::new(table, 1024)),
-        );
-        cases
+        ]
     }
 }
 
 #[test]
 fn the_salvage_adapter_conforms() {
-    run(&Ext4).assert_conforms();
+    run_sources(&Ext4).assert_conforms();
 }
 
 #[test]
 fn the_adapter_lacks_nothing() {
-    let image = build().image;
-    let adapter = Ext4.salvage(&Owned(image));
+    let built = build();
+    let adapter = Ext4.salvage(&*source_of(&built.image));
     assert!(adapter.capabilities().missing.is_empty());
 }
 
@@ -320,19 +307,12 @@ fn the_adapter_lacks_nothing() {
 fn every_parseable_superblock_copy_is_a_hypothesis() {
     use fs_core::layers::PrimitiveAPI;
     // Two groups of 2 KiB blocks, so a backup exists in group 1.
-    let memory = Arc::new(Memory(Mutex::new(vec![0; 64 << 20])));
-    format_filesystem_with_flavor(
-        &*memory,
-        None,
-        Some([4; 16]),
-        64 << 20,
-        2048,
-        FsFlavor::Ext4,
-    )
-    .unwrap();
-    let mut image = memory.0.lock().unwrap().clone();
-    image[1024 + 0x78] ^= 0xFF; // the primary's label: its checksum fails
-    let volume = Ext4Volume::open_for_salvage(Owned(image)).unwrap();
+    let image = ImageDev::new("layers-hypotheses", 64 << 20);
+    format_filesystem_with_flavor(&*image, None, Some([4; 16]), 64 << 20, 2048, FsFlavor::Ext4)
+        .unwrap();
+    let label = image.read(1024 + 0x78, 1)[0];
+    image.write(1024 + 0x78, &[label ^ 0xFF]); // the primary's label: its checksum fails
+    let volume = Ext4Volume::open_for_salvage(Source(image)).unwrap();
     let hypotheses = volume.hypotheses().unwrap();
     assert_eq!(hypotheses.len(), 2, "{hypotheses:?}");
     assert!(

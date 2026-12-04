@@ -179,3 +179,7 @@ js-sys = "0.3"
 # target that needs it: no other build resolves it.
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dev-dependencies]
 wasm-bindgen-test = "0.3"
+
+# Temporary until rust-fs-core 0.5.2 is published.
+[patch.crates-io]
+rust-fs-core = { git = "https://github.com/antimatter-studios/rust-fs-core", rev = "b81193d2ea2691f18f01ddec697466332493d03f" }

@@ -80,8 +80,6 @@ src/block_io.rs|Strict|four 512-byte sectors, a byte model for alignment
 src/fs.rs|StagedTreeNodes|library code: extent-tree nodes staged over a mounted volume
 src/fs_core_bridge.rs|InMemoryFsCore|4 KiB at most, bytes to round-trip through the adapter
 tests/journal_mount_recovery.rs|InterruptedDevice|a file device; holds only writes pending write-back
-tests/layers_conformance.rs|Memory|moves to run_sources once rust-fs-core 0.5.2 is released
-tests/layers_conformance.rs|Owned|moves to run_sources once rust-fs-core 0.5.2 is released
 tests/wasm.rs|MemDev|wasm32-unknown-unknown has no file system to put an image on
 DEVICES
 
@@ -100,5 +98,16 @@ dumps=$(grep -R -n -E --include='*.rs' \
 if [ -n "$dumps" ]; then
     printf 'whole images built in memory and written out are forbidden; use a scratch image on disk:\n%s\n' \
         "$dumps" >&2
+    exit 1
+fi
+
+# The salvage conformance set takes its images as sources (SourceDriver,
+# run_sources), each damaged case an Overlay over a scratch image. Its
+# Driver form hands every image over as a whole Vec.
+drivers=$(grep -R -n -E --include='*.rs' \
+    'Damaged::new[[:space:]]*\(|impl[[:space:]]+Driver[[:space:]]+for[[:space:]]' src tests fuzz || true)
+if [ -n "$drivers" ]; then
+    printf 'the conformance Driver holds whole images in memory; use SourceDriver and run_sources:\n%s\n' \
+        "$drivers" >&2
     exit 1
 fi
