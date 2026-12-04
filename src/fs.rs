@@ -83,6 +83,30 @@ impl BlockBuffer {
 /// ext4 BGD counters are stored as a 16-bit low word at `lo_off` and an
 /// optional 16-bit high word at `hi_off` (present when desc_size >= 64). The
 /// combined 32-bit value is clamped to zero on underflow.
+/// The device as a commit of `buf` would leave it: a whole block `buf`
+/// stages reads as staged, anything else from `dev`.
+struct StagedDevice<'a> {
+    buf: &'a BlockBuffer,
+    dev: &'a dyn BlockDevice,
+    block_size: u64,
+}
+
+impl BlockDevice for StagedDevice<'_> {
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<()> {
+        if offset.is_multiple_of(self.block_size) && out.len() as u64 == self.block_size {
+            if let Some(bytes) = self.buf.dirty.get(&(offset / self.block_size)) {
+                out.copy_from_slice(bytes);
+                return Ok(());
+            }
+        }
+        self.dev.read_at(offset, out)
+    }
+
+    fn size_bytes(&self) -> u64 {
+        self.dev.size_bytes()
+    }
+}
+
 fn patch_counter_u32(buf: &mut [u8], lo_off: usize, hi_off: Option<usize>, delta: i32) {
     let cur_lo = u16::from_le_bytes(buf[lo_off..lo_off + 2].try_into().unwrap()) as u32;
     let cur_hi = hi_off
@@ -1826,7 +1850,6 @@ impl Filesystem {
     ) -> Result<Option<u64>> {
         let bs = self.sb.block_size() as u64;
         let mut freed_blocks: u64 = 0;
-        let mut freed_sectors: u64 = 0;
 
         if parsed.has_extents() {
             // old == new: `plan_truncate_shrink` works from the logical
@@ -1849,7 +1872,6 @@ impl Filesystem {
                         crate::extent_mut::ExtentMutation::FreePhysicalRun { start, len } => {
                             freed_blocks +=
                                 self.buffer_free_block_run_and_bgd(buf, *start, *len as u64)?;
-                            freed_sectors += (*len as u64) * (bs / 512);
                         }
                         _ => {
                             return Err(Error::Corrupt(
@@ -1858,7 +1880,18 @@ impl Filesystem {
                         }
                     }
                 }
-                let new_blocks = parsed.blocks.saturating_sub(freed_sectors);
+                // What the tree holds now, counted, not the old count less
+                // what this pass freed: a retry after a cut that left the
+                // tree cut and the inode not yet written frees nothing,
+                // and the subtraction kept the old count (#709).
+                let cut = Inode::parse(&raw)?;
+                let staged = StagedDevice {
+                    buf,
+                    dev: self.dev.as_ref(),
+                    block_size: bs,
+                };
+                let held = crate::fsck::blocks_held(&staged, self.sb.block_size(), &cut)?;
+                let new_blocks = crate::fsck::i_blocks_for(&self.sb, &cut, held);
                 Self::patch_inode_size_and_blocks(&mut raw, parsed.size, new_blocks)?;
             }
         }
@@ -10141,6 +10174,123 @@ mod tests {
             let report = crate::fsck::audit(&fs, u32::MAX, u32::MAX).expect("audit");
             if !report.anomalies.is_empty() {
                 failures.push(format!("cut {cut}: {:?}", report.anomalies));
+            }
+            if cut >= written {
+                break;
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(total.unwrap_or(0) > 2, "recovery must span several writes");
+    }
+
+    /// The audit counts what an inode holds -- data blocks, its extent leaf
+    /// and its xattr block -- and reports an `i_blocks` that says otherwise
+    /// (#709).
+    #[test]
+    fn the_audit_reports_an_i_blocks_that_is_not_what_the_inode_holds() {
+        let dev = formatted();
+        let fs = mount(&dev);
+        let ino = fs.apply_create("/f", 0o644).expect("create");
+        for i in 0..6u64 {
+            fs.apply_pwrite("/f", i * 3 * u64::from(BS), &[0xAB; BS as usize])
+                .expect("write");
+        }
+        give_xattr_block(&fs, ino);
+        let (inode, mut raw) = fs.read_inode_verified(ino).expect("inode");
+        // Six data blocks, the leaf the six extents need, the xattr block.
+        assert_eq!(inode.blocks, 8 * u64::from(BS / 512), "fixture: i_blocks");
+        let report = crate::fsck::audit(&fs, u32::MAX, u32::MAX).expect("audit");
+        assert!(report.anomalies.is_empty(), "{:?}", report.anomalies);
+
+        let mut buf = BlockBuffer::new(BS);
+        Filesystem::patch_inode_size_and_blocks(&mut raw, inode.size, inode.blocks + 8)
+            .expect("patch");
+        fs.finalize_inode_raw(ino, inode.generation, &mut raw)
+            .expect("finalize");
+        fs.buffer_write_inode(&mut buf, ino, &raw)
+            .expect("write inode");
+        fs.commit_block_buffer(buf).expect("commit");
+        let report = crate::fsck::audit(&fs, u32::MAX, u32::MAX).expect("audit");
+        assert_eq!(
+            report.anomalies,
+            vec![crate::fsck::Anomaly::BlocksCountWrong {
+                ino,
+                stored: 9 * u64::from(BS / 512),
+                held: 8 * u64::from(BS / 512),
+            }]
+        );
+    }
+
+    /// Unjournaled recovery of a truncate orphan whose extent leaf is
+    /// rewritten, not freed, cut after every write, leaves `i_blocks`
+    /// counting what the tree holds (#709).
+    ///
+    /// The new count was the old one less the blocks the truncate freed. A
+    /// cut after the leaf and the bitmaps were written and before the inode
+    /// was left the old count on disk over the already-cut tree: the retry
+    /// freed nothing and kept it, 17 blocks' worth over a tree of 13.
+    #[test]
+    fn unjournaled_recovery_of_a_truncate_orphan_keeps_i_blocks_over_every_cut() {
+        let dev = formatted();
+        let planted = {
+            let fs = mount(&dev);
+            assert!(fs.journal.is_none(), "fixture: the unjournaled path");
+            let ino = fs.apply_create("/cut.txt", 0o644).expect("create");
+            // Eight two-block runs with holes between them: more than the
+            // inode's four extents, so the tree has a leaf block, and six
+            // runs stay below the cut, so the leaf is rewritten.
+            for i in 0..8u64 {
+                fs.apply_pwrite("/cut.txt", i * 3 * u64::from(BS), &[0xAB; 2 * BS as usize])
+                    .expect("write");
+            }
+            let (inode, _) = fs.read_inode_verified(ino).expect("inode");
+            let runs = fs.extent_tree_runs(ino, &inode).expect("runs");
+            let held: u64 = runs.iter().map(|r| r.1).sum();
+            assert_eq!(held, 17, "fixture: 16 data blocks and one extent leaf");
+            assert_eq!(inode.blocks, 17 * u64::from(BS / 512), "fixture: i_blocks");
+            ino
+        };
+        {
+            let fs = mount(&dev);
+            plant_orphan(&fs, planted, 1, Some(17 * u64::from(BS)));
+        }
+        let snapshot = dev.bytes.lock().unwrap().clone();
+
+        let mut total = None;
+        let mut failures = Vec::new();
+        for cut in 0.. {
+            let image = MemDev::new(VOL);
+            *image.bytes.lock().unwrap() = snapshot.clone();
+            let crash = std::sync::Arc::new(CrashDev {
+                inner: image.clone(),
+                budget: cut,
+                writes: std::sync::atomic::AtomicUsize::new(0),
+            });
+            drop(Filesystem::mount(crash.clone()).expect("mount through the cut"));
+            let written = crash.writes.load(std::sync::atomic::Ordering::SeqCst);
+            total.get_or_insert(written);
+
+            drop(mount(&image));
+            let fs = mount(&image);
+            if !fs.orphan_list().expect("orphan_list").is_empty() {
+                failures.push(format!(
+                    "cut {cut}/{written}: the orphan is still on the chain"
+                ));
+            }
+            let (inode, _) = fs.read_inode_verified(planted).expect("inode");
+            // Six runs of two below block 17, and the leaf that holds them.
+            let want = 13 * u64::from(BS / 512);
+            if inode.blocks != want || inode.size != 17 * u64::from(BS) {
+                failures.push(format!(
+                    "cut {cut}/{written}: i_blocks {} and i_size {}, want {want} and {}",
+                    inode.blocks,
+                    inode.size,
+                    17 * BS
+                ));
+            }
+            let report = crate::fsck::audit(&fs, u32::MAX, u32::MAX).expect("audit");
+            if !report.anomalies.is_empty() {
+                failures.push(format!("cut {cut}/{written}: {:?}", report.anomalies));
             }
             if cut >= written {
                 break;
