@@ -18,12 +18,13 @@ tasks = yaml.safe_load(Path("chores.yml").read_text())["tasks"]
 jobs = yaml.safe_load(Path(".github/workflows/ci.yml").read_text())["jobs"]
 runner = "bash ../rust-fs-core/scripts/prove.sh "
 chore = re.compile(r"chore ([\w:-]+)")
-# These commands provision the CI runner. They do not check the tree.
+# These commands only provision the CI runner. The workflow supplies the package wrapper.
+package_setup = 'bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER"'
 setup = {
     "scripts/ci-install-chore.sh",
     "chore siblings",
-    "bash scripts/ci-ensure-packages.sh --via sudo build-essential",
-    "python3 -c 'import yaml' 2>/dev/null || bash scripts/ci-ensure-packages.sh --via sudo python3-yaml",
+    f"{package_setup} build-essential",
+    f"python3 -c 'import yaml' 2>/dev/null || {package_setup} python3-yaml",
     "scripts/ci-install-rust.sh",
     "scripts/ci-install-rust.sh --component rustfmt --component clippy",
     "scripts/ci-install-rust.sh --target wasm32-unknown-unknown",
