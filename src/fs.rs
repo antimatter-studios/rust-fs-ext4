@@ -3967,6 +3967,8 @@ impl Filesystem {
         start: u64,
         len: u64,
     ) -> Result<()> {
+        // A bitmap that calls a system block free would put a file there.
+        self.refuse_system_blocks(start, len)?;
         let bpg = self.sb.blocks_per_group as u64;
         let first_data = self.sb.first_data_block as u64;
         let gi = ((start - first_data) / bpg) as usize;

@@ -156,3 +156,44 @@ fn writing_into_a_file_over_system_blocks_changes_nothing() {
         });
     }
 }
+
+/// Clear every bit of group 0's block or inode bitmap past `from`, and make
+/// its checksum right again when `restamp`.
+fn clear_bitmap(dev: &Arc<Image>, inodes: bool, from: usize, restamp: bool) {
+    let fs = mount(dev);
+    let mut buf = BlockBuffer::new(BS as u32);
+    let block = if inodes {
+        fs.groups[0].inode_bitmap
+    } else {
+        fs.groups[0].block_bitmap
+    };
+    let bitmap = buf.get_mut(&fs, block).unwrap();
+    for bit in from..from + 64 {
+        bitmap[bit / 8] &= !(1 << (bit % 8));
+    }
+    if restamp {
+        fs.buffer_refresh_bitmap_csum(&mut buf, 0, inodes).unwrap();
+    }
+    fs.commit_block_buffer(buf).unwrap();
+}
+
+#[test]
+fn a_system_block_the_bitmap_calls_free_is_not_allocated() {
+    let dev = volume();
+    {
+        let fs = mount(&dev);
+        fs.apply_create("/f", 0o644).unwrap();
+    }
+    let table = mount(&dev).groups[0].inode_table as usize;
+    clear_bitmap(&dev, false, table, true);
+    refused(&dev, "write", |fs| {
+        fs.apply_replace_file_content("/f", &[9; BS as usize])
+    });
+    refused(&dev, "pwrite", |fs| {
+        fs.apply_pwrite("/f", 0, &[9; BS as usize])
+    });
+    refused(&dev, "mkdir", |fs| fs.apply_mkdir("/d", 0o755));
+    refused(&dev, "symlink", |fs| {
+        fs.apply_symlink(&"t".repeat(100), "/s")
+    });
+}
