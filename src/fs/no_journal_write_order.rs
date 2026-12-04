@@ -674,11 +674,35 @@ const INODE_FIELDS: BitmapFields = BitmapFields {
 /// reached the disk: a descriptor that counts freed blocks or inodes before
 /// the bitmap that frees them has a free count the bitmap does not hold and
 /// a bitmap checksum that does not match, and a kernel mount marks the
-/// group corrupt (#712).
+/// group corrupt (#712). Its used-directories count is held the same way
+/// against the directories the inode bitmap on disk holds: an rmdir must
+/// not lower it before the bitmap frees the directory's inode (#719).
 fn descriptors_ahead_of_bitmaps(pristine: &Arc<ImageDev>, writes: &[RecordedWrite]) -> Vec<String> {
     let fs = Filesystem::mount(pristine.clone()).unwrap();
     let bs = fs.sb.block_size() as usize;
     let ds = fs.sb.desc_size as usize;
+    // Per group, the inode bitmap bits of every inode that is a directory
+    // before the change or after it: the directories a bitmap holds are
+    // its set bits among these.
+    let finished = replay_prefix(pristine, writes);
+    let inode_size = fs.sb.inode_size as usize;
+    let directories: Vec<Vec<usize>> = fs
+        .groups
+        .iter()
+        .map(|g| {
+            (0..fs.sb.inodes_per_group as usize)
+                .filter(|bit| {
+                    [pristine, &finished].iter().any(|image| {
+                        let offset = g.inode_table * bs as u64 + (bit * inode_size) as u64;
+                        let mut mode = [0; 2];
+                        image.as_ref().read_at(offset, &mut mode).unwrap();
+                        u16::from_le_bytes(mode) & 0xF000 == 0x4000
+                    })
+                })
+                .collect()
+        })
+        .collect();
+    let mut seen_dirs: Vec<Vec<u32>> = vec![Vec::new(); fs.groups.len()];
     let csum = fs.csum.enabled.then_some(fs.csum.seed);
     // Per group and bitmap: the descriptor, the bitmap block, its coverage.
     let mut checks: Vec<(usize, &BitmapFields, u64, usize, u64, usize)> = Vec::new();
@@ -723,6 +747,24 @@ fn descriptors_ahead_of_bitmaps(pristine: &Arc<ImageDev>, writes: &[RecordedWrit
                 u16_at(d, fields.free_lo) | hi(fields.free_hi),
                 csum.map_or(0, |_| u16_at(d, fields.csum_lo) | hi(fields.csum_hi)),
             );
+            if std::ptr::eq(fields, &INODE_FIELDS) {
+                let dirs = directories[gi]
+                    .iter()
+                    .filter(|&&bit| bitmap[bit / 8] & (1 << (bit % 8)) != 0)
+                    .count() as u32;
+                if !seen_dirs[gi].contains(&dirs) {
+                    seen_dirs[gi].push(dirs);
+                }
+                let said =
+                    u16_at(d, crate::bgd::OFF_USED_DIRS_LO) | hi(crate::bgd::OFF_USED_DIRS_HI);
+                if !seen_dirs[gi].contains(&said) {
+                    wrong.push(format!(
+                        "cut after write {cut} of {}: group {gi}'s descriptor says {said} \
+                         directories used, the inode bitmap on disk holds {dirs}",
+                        writes.len(),
+                    ));
+                }
+            }
             if !seen[i].contains(&described) {
                 wrong.push(format!(
                     "cut after write {cut} of {}: group {gi}'s descriptor says {} {what}s \
@@ -851,6 +893,34 @@ fn a_cut_inside_a_create_or_an_unlink_never_leaves_a_descriptor_ahead_of_its_ino
     assert!(
         wrong.is_empty(),
         "unlink, {writes} writes:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// An rmdir in a group whose inode bitmap is already initialised: at no
+/// cut may the descriptor's used-directories count leave out a directory
+/// the inode bitmap on disk still holds (#719).
+#[test]
+fn a_cut_inside_an_rmdir_never_leaves_a_descriptor_ahead_of_its_inode_bitmap() {
+    let dev = initialised_groups_volume(0x65);
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    let (wrong, writes) = descriptor_cuts(&dev, fs, |fs| {
+        fs.apply_mkdir("/d", 0o755).unwrap();
+    });
+    assert!(
+        wrong.is_empty(),
+        "mkdir, {writes} writes:\n{}",
+        wrong.join("\n")
+    );
+
+    dev.writes.lock().unwrap().clear();
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    let (wrong, writes) = descriptor_cuts(&dev, fs, |fs| {
+        fs.apply_rmdir("/d").unwrap();
+    });
+    assert!(
+        wrong.is_empty(),
+        "rmdir, {writes} writes:\n{}",
         wrong.join("\n")
     );
 }
