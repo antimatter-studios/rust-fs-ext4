@@ -51,6 +51,8 @@ pub(crate) struct BlockBuffer {
     /// again in the same buffer is still allocated on disk, and so is not
     /// in this set.
     pub fresh: std::collections::BTreeSet<u64>,
+    /// Replaced extent nodes kept allocated until their new parent is durable.
+    retired_extent_nodes: Vec<u64>,
 }
 
 impl BlockBuffer {
@@ -68,7 +70,17 @@ impl BlockBuffer {
             uninit_cleared: BTreeMap::new(),
             ro_compat_first: 0,
             fresh: std::collections::BTreeSet::new(),
+            retired_extent_nodes: Vec::new(),
         }
+    }
+
+    fn retire_extent_nodes(&mut self, blocks: Vec<u64>) {
+        for &block in &blocks {
+            // An earlier insert in this buffer may have staged a write to
+            // this node. Keep the disk's old copy intact until the switch.
+            self.dirty.remove(&block);
+        }
+        self.retired_extent_nodes.extend(blocks);
     }
 
     /// Fetch a mutable handle to `block`, loading from `fs` on first
@@ -2992,7 +3004,7 @@ impl Filesystem {
                     || msg.contains("multi-level tree mutation") =>
             {
                 let reader = FsBlockReader { fs: self };
-                let deep_plan = {
+                let (deep_plan, retired) = {
                     let mut alloc_node = || -> Result<u64> {
                         let p = self.plan_buffered_block_allocation(&buf, 1, inode_group)?;
                         self.buffer_mark_block_run_used(&mut buf, p.first_block, 1)?;
@@ -3006,18 +3018,20 @@ impl Filesystem {
                         meta_blocks += 1;
                         Ok(p.first_block)
                     };
-                    crate::extent_mut::plan_insert_extent_deep(
+                    crate::extent_mut::plan_insert_extent_deep_with_copy_on_write(
                         &inode.block,
                         new_extent,
                         bs_u32,
                         &reader,
                         &mut alloc_node,
+                        self.journal.is_none(),
                     )?
                 };
                 for (block, mut bytes) in deep_plan.block_writes {
                     self.stamp_extent_tail(ino, inode.generation, &mut bytes)?;
                     buf.put(block, bytes);
                 }
+                buf.retire_extent_nodes(retired);
                 deep_plan.new_root
             }
             Err(e) => return Err(e),
@@ -3033,9 +3047,10 @@ impl Filesystem {
 
         // Bump i_blocks (sectors). KEEP_SIZE: i_size unchanged.
         let sectors_per_block = bs / 512;
+        let added_blocks = need_blocks as u64 + meta_blocks - buf.retired_extent_nodes.len() as u64;
         let new_i_blocks = inode
             .blocks
-            .saturating_add((need_blocks as u64 + meta_blocks) * sectors_per_block);
+            .saturating_add(added_blocks * sectors_per_block);
         Self::patch_inode_size_and_blocks(&mut raw, inode.size, new_i_blocks)?;
 
         // POSIX: fallocate bumps mtime + ctime.
@@ -3063,6 +3078,14 @@ impl Filesystem {
     /// leaves a head and a tail where there was one record, so the layout
     /// can be one block short; that block is allocated, and a full volume
     /// fails the punch with the allocator's error rather than for size.
+    /// Without a journal the nodes a punch changes go to new blocks, and the
+    /// old ones are freed after the inode switches to them (#710). Only the
+    /// leaves the range touches and the indexes above them are copied; the
+    /// rest of the tree keeps its blocks, so a one-block punch needs as many
+    /// free blocks as the tree is deep (#718). A tree in the inode, or a leaf
+    /// a split extent would overflow, is laid out again on new blocks as a
+    /// whole. On a volume without the blocks a punch needs it fails with
+    /// `NoSpaceLeftOnDevice` (ENOSPC), writing nothing.
     ///
     /// Limits:
     /// - Indirect-block (ext2/3) inodes return EINVAL — punch is an
@@ -3139,43 +3162,15 @@ impl Filesystem {
         // between, frees nothing: the tree is left exactly as it is.
         let frees_blocks = punch_first < punch_last_excl;
         for e in extents.iter().filter(|_| frees_blocks) {
-            let el = e.logical_block as u64;
-            let er = el + e.length as u64;
-
-            if er <= punch_first || el >= punch_last_excl {
-                // Fully outside the punch range — keep verbatim.
-                new_entries.push(*e);
-                continue;
-            }
-            if el >= punch_first && er <= punch_last_excl {
-                // Fully inside punch — free entirely.
-                punched_runs.push((e.physical_block, e.length as u64));
-                continue;
-            }
-            // Partial overlap. Compute the freed sub-range; emit head /
-            // tail retains around it.
-            let free_lo = el.max(punch_first);
-            let free_hi = er.min(punch_last_excl);
-            let free_offset_in_e = free_lo - el;
-            let free_len = (free_hi - free_lo) as u32;
-            let free_phys = e.physical_block + free_offset_in_e;
-            punched_runs.push((free_phys, free_len as u64));
-
-            if el < punch_first {
-                new_entries.push(crate::extent::Extent {
-                    logical_block: el as u32,
-                    length: (punch_first - el) as u16,
-                    physical_block: e.physical_block,
-                    uninitialized: e.uninitialized,
-                });
-            }
-            if er > punch_last_excl {
-                new_entries.push(crate::extent::Extent {
-                    logical_block: punch_last_excl as u32,
-                    length: (er - punch_last_excl) as u16,
-                    physical_block: e.physical_block + (punch_last_excl - el),
-                    uninitialized: e.uninitialized,
-                });
+            match punch_survivors(e, punch_first, punch_last_excl) {
+                None => new_entries.push(*e),
+                Some(rest) => {
+                    let el = e.logical_block as u64;
+                    let er = el + e.length as u64;
+                    let (free_lo, free_hi) = (el.max(punch_first), er.min(punch_last_excl));
+                    punched_runs.push((e.physical_block + (free_lo - el), free_hi - free_lo));
+                    new_entries.extend(rest);
+                }
             }
         }
 
@@ -3197,28 +3192,93 @@ impl Filesystem {
             freed_blocks += self.buffer_free_runs(&mut buf, &punched_runs)?;
         }
         let mut allocated_blocks = 0;
-        if frees_blocks {
+        let mut retired_blocks = 0;
+        // A range that covers no extent leaves the tree as it is: laying it
+        // out again would only move its nodes.
+        if frees_blocks && !punched_runs.is_empty() {
             let gen = u32::from_le_bytes(inode.block[8..12].try_into().unwrap());
-            let repacked = {
-                let mut alloc = || self.buffer_allocate_block(&mut buf, ino);
-                crate::extent_mut::plan_repack_tree(
+            // WITHOUT A JOURNAL THE NEW TREE GOES TO NEW BLOCKS (#710). Laid
+            // out over the old nodes, one commit rewrote several leaves in
+            // place, and a cut between those writes left a tree that mapped
+            // neither the old file nor the new one. Here every node is new,
+            // written and flushed before the inode, the one in-place write
+            // that switches to them; the old nodes are retired and freed
+            // only after it, so a cut leaves the old tree or the new one, at
+            // worst with blocks leaked. A journal commits the buffer whole,
+            // so it keeps reusing the file's own blocks.
+            let reuse: &[u64] = if self.journal.is_some() {
+                &tree_nodes
+            } else {
+                &[]
+            };
+            // A volume with no block left for a node is full, not corrupt:
+            // the punch fails with ENOSPC and writes nothing.
+            let mut alloc = || match self.buffer_allocate_block(&mut buf, ino) {
+                Err(Error::Corrupt(msg)) if msg.contains("contiguous free run") => {
+                    Err(Error::NoSpaceLeftOnDevice)
+                }
+                other => other,
+            };
+            // WITHOUT A JOURNAL ONLY THE CHANGED PATH IS COPIED (#718). The
+            // leaves the range touches and the indexes above them go to new
+            // blocks; every other subtree keeps its own, so a one-block
+            // punch needs as many free blocks as the tree is deep. Freeing
+            // space on a full volume is what a punch is for. A tree in the
+            // inode, or a leaf a split extent would overflow, is laid out
+            // again as below.
+            let copied = if self.journal.is_none() {
+                crate::extent_mut::plan_punch_copy_path(
+                    &inode.block,
+                    self.dev.as_ref(),
+                    bs_u32,
+                    (punch_first, punch_last_excl),
+                    &|e| punch_survivors(e, punch_first, punch_last_excl),
+                    &mut alloc,
+                )?
+            } else {
+                None
+            };
+            let repacked = match copied {
+                Some(copied) => crate::extent_mut::RepackedTree {
+                    new_root: copied.new_root,
+                    block_writes: copied.block_writes,
+                    used_nodes: tree_nodes
+                        .iter()
+                        .copied()
+                        .filter(|n| !copied.retired_nodes.contains(n))
+                        .collect(),
+                    allocated_blocks: copied.allocated_blocks,
+                },
+                None => crate::extent_mut::plan_repack_tree(
                     gen,
                     &new_entries,
                     bs_u32,
-                    &tree_nodes,
+                    reuse,
                     &mut alloc,
-                )?
+                )?,
             };
             allocated_blocks = repacked.allocated_blocks.len() as u64;
             for (block, mut bytes) in repacked.block_writes {
                 self.stamp_extent_tail(ino, inode.generation, &mut bytes)?;
                 buf.put(block, bytes);
             }
-            for &node in &tree_nodes {
-                if repacked.used_nodes.contains(&node) {
-                    continue;
+            if self.journal.is_some() {
+                for &node in &tree_nodes {
+                    if repacked.used_nodes.contains(&node) {
+                        continue;
+                    }
+                    freed_blocks += self.buffer_free_block_run_and_bgd(&mut buf, node, 1)?;
                 }
-                freed_blocks += self.buffer_free_block_run_and_bgd(&mut buf, node, 1)?;
+            } else {
+                let used: std::collections::HashSet<u64> =
+                    repacked.used_nodes.iter().copied().collect();
+                let retired: Vec<u64> = tree_nodes
+                    .iter()
+                    .copied()
+                    .filter(|n| !used.contains(n))
+                    .collect();
+                retired_blocks = retired.len() as u64;
+                buf.retire_extent_nodes(retired);
             }
             Self::patch_inode_block_area(&mut raw, &repacked.new_root)?;
         }
@@ -3231,7 +3291,7 @@ impl Filesystem {
         let sectors_per_block = bs / 512;
         let new_i_blocks = inode
             .blocks
-            .saturating_sub(freed_blocks * sectors_per_block)
+            .saturating_sub((freed_blocks + retired_blocks) * sectors_per_block)
             + allocated_blocks * sectors_per_block;
         Self::patch_inode_size_and_blocks(&mut raw, inode.size, new_i_blocks)?;
         let now = self.runtime.now_unix_seconds();
@@ -4390,7 +4450,17 @@ impl Filesystem {
     /// writer's `commit` returns, so later reads — the allocators' bitmap
     /// scans included — see the committed bytes from the device or from
     /// the cache's clean, write-through entries. No block is pinned.
-    pub(crate) fn commit_block_buffer(&self, buf: BlockBuffer) -> Result<()> {
+    pub(crate) fn commit_block_buffer(&self, mut buf: BlockBuffer) -> Result<()> {
+        // Stage these frees once all allocations are planned, so a
+        // replacement cannot reuse a node the disk still points at. The
+        // direct commit flushes the parent switch before clearing the bits.
+        let retired = std::mem::take(&mut buf.retired_extent_nodes);
+        if !retired.is_empty() {
+            for &block in &retired {
+                self.buffer_free_block_run_and_bgd(&mut buf, block, 1)?;
+            }
+            self.buffer_patch_sb_counters(&mut buf, retired.len() as i64, 0)?;
+        }
         if buf.dirty.is_empty() {
             return Ok(());
         }
@@ -6856,7 +6926,7 @@ impl Filesystem {
                         };
                         let mut meta_blocks_alloc: u64 = 0;
                         let inode_generation = inode.generation;
-                        let deep_plan = {
+                        let (deep_plan, retired) = {
                             let mut alloc_closure = || -> Result<u64> {
                                 let p = self.plan_buffered_block_allocation(
                                     &buf,
@@ -6874,12 +6944,13 @@ impl Filesystem {
                                 meta_blocks_alloc += 1;
                                 Ok(p.first_block)
                             };
-                            crate::extent_mut::plan_insert_extent_deep(
+                            crate::extent_mut::plan_insert_extent_deep_with_copy_on_write(
                                 &root_bytes,
                                 new_extent,
                                 self.sb.block_size(),
                                 &reader,
                                 &mut alloc_closure,
+                                self.journal.is_none(),
                             )?
                         };
                         root_bytes = deep_plan.new_root;
@@ -6892,7 +6963,11 @@ impl Filesystem {
                             tree_nodes.insert(block, bytes.clone());
                             buf.put(block, bytes);
                         }
+                        for block in &retired {
+                            tree_nodes.remove(block);
+                        }
                         alloc_total_blocks += meta_blocks_alloc;
+                        buf.retire_extent_nodes(retired);
                     }
                     Err(e) => return Err(e),
                 }
@@ -6959,9 +7034,10 @@ impl Filesystem {
         // recompute the inode checksum, stage the inode write.
         Self::patch_inode_block_area(&mut raw, &root_bytes)?;
         let new_size = inode.size.max(end);
+        let added_blocks = alloc_total_blocks - buf.retired_extent_nodes.len() as u64;
         let new_sectors = inode
             .blocks
-            .checked_add(alloc_total_blocks * sectors_per_block)
+            .checked_add(added_blocks * sectors_per_block)
             .ok_or(Error::Corrupt("pwrite: i_blocks overflow"))?;
         self.finalize_inode_raw_after_write(ino, &mut raw, &inode, new_size, new_sectors)?;
         self.buffer_write_inode(&mut buf, ino, &raw)?;
@@ -8570,12 +8646,13 @@ impl Filesystem {
             Ok(pending_meta.last().unwrap().first_block)
         };
 
-        let deep_plan = crate::extent_mut::plan_insert_extent_deep(
+        let (deep_plan, retired) = crate::extent_mut::plan_insert_extent_deep_with_copy_on_write(
             &parent_inode.block,
             new_extent,
             bs,
             &reader,
             &mut alloc_fn,
+            self.journal.is_none(),
         )?;
 
         // The plan holds: every block it handed out is staged as used.
@@ -8593,7 +8670,9 @@ impl Filesystem {
         // Patch inode: root bytes, size (+1 data block), i_blocks.
         Self::patch_inode_block_area(parent_raw, &deep_plan.new_root)?;
         let new_size = parent_inode.size + bs_u64;
-        let new_blocks = parent_inode.blocks + (bs_u64 / 512) * (1 + pending_meta.len() as u64);
+        let meta_added = pending_meta.len() - retired.len();
+        buf.retire_extent_nodes(retired);
+        let new_blocks = parent_inode.blocks + (bs_u64 / 512) * (1 + meta_added as u64);
         Self::patch_inode_size_and_blocks(parent_raw, new_size, new_blocks)?;
         self.buffer_write_dir_inode(buf, parent_ino, parent_inode.generation, parent_raw)?;
         buf.put(data_plan.first_block, block);
@@ -13383,4 +13462,37 @@ mod dir_block_role_tests {
             let _ = std::fs::remove_file(&image);
         }
     }
+}
+
+/// What a punch of `[first, end)` leaves of `e`: `None` when the range
+/// misses it, and otherwise its head before the range and its tail after
+/// it, either or both of which may be absent.
+fn punch_survivors(
+    e: &crate::extent::Extent,
+    first: u64,
+    end: u64,
+) -> Option<Vec<crate::extent::Extent>> {
+    let el = e.logical_block as u64;
+    let er = el + e.length as u64;
+    if er <= first || el >= end {
+        return None;
+    }
+    let mut rest = Vec::new();
+    if el < first {
+        rest.push(crate::extent::Extent {
+            logical_block: el as u32,
+            length: (first - el) as u16,
+            physical_block: e.physical_block,
+            uninitialized: e.uninitialized,
+        });
+    }
+    if er > end {
+        rest.push(crate::extent::Extent {
+            logical_block: end as u32,
+            length: (er - end) as u16,
+            physical_block: e.physical_block + (end - el),
+            uninitialized: e.uninitialized,
+        });
+    }
+    Some(rest)
 }

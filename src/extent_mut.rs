@@ -22,6 +22,7 @@
 //! deferred. Hitting it returns [`Error::Corrupt`] with a clear message so
 //! callers can fall back to copy-on-write or error out cleanly.
 
+use crate::block_io::BlockDevice;
 use crate::error::{Error, Result};
 use crate::extent::{
     Extent, ExtentHeader, ExtentIdx, EXT4_EXT_MAGIC, EXT4_EXT_MAX_DEPTH, EXT4_EXT_NODE_SIZE,
@@ -622,6 +623,251 @@ pub fn plan_repack_tree(
     })
 }
 
+/// A punch's tree with only the changed path copied (#718).
+pub struct PathCopiedTree {
+    /// The 60 bytes for the inode's `i_block`.
+    pub new_root: Vec<u8>,
+    /// The new nodes, each on a block `alloc` handed out, and what to write
+    /// into them. The tail checksum is the caller's.
+    pub block_writes: Vec<(u64, Vec<u8>)>,
+    /// The old nodes the new tree no longer reaches: every node on a
+    /// changed path. The caller frees them once the inode has switched.
+    pub retired_nodes: Vec<u64>,
+    /// Blocks `alloc` handed out, one per entry of `block_writes`.
+    pub allocated_blocks: Vec<u64>,
+}
+
+/// A node a punch rewrote, before it has a block.
+enum RewrittenNode {
+    Leaf(Vec<Extent>),
+    Index(u16, Vec<(u32, RewrittenChild)>),
+}
+
+enum RewrittenChild {
+    /// A subtree the punch does not touch keeps its block.
+    Kept(u64),
+    New(RewrittenNode),
+}
+
+/// What a punch made of one subtree. `None` from the walk means a leaf
+/// would hold more entries than fit, and the caller lays the tree out
+/// again instead.
+enum PunchedSubtree {
+    Unchanged,
+    Removed,
+    /// The subtree's new first logical block, and its new top node.
+    Changed(u32, RewrittenNode),
+}
+
+/// Rewrite the subtree under `node` for a punch of `[first, end)`. The
+/// index entries name each child's first logical block, so a child whose
+/// span misses the range is kept without being read.
+#[allow(clippy::too_many_arguments)]
+fn punch_subtree(
+    node: &[u8],
+    header: &ExtentHeader,
+    cap: usize,
+    dev: &dyn BlockDevice,
+    block_size: u32,
+    (first, end): (u64, u64),
+    survivors: &dyn Fn(&Extent) -> Option<Vec<Extent>>,
+    retired: &mut Vec<u64>,
+) -> Result<Option<PunchedSubtree>> {
+    if header.is_leaf() {
+        let entries = parse_leaf_entries(node, header)?;
+        let mut changed = false;
+        let mut kept = Vec::with_capacity(entries.len());
+        for e in &entries {
+            match survivors(e) {
+                Some(rest) => {
+                    changed = true;
+                    kept.extend(rest);
+                }
+                None => kept.push(*e),
+            }
+        }
+        return Ok(Some(if !changed {
+            PunchedSubtree::Unchanged
+        } else if kept.is_empty() {
+            PunchedSubtree::Removed
+        } else if kept.len() > cap {
+            return Ok(None);
+        } else {
+            PunchedSubtree::Changed(kept[0].logical_block, RewrittenNode::Leaf(kept))
+        }));
+    }
+    let indices = parse_index_entries(node, header)?;
+    let child_cap = node_max_entries(block_size as usize) as usize;
+    let mut changed = false;
+    let mut kept = Vec::with_capacity(indices.len());
+    for (i, idx) in indices.iter().enumerate() {
+        let span_end = indices
+            .get(i + 1)
+            .map_or(u64::MAX, |next| next.logical_block as u64);
+        if span_end <= first || idx.logical_block as u64 >= end {
+            kept.push((idx.logical_block, RewrittenChild::Kept(idx.leaf_block)));
+            continue;
+        }
+        let mut child = vec![0u8; block_size as usize];
+        let offset =
+            idx.leaf_block
+                .checked_mul(block_size as u64)
+                .ok_or(Error::CorruptExtentTree(
+                    "punch: child block offset overflow",
+                ))?;
+        dev.read_at(offset, &mut child)?;
+        let child_header = ExtentHeader::parse(&child)?;
+        if child_header.depth + 1 != header.depth {
+            return Err(Error::CorruptExtentTree("punch: child depth mismatch"));
+        }
+        let Some(punched) = punch_subtree(
+            &child,
+            &child_header,
+            child_cap,
+            dev,
+            block_size,
+            (first, end),
+            survivors,
+            retired,
+        )?
+        else {
+            return Ok(None);
+        };
+        match punched {
+            PunchedSubtree::Unchanged => {
+                kept.push((idx.logical_block, RewrittenChild::Kept(idx.leaf_block)));
+            }
+            PunchedSubtree::Removed => {
+                changed = true;
+                retired.push(idx.leaf_block);
+            }
+            PunchedSubtree::Changed(logical, node) => {
+                changed = true;
+                retired.push(idx.leaf_block);
+                kept.push((logical, RewrittenChild::New(node)));
+            }
+        }
+    }
+    Ok(Some(if !changed {
+        PunchedSubtree::Unchanged
+    } else if kept.is_empty() {
+        PunchedSubtree::Removed
+    } else {
+        PunchedSubtree::Changed(kept[0].0, RewrittenNode::Index(header.depth, kept))
+    }))
+}
+
+/// Give each new node below an index a block, children first, and return
+/// the index entries naming them.
+fn place_children(
+    generation: u32,
+    block_size: usize,
+    children: Vec<(u32, RewrittenChild)>,
+    alloc: &mut dyn FnMut() -> Result<u64>,
+    plan: &mut PathCopiedTree,
+) -> Result<Vec<(u32, u64)>> {
+    let mut out = Vec::with_capacity(children.len());
+    for (logical, child) in children {
+        let block = match child {
+            RewrittenChild::Kept(block) => block,
+            RewrittenChild::New(node) => place_node(generation, block_size, node, alloc, plan)?,
+        };
+        out.push((logical, block));
+    }
+    Ok(out)
+}
+
+fn place_node(
+    generation: u32,
+    block_size: usize,
+    node: RewrittenNode,
+    alloc: &mut dyn FnMut() -> Result<u64>,
+    plan: &mut PathCopiedTree,
+) -> Result<u64> {
+    let bytes = match node {
+        RewrittenNode::Leaf(extents) => build_full_leaf_block(generation, &extents, block_size),
+        RewrittenNode::Index(depth, children) => {
+            let indices = place_children(generation, block_size, children, alloc, plan)?;
+            build_full_index_block(generation, depth, &indices, block_size)
+        }
+    };
+    let block = alloc()?;
+    plan.allocated_blocks.push(block);
+    plan.block_writes.push((block, bytes));
+    Ok(block)
+}
+
+/// Plan a punch of `[first, end)` that copies only the nodes it changes
+/// (#718): every leaf whose extents it trims or removes, and every index
+/// above one, up to the inode. A subtree the range misses keeps its blocks,
+/// so a one-block punch needs as many new blocks as the tree is deep, not
+/// one for every node. The inode's root is the one node rewritten in place,
+/// which is what lets a volume without a journal switch from the old tree to
+/// the new one in a single write.
+///
+/// `survivors(e)` is `None` for an extent the punch leaves alone, and
+/// otherwise what is left of it: nothing, a head, a tail, or both.
+///
+/// Returns `None` when this does not apply and the caller lays the tree out
+/// again: a tree that lives wholly in the inode, which a punch rewrites
+/// without any block, and a leaf that would overflow because the punch split
+/// one of its extents in two.
+pub fn plan_punch_copy_path(
+    root: &[u8],
+    dev: &dyn BlockDevice,
+    block_size: u32,
+    range: (u64, u64),
+    survivors: &dyn Fn(&Extent) -> Option<Vec<Extent>>,
+    alloc: &mut dyn FnMut() -> Result<u64>,
+) -> Result<Option<PathCopiedTree>> {
+    let header = ExtentHeader::parse(root)?;
+    if header.is_leaf() {
+        return Ok(None);
+    }
+    if header.depth > EXT4_EXT_MAX_DEPTH {
+        return Err(Error::CorruptExtentTree(
+            "extent tree depth exceeds spec maximum",
+        ));
+    }
+    let mut plan = PathCopiedTree {
+        new_root: root[..60].to_vec(),
+        block_writes: Vec::new(),
+        retired_nodes: Vec::new(),
+        allocated_blocks: Vec::new(),
+    };
+    let Some(punched) = punch_subtree(
+        root,
+        &header,
+        4,
+        dev,
+        block_size,
+        range,
+        survivors,
+        &mut plan.retired_nodes,
+    )?
+    else {
+        return Ok(None);
+    };
+    match punched {
+        PunchedSubtree::Unchanged => {}
+        PunchedSubtree::Removed => plan.new_root = build_inline_leaf_root(header.generation, &[]),
+        PunchedSubtree::Changed(_, RewrittenNode::Index(depth, children)) => {
+            let indices = place_children(
+                header.generation,
+                block_size as usize,
+                children,
+                alloc,
+                &mut plan,
+            )?;
+            plan.new_root = build_inline_index_root(header.generation, depth, &indices);
+        }
+        PunchedSubtree::Changed(_, RewrittenNode::Leaf(_)) => {
+            unreachable!("an index root rewrites as an index")
+        }
+    }
+    Ok(Some(plan))
+}
+
 /// Reject any insert whose logical range overlaps an existing leaf entry.
 fn check_no_overlap(entries: &[Extent], new: &Extent) -> Result<()> {
     let n_start = new.logical_block as u64;
@@ -761,6 +1007,20 @@ pub fn plan_insert_extent_deep(
     reader: &dyn DeepReader,
     alloc: &mut dyn FnMut() -> Result<u64>,
 ) -> Result<DeepInsertPlan> {
+    plan_insert_extent_deep_with_copy_on_write(root_bytes, new, block_size, reader, alloc, false)
+        .map(|(plan, _)| plan)
+}
+
+/// Plan a deep insert, optionally replacing both halves of a split.
+/// The second result lists old nodes to free after their parent is durable.
+pub(crate) fn plan_insert_extent_deep_with_copy_on_write(
+    root_bytes: &[u8],
+    new: Extent,
+    block_size: u32,
+    reader: &dyn DeepReader,
+    alloc: &mut dyn FnMut() -> Result<u64>,
+    copy_on_write: bool,
+) -> Result<(DeepInsertPlan, Vec<u64>)> {
     if root_bytes.len() < 12 {
         return Err(Error::CorruptExtentTree("root buffer too small"));
     }
@@ -773,6 +1033,7 @@ pub fn plan_insert_extent_deep(
 
     let mut block_writes: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut allocated_blocks: Vec<u64> = Vec::new();
+    let mut retired_blocks = Vec::new();
 
     // ---- Leaf level ----
     let leaf_frame = path.pop().unwrap();
@@ -804,20 +1065,22 @@ pub fn plan_insert_extent_deep(
     // Initially set by the leaf-split branch below; replaced by the in-loop
     // split branch each time a non-root index node also overflows.
     let mut propagated: Option<PropagatedSplit>;
-    // `(child block, its new first key)`, while a parent still names the old
-    // one.
-    let mut correction: Option<(u64, u32)> = None;
+    // The old child block and the index entry that replaces it.
+    let mut correction: Option<(u64, (u32, u64))> = None;
 
     if (leaf_entries.len() as u16) <= leaf_cap {
         // Leaf fits — emit it.
         if is_root_leaf {
             // Root + leaf: rewrite the inline root and we're done.
             let new_root = build_inline_leaf_root(generation, &leaf_entries);
-            return Ok(DeepInsertPlan {
-                new_root,
-                block_writes,
-                allocated_blocks,
-            });
+            return Ok((
+                DeepInsertPlan {
+                    new_root,
+                    block_writes,
+                    allocated_blocks,
+                },
+                retired_blocks,
+            ));
         }
         let new_leaf = build_full_leaf_block(generation, &leaf_entries, bs);
         block_writes.push((leaf_frame.block, new_leaf));
@@ -825,15 +1088,18 @@ pub fn plan_insert_extent_deep(
         if first_key_before == Some(first_key) {
             // Every level above is unchanged, so the inline root bytes go
             // back verbatim.
-            return Ok(DeepInsertPlan {
-                new_root: root_bytes.to_vec(),
-                block_writes,
-                allocated_blocks,
-            });
+            return Ok((
+                DeepInsertPlan {
+                    new_root: root_bytes.to_vec(),
+                    block_writes,
+                    allocated_blocks,
+                },
+                retired_blocks,
+            ));
         }
         // The leaf's first key moved, so the keys naming it have to follow.
         propagated = None;
-        correction = Some((leaf_frame.block, first_key));
+        correction = Some((leaf_frame.block, (first_key, leaf_frame.block)));
     } else {
         // Leaf overflowed — split it 50/50.
         if is_root_leaf {
@@ -851,11 +1117,14 @@ pub fn plan_insert_extent_deep(
                 1,
                 &[(leaf_entries[0].logical_block, new_leaf_block)],
             );
-            return Ok(DeepInsertPlan {
-                new_root,
-                block_writes,
-                allocated_blocks,
-            });
+            return Ok((
+                DeepInsertPlan {
+                    new_root,
+                    block_writes,
+                    allocated_blocks,
+                },
+                retired_blocks,
+            ));
         }
         // Non-root leaf split.
         let mid = leaf_entries.len() / 2;
@@ -867,7 +1136,15 @@ pub fn plan_insert_extent_deep(
 
         let left_bytes = build_full_leaf_block(generation, &left_entries, bs);
         let right_bytes = build_full_leaf_block(generation, &right_entries, bs);
-        block_writes.push((leaf_frame.block, left_bytes));
+        let left_block = if copy_on_write {
+            let block = alloc()?;
+            allocated_blocks.push(block);
+            retired_blocks.push(leaf_frame.block);
+            block
+        } else {
+            leaf_frame.block
+        };
+        block_writes.push((left_block, left_bytes));
         block_writes.push((new_right_block, right_bytes));
 
         propagated = Some(PropagatedSplit {
@@ -875,8 +1152,8 @@ pub fn plan_insert_extent_deep(
             new_child: new_right_block,
         });
         let left_first = left_entries[0].logical_block;
-        if first_key_before != Some(left_first) {
-            correction = Some((leaf_frame.block, left_first));
+        if copy_on_write || first_key_before != Some(left_first) {
+            correction = Some((leaf_frame.block, (left_first, left_block)));
         }
     }
 
@@ -895,16 +1172,17 @@ pub fn plan_insert_extent_deep(
         // A child whose first key moved is named here; correct it, and pass
         // the correction on only while it is this node's own first key,
         // which is what the node above holds for it.
-        if let Some((child, key)) = correction.take() {
+        let previous_first = indices.first().map(|&(key, _)| key);
+        if let Some((child, replacement)) = correction.take() {
             let at = indices
                 .iter()
                 .position(|(_, block)| *block == child)
                 .ok_or(Error::CorruptExtentTree(
                     "the index entry naming a child this insert changed is missing",
                 ))?;
-            indices[at].0 = key;
-            if at == 0 && frame.block != 0 {
-                correction = Some((frame.block, key));
+            indices[at] = replacement;
+            if !copy_on_write && at == 0 && frame.block != 0 {
+                correction = Some((frame.block, (replacement.0, frame.block)));
             }
         }
 
@@ -922,14 +1200,34 @@ pub fn plan_insert_extent_deep(
         if (indices.len() as u16) <= cap {
             if is_root_here {
                 let new_root = build_inline_index_root(generation, header.depth, &indices);
-                return Ok(DeepInsertPlan {
-                    new_root,
-                    block_writes,
-                    allocated_blocks,
-                });
+                return Ok((
+                    DeepInsertPlan {
+                        new_root,
+                        block_writes,
+                        allocated_blocks,
+                    },
+                    retired_blocks,
+                ));
             }
             let bytes = build_full_index_block(generation, header.depth, &indices, bs);
-            block_writes.push((frame.block, bytes));
+            let first = indices[0].0;
+            if copy_on_write && previous_first != Some(first) {
+                // A changed first key also changes the entry above this
+                // node. Copy the node if a split already needs a single
+                // switch, so the two changes reach disk together.
+                let block = if retired_blocks.is_empty() {
+                    frame.block
+                } else {
+                    let block = alloc()?;
+                    allocated_blocks.push(block);
+                    retired_blocks.push(frame.block);
+                    block
+                };
+                block_writes.push((block, bytes));
+                correction = Some((frame.block, (first, block)));
+            } else {
+                block_writes.push((frame.block, bytes));
+            }
             if correction.is_some() {
                 // This node is written, but the key naming it above moved
                 // too, so the level above still has to be rewritten.
@@ -937,11 +1235,14 @@ pub fn plan_insert_extent_deep(
             }
             // No more propagation — every level above this is unchanged, so
             // the inline root bytes can be returned verbatim.
-            return Ok(DeepInsertPlan {
-                new_root: root_bytes.to_vec(),
-                block_writes,
-                allocated_blocks,
-            });
+            return Ok((
+                DeepInsertPlan {
+                    new_root: root_bytes.to_vec(),
+                    block_writes,
+                    allocated_blocks,
+                },
+                retired_blocks,
+            ));
         } else {
             // Index overflow.
             if is_root_here {
@@ -974,11 +1275,14 @@ pub fn plan_insert_extent_deep(
                     new_depth,
                     &[(left_first, left_block), (right_first, right_block)],
                 );
-                return Ok(DeepInsertPlan {
-                    new_root,
-                    block_writes,
-                    allocated_blocks,
-                });
+                return Ok((
+                    DeepInsertPlan {
+                        new_root,
+                        block_writes,
+                        allocated_blocks,
+                    },
+                    retired_blocks,
+                ));
             }
             // Non-root index split.
             let mid = indices.len() / 2;
@@ -989,7 +1293,16 @@ pub fn plan_insert_extent_deep(
             allocated_blocks.push(new_right_block);
             let left_bytes = build_full_index_block(generation, header.depth, &left_indices, bs);
             let right_bytes = build_full_index_block(generation, header.depth, &right_indices, bs);
-            block_writes.push((frame.block, left_bytes));
+            let left_block = if copy_on_write {
+                let block = alloc()?;
+                allocated_blocks.push(block);
+                retired_blocks.push(frame.block);
+                correction = Some((frame.block, (left_indices[0].0, block)));
+                block
+            } else {
+                frame.block
+            };
+            block_writes.push((left_block, left_bytes));
             block_writes.push((new_right_block, right_bytes));
             propagated = Some(PropagatedSplit {
                 new_logical: right_first,
