@@ -3577,6 +3577,7 @@ impl Filesystem {
                 punch_first..punch_last_excl,
                 &mut new_entries,
             )?;
+            new_entries = crate::extent_mut::merge_adjacent(new_entries);
         }
         let mut retired_blocks = 0;
         // A range that covers no extent leaves the tree as it is: laying it
@@ -7596,45 +7597,7 @@ impl Filesystem {
         // and the range it covers becomes initialized. They count as new
         // in Phase 2: a zero-filled block holds the data, so whatever the
         // preallocated block held never becomes readable.
-        let mut preallocated = false;
-        for lb in first_lb..last_lb_excl.min(u64::from(u32::MAX)) {
-            if let Some(e) = crate::extent::lookup_verified(
-                &map.root,
-                &StagedTreeNodes {
-                    fs: self,
-                    nodes: &map.tree_nodes,
-                },
-                self.sb.block_size(),
-                lb,
-                Some(&verify),
-            )? {
-                if e.uninitialized {
-                    preallocated = true;
-                    break;
-                }
-            }
-        }
-        if preallocated {
-            let (new_root, converted) = crate::extent_mut::plan_initialize_range(
-                &map.root,
-                first_lb as u32,
-                last_lb_excl.min(u64::from(u32::MAX)) as u32,
-            )
-            .map_err(|e| match e {
-                Error::CorruptExtentTree(msg)
-                    if msg.contains("multi-level") || msg.contains("LEAF_FULL") =>
-                {
-                    Error::Unsupported(
-                        "pwrite: writing into a preallocated range needs its extent split \
-                         in a tree deeper than the inode's inline root",
-                    )
-                }
-                e => e,
-            })?;
-            map.root = new_root;
-            map.newly_allocated
-                .extend(converted.into_iter().map(u64::from));
-        }
+        self.buffer_initialize_range(buf, ino, inode, first_lb..last_lb_excl, map)?;
 
         // Phase 1: walk affected logical blocks; allocate each contiguous
         // unmapped run as one physical extent and stage the bitmap/BGD
@@ -7735,84 +7698,7 @@ impl Filesystem {
                     uninitialized: false,
                 };
 
-                // Try the inline-root insert first; on overflow fall back
-                // to the depth-promoting deep insert. Both paths produce a
-                // new 60-byte root that we splice into `raw` at the end.
-                match crate::extent_mut::plan_insert_extent(&map.root, new_extent) {
-                    Ok(muts) => {
-                        for m in &muts {
-                            if let crate::extent_mut::ExtentMutation::WriteRoot { bytes } = m {
-                                map.root = bytes.clone();
-                            }
-                        }
-                    }
-                    Err(Error::CorruptExtentTree(msg))
-                        if msg.contains("LEAF_FULL_NEEDS_PROMOTION")
-                            || msg.contains("multi-level tree mutation") =>
-                    {
-                        // Two distinct failures both route to the deep path:
-                        // 1. Inline leaf root has 4 entries already
-                        //    (LEAF_FULL_NEEDS_PROMOTION) → promote to depth 1.
-                        // 2. Root has *already* been promoted on a prior
-                        //    insert in this same call → root is an index
-                        //    node, so the inline-leaf-only `plan_insert_extent`
-                        //    bails with "multi-level tree mutation". The
-                        //    deep planner descends correctly.
-                        // Allocate tree-meta blocks one at a time via the
-                        // same buffer-aware allocator. Each call stages a
-                        // bitmap + BGD update so subsequent allocations
-                        // see the just-claimed bits.
-                        let reader = StagedTreeNodes {
-                            fs: self,
-                            nodes: &map.tree_nodes,
-                        };
-                        let mut meta_blocks_alloc: u64 = 0;
-                        let inode_generation = inode.generation;
-                        let (deep_plan, retired) = {
-                            let mut alloc_closure = || -> Result<u64> {
-                                let p = self.plan_buffered_block_allocation(
-                                    buf,
-                                    1,
-                                    group_idx_of_inode,
-                                )?;
-                                self.buffer_mark_block_run_used(buf, p.first_block, 1)?;
-                                self.buffer_patch_bgd_counters(
-                                    buf,
-                                    p.bgd.group_idx as usize,
-                                    p.bgd.free_blocks_delta,
-                                    0,
-                                    0,
-                                )?;
-                                meta_blocks_alloc += 1;
-                                Ok(p.first_block)
-                            };
-                            crate::extent_mut::plan_insert_extent_deep_with_copy_on_write(
-                                &map.root,
-                                new_extent,
-                                self.sb.block_size(),
-                                &reader,
-                                &mut alloc_closure,
-                                self.journal.is_none(),
-                            )?
-                        };
-                        map.root = deep_plan.new_root;
-                        for (block, bytes) in deep_plan.block_writes {
-                            let mut bytes = bytes;
-                            self.stamp_extent_tail(ino, inode_generation, &mut bytes)?;
-                            // Staged, never written ahead of the commit: a
-                            // later sub-run's plan and every lookup read it
-                            // back through `tree_nodes` (#389).
-                            map.tree_nodes.insert(block, bytes.clone());
-                            buf.put(block, bytes);
-                        }
-                        for block in &retired {
-                            map.tree_nodes.remove(block);
-                        }
-                        map.allocated_blocks += meta_blocks_alloc;
-                        buf.retire_extent_nodes(retired);
-                    }
-                    Err(e) => return Err(e),
-                }
+                self.buffer_insert_extent(buf, ino, inode, new_extent, map)?;
 
                 // Mark these logical blocks as freshly-allocated so Phase 2
                 // writes use put() (zero-init) instead of get_mut()
@@ -7827,6 +7713,180 @@ impl Filesystem {
 
             lb = run_end;
         }
+        Ok(())
+    }
+
+    /// Mark `blocks` initialized wherever an uninitialized extent covers
+    /// them, and count them as new in `map`. One leaf is changed at a time;
+    /// one with no room for the split pieces is split as any insert splits it.
+    fn buffer_initialize_range(
+        &self,
+        buf: &mut BlockBuffer,
+        ino: u32,
+        inode: &Inode,
+        blocks: std::ops::Range<u64>,
+        map: &mut PwriteMap,
+    ) -> Result<()> {
+        let verify = crate::extent::ExtentVerifyCtx {
+            csum: &self.csum,
+            ino,
+            generation: inode.generation,
+        };
+        let bs = self.sb.block_size();
+        let end = blocks.end.min(u64::from(u32::MAX));
+        let mut at = blocks.start;
+        while at < end {
+            let reader = StagedTreeNodes {
+                fs: self,
+                nodes: &map.tree_nodes,
+            };
+            let found = crate::extent::lookup_verified(&map.root, &reader, bs, at, Some(&verify))?;
+            let Some(e) = found else {
+                at += 1;
+                continue;
+            };
+            let first = u64::from(e.logical_block);
+            let next = first + u64::from(e.length);
+            if !e.uninitialized {
+                at = next;
+                continue;
+            }
+            let (leaf_block, leaf) =
+                crate::extent_mut::leaf_holding(&map.root, at as u32, bs, &reader)?;
+            match crate::extent_mut::plan_initialize_range(&leaf, at as u32, end as u32) {
+                Ok((bytes, converted)) => {
+                    self.buffer_put_leaf(buf, ino, inode, leaf_block, bytes, map)?;
+                    map.newly_allocated
+                        .extend(converted.into_iter().map(u64::from));
+                }
+                Err(Error::CorruptExtentTree(msg)) if msg.contains("LEAF_FULL") => {
+                    let stop = next.min(end);
+                    let mut pieces = [(first, at, true), (at, stop, false), (stop, next, true)]
+                        .into_iter()
+                        .filter(|(from, to, _)| from < to)
+                        .map(|(from, to, uninitialized)| crate::extent::Extent {
+                            logical_block: from as u32,
+                            length: (to - from) as u16,
+                            physical_block: e.physical_block + (from - first),
+                            uninitialized,
+                        });
+                    if let Some(head) = pieces.next() {
+                        let bytes = crate::extent_mut::shorten_extent(&leaf, head)?;
+                        self.buffer_put_leaf(buf, ino, inode, leaf_block, bytes, map)?;
+                    }
+                    for piece in pieces {
+                        self.buffer_insert_extent(buf, ino, inode, piece, map)?;
+                    }
+                    map.newly_allocated.extend(at..stop);
+                }
+                Err(e) => return Err(e),
+            }
+            at = next;
+        }
+        Ok(())
+    }
+
+    /// Stage a changed leaf of `map`'s tree; block 0 is the inline root.
+    fn buffer_put_leaf(
+        &self,
+        buf: &mut BlockBuffer,
+        ino: u32,
+        inode: &Inode,
+        block: u64,
+        mut bytes: Vec<u8>,
+        map: &mut PwriteMap,
+    ) -> Result<()> {
+        if block == 0 {
+            map.root = bytes;
+            return Ok(());
+        }
+        self.stamp_extent_tail(ino, inode.generation, &mut bytes)?;
+        map.tree_nodes.insert(block, bytes.clone());
+        buf.put(block, bytes);
+        Ok(())
+    }
+
+    /// Add an extent to `map`'s tree, allocating the tree blocks it needs.
+    fn buffer_insert_extent(
+        &self,
+        buf: &mut BlockBuffer,
+        ino: u32,
+        inode: &Inode,
+        new_extent: crate::extent::Extent,
+        map: &mut PwriteMap,
+    ) -> Result<()> {
+        let group = (ino - 1) / self.sb.inodes_per_group;
+        // Try the inline-root insert first; on overflow fall back
+        // to the depth-promoting deep insert. Both paths produce a
+        // new 60-byte root that we splice into `raw` at the end.
+        match crate::extent_mut::plan_insert_extent(&map.root, new_extent) {
+            Ok(muts) => {
+                for m in &muts {
+                    if let crate::extent_mut::ExtentMutation::WriteRoot { bytes } = m {
+                        map.root = bytes.clone();
+                    }
+                }
+            }
+            Err(Error::CorruptExtentTree(msg))
+                if msg.contains("LEAF_FULL_NEEDS_PROMOTION")
+                    || msg.contains("multi-level tree mutation") =>
+            {
+                // Two distinct failures both route to the deep path:
+                // 1. Inline leaf root has 4 entries already
+                //    (LEAF_FULL_NEEDS_PROMOTION) → promote to depth 1.
+                // 2. Root has *already* been promoted on a prior
+                //    insert in this same call → root is an index
+                //    node, so the inline-leaf-only `plan_insert_extent`
+                //    bails with "multi-level tree mutation". The
+                //    deep planner descends correctly.
+                // Allocate tree-meta blocks one at a time via the
+                // same buffer-aware allocator. Each call stages a
+                // bitmap + BGD update so subsequent allocations
+                // see the just-claimed bits.
+                let reader = StagedTreeNodes {
+                    fs: self,
+                    nodes: &map.tree_nodes,
+                };
+                let mut meta_blocks_alloc: u64 = 0;
+                let (deep_plan, retired) = {
+                    let mut alloc_closure = || -> Result<u64> {
+                        let p = self.plan_buffered_block_allocation(buf, 1, group)?;
+                        self.buffer_mark_block_run_used(buf, p.first_block, 1)?;
+                        self.buffer_patch_bgd_counters(
+                            buf,
+                            p.bgd.group_idx as usize,
+                            p.bgd.free_blocks_delta,
+                            0,
+                            0,
+                        )?;
+                        meta_blocks_alloc += 1;
+                        Ok(p.first_block)
+                    };
+                    crate::extent_mut::plan_insert_extent_deep_with_copy_on_write(
+                        &map.root,
+                        new_extent,
+                        self.sb.block_size(),
+                        &reader,
+                        &mut alloc_closure,
+                        self.journal.is_none(),
+                    )?
+                };
+                map.root = deep_plan.new_root;
+                for (block, bytes) in deep_plan.block_writes {
+                    // Staged, never written ahead of the commit: a
+                    // later sub-run's plan and every lookup read it
+                    // back through `tree_nodes` (#389).
+                    self.buffer_put_leaf(buf, ino, inode, block, bytes, map)?;
+                }
+                for block in &retired {
+                    map.tree_nodes.remove(block);
+                }
+                map.allocated_blocks += meta_blocks_alloc;
+                buf.retire_extent_nodes(retired);
+            }
+            Err(e) => return Err(e),
+        }
+
         Ok(())
     }
 

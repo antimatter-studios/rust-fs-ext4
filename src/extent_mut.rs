@@ -150,7 +150,7 @@ fn max_extent_len(uninitialized: bool) -> u32 {
 /// The length cap is not optional (#387): an initialized extent longer than
 /// 32768 blocks encodes as an uninitialized one of `len - 32768`, and two
 /// uninitialized ones past 32767 overflow `ee_len`.
-fn are_contiguous(a: &Extent, b: &Extent) -> bool {
+pub(crate) fn are_contiguous(a: &Extent, b: &Extent) -> bool {
     if a.uninitialized != b.uninitialized {
         return false;
     }
@@ -1398,19 +1398,56 @@ pub fn plan_free_extent(root: &[u8], idx: usize) -> Result<Vec<ExtentMutation>> 
     ])
 }
 
-/// Plan marking logical blocks `[first, end)` initialized in an inline-root
-/// leaf, wherever an uninitialized extent covers them.
+/// Join every extent of a sorted list that continues the one before it.
+pub(crate) fn merge_adjacent(entries: Vec<Extent>) -> Vec<Extent> {
+    let mut merged: Vec<Extent> = Vec::with_capacity(entries.len());
+    for e in entries {
+        match merged.last_mut() {
+            Some(prev) if are_contiguous(prev, &e) => prev.length += e.length,
+            _ => merged.push(e),
+        }
+    }
+    merged
+}
+
+/// The leaf that covers `logical`, and its block: 0 for the inline root.
+pub(crate) fn leaf_holding(
+    root: &[u8],
+    logical: u32,
+    block_size: u32,
+    reader: &dyn DeepReader,
+) -> Result<(u64, Vec<u8>)> {
+    descend_to_leaf(root, logical, block_size, reader)?
+        .pop()
+        .map(|leaf| (leaf.block, leaf.bytes))
+        .ok_or(Error::CorruptExtentTree("extent tree has no leaf"))
+}
+
+/// `leaf` with the extent that starts where `first` does cut down to it.
+pub(crate) fn shorten_extent(leaf: &[u8], first: Extent) -> Result<Vec<u8>> {
+    let (header, mut entries) = read_leaf_entries(leaf)?;
+    let entry = entries
+        .iter_mut()
+        .find(|e| e.logical_block == first.logical_block)
+        .ok_or(Error::CorruptExtentTree("no extent to shorten"))?;
+    *entry = first;
+    Ok(build_root(&header, &entries, leaf.len()))
+}
+
+/// Plan marking logical blocks `[first, end)` initialized in one leaf, the
+/// inline root or a leaf block, wherever an uninitialized extent covers them.
 ///
 /// Each uninitialized extent the range touches is split into at most three:
 /// an uninitialized head, the initialized middle and an uninitialized tail.
 /// A piece contiguous with its neighbour in the same state is merged back.
-/// Returns the new root and the logical blocks that changed state. Those
+/// The leaf's first logical block stays the same, so no index key moves.
+/// Returns the new leaf and the logical blocks that changed state. Those
 /// blocks read as zeros until now, and their physical contents are whatever
 /// was there, so the caller has to write every byte of them.
 ///
 /// Errors:
-/// - `multi-level tree mutation not yet supported` on a root that isn't a leaf;
-/// - `LEAF_FULL_NEEDS_PROMOTION` if the pieces don't fit in the root.
+/// - `multi-level tree mutation not yet supported` on a node that isn't a leaf;
+/// - `LEAF_FULL_NEEDS_PROMOTION` if the pieces don't fit in the leaf.
 pub fn plan_initialize_range(root: &[u8], first: u32, end: u32) -> Result<(Vec<u8>, Vec<u32>)> {
     let (header, entries) = read_leaf_entries(root)?;
     let mut out: Vec<Extent> = Vec::with_capacity(entries.len() + 2);
@@ -1439,14 +1476,9 @@ pub fn plan_initialize_range(root: &[u8], first: u32, end: u32) -> Result<(Vec<u
         }
         converted.extend(lo..hi);
     }
-    let mut merged: Vec<Extent> = Vec::with_capacity(out.len());
-    for e in out {
-        match merged.last_mut() {
-            Some(prev) if are_contiguous(prev, &e) => prev.length += e.length,
-            _ => merged.push(e),
-        }
-    }
-    if merged.len() as u16 > header.max {
+    let merged = merge_adjacent(out);
+    let room = (root.len() / EXT4_EXT_NODE_SIZE).saturating_sub(1);
+    if merged.len() > room.min(usize::from(header.max)) {
         return Err(Error::CorruptExtentTree(
             "LEAF_FULL_NEEDS_PROMOTION: initializing part of an extent exceeds root capacity",
         ));

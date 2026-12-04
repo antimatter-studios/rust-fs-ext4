@@ -502,7 +502,10 @@ fn a_directory_that_cannot_grow_or_be_read_is_refused_whole() {
 
 /// An ext4 volume with a journal in inode 8, as `mke2fs -j` lays one out.
 fn journaled() -> Arc<Image> {
-    let dev = volume();
+    with_journal(volume())
+}
+
+fn with_journal(dev: Arc<Image>) -> Arc<Image> {
     let fs = mount(&dev);
     let blocks = 1024u64;
     let ino = fs.apply_create("/j", 0o600).unwrap();
@@ -681,5 +684,102 @@ fn a_recovery_cut_short_without_a_journal_is_finished_by_the_next_mount() {
                 }
             },
         );
+    }
+}
+
+/// A file's whole contents, and its extents and tree nodes counted.
+fn contents(fs: &Filesystem, ino: u32, len: u64) -> (Vec<u8>, usize, usize) {
+    let (inode, _) = fs.read_inode_verified(ino).unwrap();
+    let runs = fs.extent_tree_runs(ino, &inode).unwrap();
+    let held: u64 = runs.iter().map(|run| run.1).sum();
+    assert_eq!(inode.blocks, held * BS / 512, "i_blocks");
+    let (extents, nodes) =
+        crate::extent::collect_all_with_nodes(&inode.block, fs.dev.as_ref(), BS as u32).unwrap();
+    for pair in extents.windows(2) {
+        let end = pair[0].logical_block + u32::from(pair[0].length);
+        assert!(end <= pair[1].logical_block, "extents in order: {pair:?}");
+    }
+    let mut out = vec![0; len as usize];
+    fs.read_ino(ino, 0, &mut out).unwrap();
+    (out, extents.len(), nodes.len())
+}
+
+#[test]
+fn a_zero_range_joins_the_pieces_that_touch() {
+    for make in [volume as fn() -> Arc<Image>, journaled] {
+        let dev = make();
+        let fs = mount(&dev);
+        // Written blocks, then the same blocks as holes.
+        for (name, written) in [("/data", 1u8), ("/holes", 0)] {
+            let ino = fs.apply_create(name, 0o644).unwrap();
+            if written == 1 {
+                fs.apply_pwrite(name, 0, &[1; 100 * BS as usize]).unwrap();
+            }
+            for block in 0..60 {
+                fs.apply_fallocate_zero_range(ino, block * BS, BS).unwrap();
+            }
+            let (_, extents, nodes) = contents(&fs, ino, 0);
+            assert_eq!(nodes, 0, "{name}: {extents} extents");
+            assert!(extents <= 2, "{name}: {extents} extents");
+            fs.apply_pwrite(name, 0, &[2; 4 * BS as usize]).unwrap();
+            let (out, ..) = contents(&fs, ino, 60 * BS);
+            assert!(out[..4 * BS as usize].iter().all(|b| *b == 2), "{name}");
+            assert!(out[4 * BS as usize..].iter().all(|b| *b == 0), "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_zeroed_part_of_a_fragmented_file_can_be_written() {
+    for journal in [false, true] {
+        // As many pieces as fit the inode, a leaf, and more than one leaf.
+        for pieces in [1u64, 3, 4, 6, 40, 339, 340, 700] {
+            let mut dev = formatted(32 << 20, 32 << 20);
+            if journal {
+                dev = with_journal(dev);
+            }
+            let fs = mount(&dev);
+            let ino = fs.apply_create("/f", 0o644).unwrap();
+            let piece = if pieces < 10 { 20 } else { 3 };
+            for at in 0..pieces {
+                let data = vec![1; (piece * BS) as usize];
+                fs.apply_pwrite("/f", at * (piece + 1) * BS, &data).unwrap();
+            }
+            let len = pieces * (piece + 1) * BS;
+            let (mut want, extents, _) = contents(&fs, ino, len);
+            assert_eq!(extents as u64, pieces);
+            let check = |want: &[u8], what: &str| {
+                let (out, ..) = contents(&mount(&dev), ino, want.len() as u64);
+                let wrong = want.iter().zip(&out).position(|(a, b)| a != b);
+                assert_eq!(wrong, None, "{pieces} pieces: {what}");
+            };
+            // A block in the middle of a zeroed piece, part of it written.
+            for at in [0, pieces / 2, pieces - 1] {
+                let from = (at * (piece + 1) * BS) as usize;
+                let zeroed = from..from + (piece * BS) as usize;
+                fs.apply_fallocate_zero_range(ino, from as u64, piece * BS)
+                    .unwrap();
+                want[zeroed].fill(0);
+                let middle = from + BS as usize + 100;
+                fs.apply_pwrite("/f", middle as u64, &[7; 200]).unwrap();
+                want[middle..middle + 200].fill(7);
+                check(&want, "middle of a zeroed piece");
+            }
+            // The whole file, holes filled, then written block by block from
+            // the last, and once more over all of it.
+            fs.apply_fallocate_zero_range(ino, 0, len).unwrap();
+            want.fill(0);
+            check(&want, "zeroed whole");
+            for block in (0..len / BS).rev().step_by(2) {
+                let data = vec![(block % 250) as u8 + 1; BS as usize];
+                fs.apply_pwrite("/f", block * BS, &data).unwrap();
+                want[(block * BS) as usize..][..BS as usize].copy_from_slice(&data);
+            }
+            check(&want, "every other block written");
+            want.fill(9);
+            fs.apply_pwrite("/f", 0, &want).unwrap();
+            check(&want, "written whole");
+            fs.apply_unlink("/f").unwrap();
+        }
     }
 }
