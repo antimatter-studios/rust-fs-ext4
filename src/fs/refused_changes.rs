@@ -8,41 +8,13 @@ use crate::features::FsFlavor;
 
 const BS: u64 = 4096;
 
-pub(super) struct Image(Mutex<Vec<u8>>);
-
-impl Image {
-    pub(super) fn bytes(&self) -> Vec<u8> {
-        self.0.lock().unwrap().clone()
-    }
-}
-
-impl BlockDevice for Image {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let bytes = self.0.lock().unwrap();
-        let at = offset as usize;
-        buf.copy_from_slice(bytes.get(at..at + buf.len()).ok_or(Error::OutOfBounds)?);
-        Ok(())
-    }
-    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
-        let mut bytes = self.0.lock().unwrap();
-        let at = offset as usize;
-        bytes
-            .get_mut(at..at + buf.len())
-            .ok_or(Error::OutOfBounds)?
-            .copy_from_slice(buf);
-        Ok(())
-    }
-    fn size_bytes(&self) -> u64 {
-        self.0.lock().unwrap().len() as u64
-    }
-    fn is_writable(&self) -> bool {
-        true
-    }
-}
+// The volumes are scratch images on disk; a before and after is a snapshot
+// on disk, compared 1 MiB at a time.
+use crate::test_image::ImageDev as Image;
 
 /// An ext4 volume of `volume` bytes on a device of `device` bytes.
 fn formatted(volume: u64, device: u64) -> Arc<Image> {
-    let dev = Arc::new(Image(Mutex::new(vec![0; device as usize])));
+    let dev = Image::new("refused-changes", device);
     crate::mkfs::format_filesystem_with_flavor(
         dev.as_ref(),
         None,
@@ -74,12 +46,11 @@ fn on_both(test: fn(Make)) {
 
 /// `change` is refused, and the image afterwards is the image before.
 fn refused<T>(dev: &Arc<Image>, what: &str, change: impl FnOnce(&Filesystem) -> Result<T>) {
-    let before = dev.bytes();
+    let before = dev.snapshot();
     let fs = mount(dev);
     let answer = change(&fs);
     drop(fs);
-    let after = dev.bytes();
-    let changed = before.iter().zip(&after).position(|(a, b)| a != b);
+    let changed = before.first_difference(dev);
     assert!(
         answer.is_err() && changed.is_none(),
         "{what}: refused: {}; first changed byte: {changed:?}",
@@ -702,7 +673,7 @@ fn cut_after_each_write(
     mut after: impl FnMut(usize, &Arc<Image>),
 ) {
     for left in 0.. {
-        let image = Arc::new(Image(Mutex::new(dev.bytes())));
+        let image = dev.snapshot();
         let cut = Arc::new(Cut {
             image: image.clone(),
             left: left.into(),
@@ -724,7 +695,7 @@ fn a_recovery_cut_short_without_a_journal_is_finished_by_the_next_mount() {
         {
             let (bitmap, first) = {
                 let fs = Filesystem::mount(Arc::new(Cut {
-                    image: Arc::new(Image(Mutex::new(dev.bytes()))),
+                    image: dev.snapshot(),
                     left: usize::MAX.into(),
                 }))
                 .unwrap();
@@ -912,14 +883,14 @@ fn a_zero_range_longer_than_the_free_space_reads_no_block_bitmap() {
     let dev = formatted(192 << 20, 192 << 20);
     let ino = mount(&dev).apply_create("/f", 0o644).unwrap();
     let reads = Arc::new(Reads(dev.clone(), Mutex::default()));
-    let before = dev.bytes();
+    let before = dev.snapshot();
     let fs = Filesystem::mount(reads.clone()).unwrap();
     let answer = fs.apply_fallocate_zero_range(ino, 0, 1 << 40);
     assert!(matches!(answer, Err(Error::NoSpaceLeftOnDevice)));
     let bitmap = fs.groups[0].block_bitmap * BS;
     assert!(!reads.1.lock().unwrap().contains(&bitmap));
     drop(fs);
-    assert!(dev.bytes() == before);
+    assert!(dev.same_as(&before));
     let fs = mount(&dev);
     // Free space is counted as it is now, not as it was at the mount.
     fs.apply_fallocate_zero_range(ino, 0, 20_000 * BS).unwrap();
@@ -1021,7 +992,7 @@ fn no_room_for_a_tree_block_is_no_space() {
 fn a_preallocation_too_long_for_one_extent_is_refused_before_any_work() {
     let dev = volume();
     let ino = mount(&dev).apply_create("/f", 0o644).unwrap();
-    let before = dev.bytes();
+    let before = dev.snapshot();
     let reads = Arc::new(Reads(dev.clone(), Mutex::default()));
     let fs = Filesystem::mount(reads.clone()).unwrap();
     reads.1.lock().unwrap().clear();
@@ -1034,15 +1005,21 @@ fn a_preallocation_too_long_for_one_extent_is_refused_before_any_work() {
     let read = reads.1.lock().unwrap().clone();
     assert!(read.len() <= 2, "{} reads: {read:?}", read.len());
     drop(fs);
-    assert!(dev.bytes() == before);
+    assert!(dev.same_as(&before));
 }
 
 /// A system block holding a copy of `/f`'s one leaf, its checksum good, and
 /// `/f`'s root pointing at the copy. `/f`'s first block is zeroed first.
 fn leaf_on_a_system_block(dev: &Arc<Image>) -> (u32, u64) {
-    let (ino, node) = deep_file(dev);
+    let (ino, _) = deep_file(dev);
     mount(dev).apply_fallocate_zero_range(ino, 0, BS).unwrap();
     let fs = mount(dev);
+    let (inode, _) = fs.read_inode_verified(ino).unwrap();
+    let (_, nodes) =
+        crate::extent::collect_all_with_nodes(&inode.block, fs.dev.as_ref(), BS as u32).unwrap();
+    let [node] = nodes.as_slice() else {
+        panic!("expected one leaf after zeroing, got {nodes:?}");
+    };
     let system = match &fs.journal {
         Some(journal) => *journal.lock().unwrap().blocks().last().unwrap(),
         None => {
