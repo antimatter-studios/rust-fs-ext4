@@ -299,9 +299,8 @@ vars:
   # `ls --recursive` shares with every driver (rust-fs-core#406).
   # v0.5.1 has the three API layers (`layers` feature, rust-fs-core#454).
   FS_CORE_REF: v0.5.1
-  # The sibling supplies the shared scripts from rust-fs-core #557, where a
-  # passing tier warns up to 10% over budget and fails above that.
-  FS_CORE_SCRIPTS_REF: e033ec9ced4089707fbba0c38d8b19d2d8ae43f0
+  # Core #524 supplies the shared prove runner and includes #557's budget tolerance.
+  FS_CORE_SCRIPTS_REF: e878ed74774e44559f93dbf0e29bd9ae2bea2fed
   LINUX_HARNESS_URL: https://github.com/antimatter-studios/fs-linux-test-harness.git
   # v0.3.0 is the release with `vm.sh session`, which the test runner runs
   # cargo through so a run ends however its command ends; v0.2.0 answers it
@@ -363,6 +362,34 @@ lifecycle:
 
 
 tasks:
+  prove:
+    desc: Run the Linux CI checks in order and report every result with its log
+    cmds:
+      - |
+        if [ "$(bash ../rust-fs-core/scripts/prove.sh --version 2>/dev/null)" != "rust-fs-core-prove 1" ]; then
+          echo "prove needs the shared scripts from core #524. Run chore siblings." >&2
+          exit 1
+        fi
+      - >-
+        bash ../rust-fs-core/scripts/prove.sh
+        --not-covered "cli (Linux x86_64 release tarball)"
+        check:ci-plan check:prove test:prove check:provenance lint:rules fmt clippy test:unit
+        tools fixtures check:native test:oracle test:kernel-read test:kernel-saves
+        test:lwext4 test:suite test:scripts cli:install test:staged-cli cli:package
+        test:images test:vm tools:wasm test:wasm check:semver check:msrv
+
+  check:ci-plan:
+    desc: Check the CI profile planner and verdict
+    cmds: ['bash scripts/test-ci-plan.sh']
+
+  check:prove:
+    desc: Check that prove covers the Linux workflow
+    cmds: ['bash tests/prove/test-prove-covers-ci.sh']
+
+  test:prove:
+    desc: Check prove's verdicts and its output-budget failure
+    cmds: ['bash tests/prove/test-prove-results.sh']
+
   siblings:
     desc: Check out the sibling repos this crate builds and tests against, at their pinned refs
     # init + fetch-by-ref rather than clone: a ref here may be a bare
@@ -587,6 +614,12 @@ tasks:
       - 'bash ../rust-fs-core/scripts/test-floor.sh oracle 140'
 
   test:kernel:
+    desc: Run both kernel oracle tiers
+    cmds:
+      - task: test:kernel-read
+      - task: test:kernel-saves
+
+  test:kernel-read:
     desc: 'The driver writes, THE KERNEL reads back: our images loop-mounted by Linux in the guest'
     # The gap e2fsprogs cannot close: a volume it calls clean can still be
     # one Linux mounts differently. These tests write with the Rust API
@@ -624,7 +657,6 @@ tasks:
       # kernel.log, split by suite: 33 tests in about 317 lines / 31,900 bytes, and
       # 55 in about 530 / 51,300. Each budget is about 15% above its part.
       - 'FS_EXT4_TEST_SKIP_DISK_WAIT=1 ../rust-fs-core/scripts/tier.sh test:kernel kernel 365 36700 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh kernel) --show-output'
-      - '../rust-fs-core/scripts/tier.sh "test:kernel (saves in the guest)" kernel-saves 610 59000 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh kernel-saves) --show-output'
       # 27 executed in the merge queue on 2026-10-17 (run 38991557768);
       # cli_ls_recursive_kernel.rs adds one, cli_rm_kernel.rs two,
       # cli_mv_kernel.rs two, cli_ln_kernel.rs two, cli_mkdir_kernel.rs
@@ -642,6 +674,11 @@ tasks:
       # cli_import_tree_kernel.rs adds two recursive import cases (#550).
       # cli_import_preserve_kernel.rs adds two --preserve=times,links cases (#526).
       - 'bash ../rust-fs-core/scripts/test-floor.sh kernel 31'
+
+  test:kernel-saves:
+    desc: Run the kernel oracle tests that save inside the guest
+    cmds:
+      - '../rust-fs-core/scripts/tier.sh "test:kernel (saves in the guest)" kernel-saves 610 59000 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh kernel-saves) --show-output'
       - 'bash ../rust-fs-core/scripts/test-floor.sh kernel-saves 52'
 
   test:lwext4:
@@ -786,11 +823,28 @@ tasks:
     # tests/scripts/test-suite-remainder.sh fails if a suite is in no tier.
     cmds:
       - task: test:unit
-      - scripts/tools.sh --check
-      - test-disks/build-fixtures.sh --check
+      - task: check:native
       - task: test:oracle
       - task: test:kernel
       - task: test:lwext4
+      - task: test:suite
+      - task: test:scripts
+      # The command-line tools, built and staged from this checkout, then
+      # tested as installed. The staged directory goes first on PATH.
+      - task: cli:install
+      - task: test:staged-cli
+      # THE LAST LINE: one number across the tiers, and where the detail is.
+      - scripts/test-verdict.sh unit oracle kernel lwext4 suite cli
+
+  check:native:
+    desc: Check for the native suite's tools and fixtures
+    cmds:
+      - scripts/tools.sh --check
+      - test-disks/build-fixtures.sh --check
+
+  test:suite:
+    desc: Run the remaining native suites in the test-opt profile
+    cmds:
       - 'FS_EXT4_TEST_SKIP_DISK_WAIT=1 ../rust-fs-core/scripts/tier.sh "test:native (the rest of the suite, release)" suite 1680 130000 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh rest)'
       # cli_export_kernel.rs adds two cases to the whole-suite floor.
       # cli_import_kernel.rs adds three more cases.
@@ -804,14 +858,6 @@ tasks:
       # 1,466 lines / 113,606 bytes. The floor is about 95% of that, the budget
       # about 14% above it.
       - 'bash ../rust-fs-core/scripts/test-floor.sh suite 1340'
-      - task: test:scripts
-      # The command-line tools, built and staged from this checkout, then
-      # tested as installed. A separate invocation because test:cli reads
-      # PATH, and the staged directory has to come first on it.
-      - task: cli:install
-      - 'PATH="$(scripts/cli-install.sh --print-bin-dir):$PATH" "{{.CHORE_EXE}}" test:cli'
-      # THE LAST LINE: one number across the tiers, and where the detail is.
-      - scripts/test-verdict.sh unit oracle kernel lwext4 suite cli
 
   cli:install:
     desc: 'Build the command-line tools (release, --features cli) and stage them as an install prefix: tmp/cli/bin under every name, tmp/cli/share the man pages and completions'
@@ -819,6 +865,24 @@ tasks:
     # each dotted name a relative symlink to it. It prints the PATH line;
     # `test:cli` tests whatever PATH finds, so that directory goes first.
     cmds: ['scripts/cli-install.sh']
+
+  test:staged-cli:
+    desc: Test the command-line tools from this checkout's staged prefix
+    cmds:
+      - 'PATH="$(scripts/cli-install.sh --print-bin-dir):$PATH" "{{.CHORE_EXE}}" test:cli'
+
+  cli:package:
+    desc: Check the release archive's install layout
+    cmds:
+      - |
+        set -euo pipefail
+        version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+        label="$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"
+        mkdir -p tmp/package
+        build_dir="$(cd "${CARGO_TARGET_DIR:-target}/release" && pwd)"
+        cd tmp/package
+        tarball="$(bash ../../../rust-fs-core/scripts/package-cli.sh "$version" "$label" "$build_dir" | tail -n 1)"
+        tar -tzvf "$tarball"
 
   test:cli:
     desc: 'The command-line tools AS INSTALLED, found on PATH: doctor first, then every tests/cli/test-*.sh'
@@ -953,21 +1017,14 @@ tasks:
       - '../rust-fs-core/scripts/tier.sh check:semver semver 40 4000 -- bash ../rust-fs-core/scripts/semver-check.sh'
 
   lint:
-    desc: Formatting and clippy, exactly as CI runs them
-    # `--locked` is not decoration. It makes the build fail rather than
-    # silently update Cargo.lock, which is what keeps a local gate and
-    # CI checking the same dependency versions — and it is what the
-    # release process relies on.
-    #
-    # This exists so the CI gate can be reproduced locally. If the two
-    # ever differ, this is the copy that is wrong.
-    #
-    # `--all` is what reaches the local path dependencies: without it
-    # `tests/support` -- the crate every test reaches its oracles
-    # through -- is never checked (#367). Clippy has no such flag: it
-    # lints workspace members only, so `tests/support` is a member and
-    # `--workspace` selects it (#410). `tests/ci_profile.rs` holds both
-    # lines to it.
+    desc: Repository rules, formatting and clippy, exactly as CI runs them
+    cmds:
+      - task: lint:rules
+      - task: fmt
+      - task: clippy
+
+  lint:rules:
+    desc: Check repository rules and source provenance
     cmds:
       - bash ../rust-fs-core/scripts/agents-core-check.sh
       - bash ../rust-fs-core/scripts/changelog-check.sh
@@ -978,7 +1035,16 @@ tasks:
       - bash ../rust-fs-core/scripts/ci-gate.sh
       - scripts/check-provenance.sh
       - bash tests/scripts/test-no-whole-image-reads.sh
-      - cargo fmt --all --check
+
+  fmt:
+    desc: Check formatting across all local crates
+    # --all reaches the local path dependency tests/support.
+    cmds: ['cargo fmt --all --check']
+
+  clippy:
+    desc: Lint all workspace targets with warnings denied
+    # --locked keeps Cargo.lock as used in CI. --workspace lints tests/support too.
+    cmds:
       # `--features cli`: the command-line tools' target requires it, and
       # clippy silently leaves out a target whose features are off.
       - cargo clippy --locked --workspace --all-targets --features cli -- -D warnings
