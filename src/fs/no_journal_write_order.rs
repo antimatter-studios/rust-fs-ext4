@@ -103,40 +103,58 @@ fn verify_errors(image: Vec<u8>) -> Vec<String> {
     }
 }
 
-/// Write one block at each of `before` in turn into a new `/f`, then cut
-/// the `pwrite` of one more block at `hole` after each of its writes.
-/// Returns what went wrong at every cut, and how many writes it issued.
-fn cut_every_write(before: &[u64], hole: u64, depth_after: u16) -> (Vec<String>, usize) {
+/// A formatted volume without a journal on a recording device, mounted.
+fn volume() -> (Arc<RecordingDev>, Filesystem) {
     let dev = formatted(FsFlavor::Ext4, true);
     let mut image = vec![0; dev.size_bytes() as usize];
     dev.read_at(0, &mut image).unwrap();
     let dev = RecordingDev::new(image);
     let fs = Filesystem::mount(dev.clone()).unwrap();
     assert!(fs.journal.is_none(), "the volume has no journal");
-    let ino = fs.apply_create("/f", 0o644).unwrap();
-    for &i in before {
-        fs.apply_pwrite_ino(ino, i * BLOCK, &block_bytes(i))
-            .unwrap();
-    }
-    let depth = |fs: &Filesystem| {
-        let (_, raw) = fs.read_inode_verified(ino).unwrap();
-        u16::from_le_bytes([raw[0x28 + 6], raw[0x28 + 7]])
+    (dev, fs)
+}
+
+/// The extent root's (depth, entries) for `ino`.
+fn shape(fs: &Filesystem, ino: u32) -> (u16, u16) {
+    let (inode, _) = fs.read_inode_verified(ino).unwrap();
+    let root = crate::extent::ExtentHeader::parse(&inode.block).unwrap();
+    (root.depth, root.entries)
+}
+
+/// Run `change` on the mounted volume, recording its device writes, and
+/// replay each prefix of them onto the volume as it stood before. At every
+/// cut each of `files` must read back as its contents before or after the
+/// change, and the verifier must find nothing. Returns what went wrong at
+/// every cut, and how many writes the change issued.
+fn every_cut(
+    dev: &Arc<RecordingDev>,
+    fs: Filesystem,
+    files: &[u32],
+    change: impl FnOnce(&Filesystem),
+) -> (Vec<String>, usize) {
+    let image = || dev.bytes.lock().unwrap().clone();
+    let read_all = |image: &Vec<u8>| -> Vec<std::result::Result<Vec<u8>, String>> {
+        files
+            .iter()
+            .map(|&ino| read_file(image.clone(), ino))
+            .collect()
     };
-    let old = read_file(dev.bytes.lock().unwrap().clone(), ino).unwrap();
-    let pristine = dev.bytes.lock().unwrap().clone();
+    let pristine = image();
+    let old: Vec<Vec<u8>> = read_all(&pristine)
+        .into_iter()
+        .map(|r| r.unwrap())
+        .collect();
 
     dev.recording.store(true, Ordering::SeqCst);
-    fs.apply_pwrite_ino(ino, hole * BLOCK, &block_bytes(hole))
-        .unwrap();
+    change(&fs);
     dev.recording.store(false, Ordering::SeqCst);
-    assert_eq!(depth(&fs), depth_after, "the tree's depth after the write");
     drop(fs);
-    let new = read_file(dev.bytes.lock().unwrap().clone(), ino).unwrap();
-    assert_ne!(old, new);
+    let new: Vec<Vec<u8>> = read_all(&image()).into_iter().map(|r| r.unwrap()).collect();
+    assert_ne!(old, new, "the change changed nothing");
     let writes = dev.writes.lock().unwrap().clone();
     assert!(
         writes.len() > 1,
-        "the write issued {} device writes",
+        "the change issued {} device writes",
         writes.len()
     );
 
@@ -147,13 +165,20 @@ fn cut_every_write(before: &[u64], hole: u64, depth_after: u16) -> (Vec<String>,
             let start = *offset as usize;
             image[start..start + bytes.len()].copy_from_slice(bytes);
         }
-        match read_file(image.clone(), ino) {
-            Ok(data) if data == old || data == new => {}
-            Ok(_) => wrong.push(format!(
-                "cut after write {cut} of {}: neither the old nor the new contents",
-                writes.len()
-            )),
-            Err(e) => wrong.push(format!("cut after write {cut} of {}: {e}", writes.len())),
+        for (i, read) in read_all(&image).into_iter().enumerate() {
+            match read {
+                Ok(data) if data == old[i] || data == new[i] => {}
+                Ok(_) => wrong.push(format!(
+                    "cut after write {cut} of {}: inode {}: neither the old nor the new contents",
+                    writes.len(),
+                    files[i]
+                )),
+                Err(e) => wrong.push(format!(
+                    "cut after write {cut} of {}: inode {}: {e}",
+                    writes.len(),
+                    files[i]
+                )),
+            }
         }
         let errors = verify_errors(image);
         if !errors.is_empty() {
@@ -166,11 +191,80 @@ fn cut_every_write(before: &[u64], hole: u64, depth_after: u16) -> (Vec<String>,
     (wrong, writes.len())
 }
 
+/// Write one block at each of `before` in turn into a new `/f`, then cut
+/// the `pwrite` of one more block at `hole` after each of its writes.
+/// Returns what went wrong at every cut, and how many writes it issued.
+fn cut_every_write(before: &[u64], hole: u64, depth_after: u16) -> (Vec<String>, usize) {
+    let (dev, fs) = volume();
+    let ino = fs.apply_create("/f", 0o644).unwrap();
+    for &i in before {
+        fs.apply_pwrite_ino(ino, i * BLOCK, &block_bytes(i))
+            .unwrap();
+    }
+    every_cut(&dev, fs, &[ino], |fs| {
+        fs.apply_pwrite_ino(ino, hole * BLOCK, &block_bytes(hole))
+            .unwrap();
+        assert_eq!(
+            shape(fs, ino).0,
+            depth_after,
+            "the tree's depth after the write"
+        );
+    })
+}
+
 /// The fifth extent does not fit in the inode: the root moves into a new
 /// leaf and the inode becomes an index pointing at it.
 #[test]
 fn a_cut_inside_a_root_promotion_leaves_the_old_or_the_new_file() {
     let before: Vec<u64> = (0..4).map(|i| i * 2).collect();
     let (wrong, writes) = cut_every_write(&before, 8, 1);
+    assert!(wrong.is_empty(), "{writes} writes:\n{}", wrong.join("\n"));
+}
+
+/// `/f` holds `pieces` one-block extents with a hole between each, and
+/// `/neighbor` one block. Filling the hole before the last piece grows the
+/// tree from `before` to `after` without changing the file's size, and
+/// every cut of that write leaves both files whole.
+fn extent_growth_survives_write_cuts(pieces: u64, before: (u16, u16), after: (u16, u16)) {
+    let (dev, fs) = volume();
+    let ino = fs.apply_create("/f", 0o644).unwrap();
+    let neighbor = fs.apply_create("/neighbor", 0o644).unwrap();
+    fs.apply_pwrite_ino(neighbor, 0, &[0x79; BLOCK as usize])
+        .unwrap();
+    for piece in 0..pieces {
+        fs.apply_pwrite_ino(ino, 2 * piece * BLOCK, &[0x47; BLOCK as usize])
+            .unwrap();
+    }
+    assert_eq!(shape(&fs, ino), before, "the tree before the write");
+    let offset = (2 * pieces - 3) * BLOCK;
+    let (wrong, writes) = every_cut(&dev, fs, &[ino, neighbor], |fs| {
+        fs.apply_pwrite_ino(ino, offset, &[0xa5; BLOCK as usize])
+            .unwrap();
+        assert_eq!(shape(fs, ino), after, "the tree after the write");
+    });
+    assert!(wrong.is_empty(), "{writes} writes:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn extent_root_promotion_survives_write_cuts() {
+    extent_growth_survives_write_cuts(4, (0, 4), (1, 1));
+}
+
+/// Punching the middle of the first of four extents needs a fifth entry,
+/// so the root moves into a new leaf. That leaf must not land on a block
+/// the old inode still maps.
+#[test]
+fn extent_punch_root_promotion_survives_write_cuts() {
+    let (dev, fs) = volume();
+    let ino = fs.apply_create("/f", 0o644).unwrap();
+    for at in [0, 20, 40, 60] {
+        fs.apply_pwrite_ino(ino, at * BLOCK, &vec![0x47; 10 * BLOCK as usize])
+            .unwrap();
+    }
+    let (wrong, writes) = every_cut(&dev, fs, &[ino], |fs| {
+        fs.apply_fallocate_punch_hole(ino, 3 * BLOCK, 3 * BLOCK)
+            .unwrap();
+        assert_eq!(shape(fs, ino), (1, 1), "the tree after the punch");
+    });
     assert!(wrong.is_empty(), "{writes} writes:\n{}", wrong.join("\n"));
 }
