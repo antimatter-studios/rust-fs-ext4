@@ -1081,6 +1081,9 @@ fn chore_writes_a_tier_log(
     let writes = body.cmds.iter().any(|cmd| match cmd {
         ChoreCmd::Shell { command, .. } => {
             command.contains("../rust-fs-core/scripts/tier.sh")
+                // `scripts/guest-smoke.sh` writes tmp/logs/guest-smoke.log
+                // itself, in the shape a tier's log has.
+                || command.contains("scripts/guest-smoke.sh")
                 // A task re-entering chore spells it `"{{.CHORE_EXE}}"`.
                 || chore_invocations(&command.replace("\"{{.CHORE_EXE}}\"", "chore"))
                     .iter()
@@ -1236,7 +1239,7 @@ fn every_ci_job_takes_its_runner_from_its_own_gate_job() {
         ("fixtures", "linux-x64-kvm"),
         ("test", "linux-x64-kvm"),
         ("test-arm64", "linux-arm64"),
-        ("suite-in-vm", "linux-x64-kvm"),
+        ("guest-smoke", "linux-x64-kvm"),
         ("wasm", "linux-x64"),
         ("semver", "linux-x64"),
         ("msrv", "linux-x64"),
@@ -1501,20 +1504,81 @@ fn the_pr_gate_builds_fixtures_once_in_the_harness_vm_and_tests_both_architectur
         );
     }
 
-    // jobs.suite-in-vm — the whole suite built and run INSIDE the guest,
-    // which is how a host that is not Linux runs it.
-    let in_vm = job(&document, "suite-in-vm", &path);
-    assert_unconditional(in_vm, "suite-in-vm", "ci.yml");
-    let in_vm_steps = steps_of(in_vm, "suite-in-vm");
+    // jobs.guest-smoke — the guest boots, and this repository's guest
+    // tooling answers, in ONE job. The whole suite built and run INSIDE the
+    // guest (`chore test:vm`) is NOT in CI: every test in it already runs in
+    // the jobs above, so a second in-guest run repeated them, and a macOS
+    // developer runs it themselves. What CI keeps is the thin check that the
+    // in-guest path itself still works.
     assert!(
-        runs_chore(in_vm_steps, "test:vm"),
-        "jobs.suite-in-vm must run `chore test:vm`, or the in-guest path rots unnoticed"
+        field(&document, "jobs")
+            .and_then(|jobs| field(jobs, "suite-in-vm"))
+            .is_none(),
+        "jobs.suite-in-vm is not a job in ci.yml: the in-guest suite runs no test \
+         the jobs above do not"
     );
     assert!(
-        in_vm_steps
+        !workflow_path("guest-suite.yml").exists(),
+        "guest-suite.yml is gone: the whole suite in the guest is a macOS \
+         developer's own run (`chore test:vm`), and jobs.guest-smoke is what CI \
+         keeps of the in-guest path"
+    );
+    let smoke = job(&document, "guest-smoke", &path);
+    assert_unconditional_or_skipped_for_documentation(smoke, "guest-smoke", "ci.yml");
+    assert_eq!(
+        field(smoke, "if").and_then(Yaml::as_str),
+        Some(
+            "needs.changes.outputs.profile == 'full' \
+             && needs.changes.outputs.code == 'true'"
+        ),
+        "jobs.guest-smoke must run only for a code change that needs the full \
+         pipeline, like the fixtures and the suites"
+    );
+    assert_eq!(
+        field(
+            &steps_of(
+                job(&document, "guest-smoke-gate", &path),
+                "guest-smoke-gate"
+            )[0],
+            "run"
+        )
+        .and_then(Yaml::as_str),
+        Some("runner-gate pick linux-x64-kvm"),
+        "jobs.guest-smoke must ask the gate for a KVM runner"
+    );
+    let smoke_steps = steps_of(smoke, "guest-smoke");
+    assert!(
+        runs_chore(smoke_steps, "siblings"),
+        "jobs.guest-smoke must check the harness out with `chore siblings`"
+    );
+    assert!(
+        runs_chore(smoke_steps, "guest-smoke"),
+        "jobs.guest-smoke must run `chore guest-smoke`, which boots the guest \
+         and fails naming the check that stopped answering"
+    );
+    assert!(
+        !smoke_steps
+            .iter()
+            .any(|step| chore_invocations(run_of(step))
+                .iter()
+                .any(|task| task == "test:vm")),
+        "jobs.guest-smoke must not run `chore test:vm`: the suite in the guest \
+         runs every test the jobs above run"
+    );
+    assert!(
+        smoke_steps
             .iter()
             .any(|step| run_of(step).contains("ci-setup-linux.sh")),
-        "jobs.suite-in-vm must set the VM host up with the harness's ci-setup-linux.sh"
+        "jobs.guest-smoke must set the VM host up with the harness's ci-setup-linux.sh"
+    );
+    assert!(
+        smoke_steps.iter().any(|step| is_artifact_step(
+            step,
+            "upload-artifact",
+            "tier-logs-guest-smoke"
+        )),
+        "jobs.guest-smoke must keep its tier log as an artifact, or the detail dies \
+         with the runner"
     );
 
     // jobs.fixtures

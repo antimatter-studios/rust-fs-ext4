@@ -377,6 +377,7 @@ chore test:oracle     # e2fsck / debugfs / mke2fs — run INSIDE the VM
 chore test:kernel     # the real kernel loop-mounts our images and reads them back
 chore test:lwext4     # lwext4, a third implementation, built in the VM — both ways
 chore test:wasm       # the browser build (wasm32), run under Node (`chore tools:wasm` first)
+chore guest-smoke      # the guest boots and this repo's guest tooling answers (CI's smoke)
 chore test:vm         # the whole suite, compiled and run INSIDE the VM
 chore test            # everything, as CI runs it
 chore lint            # fmt + clippy -D warnings
@@ -401,7 +402,11 @@ run however it was started and leaves the guest up for the next one.
 them here; on macOS it runs `chore test:vm`, which builds and runs the
 same sources inside the guest (the harness mounts the repository there at
 the path the host knows it by). Nothing Linux-shaped runs natively on a
-Mac.
+Mac. CI does **not** run that in-guest suite: every test it runs already
+runs in CI's own jobs, so a second in-guest run repeated them. Its
+`guest smoke` job runs `chore guest-smoke`, which boots the guest and
+checks that the in-guest path's tooling answers; a developer on a Mac runs
+the whole suite in the guest themselves.
 
 **Nothing skips.** A test that needs a fixture gets it from
 `fs_ext4_test_support::fixture`, one that needs a tool from `oracle` /
