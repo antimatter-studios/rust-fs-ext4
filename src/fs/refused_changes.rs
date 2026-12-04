@@ -87,6 +87,24 @@ fn refused<T>(dev: &Arc<Image>, what: &str, change: impl FnOnce(&Filesystem) -> 
     );
 }
 
+/// A device that records the offset of every read.
+struct Reads(Arc<Image>, Mutex<Vec<u64>>);
+impl BlockDevice for Reads {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.1.lock().unwrap().push(offset);
+        self.0.read_at(offset, buf)
+    }
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+        self.0.write_at(offset, buf)
+    }
+    fn size_bytes(&self) -> u64 {
+        self.0.size_bytes()
+    }
+    fn is_writable(&self) -> bool {
+        true
+    }
+}
+
 /// Rewrite the raw inode, its checksum made right again.
 fn edit_inode(dev: &Arc<Image>, ino: u32, edit: impl FnOnce(&mut [u8])) {
     let fs = mount(dev);
@@ -891,22 +909,6 @@ fn a_volume_cut_mid_change_without_a_journal_asks_for_a_check() {
 
 #[test]
 fn a_zero_range_longer_than_the_free_space_reads_no_block_bitmap() {
-    struct Reads(Arc<Image>, Mutex<Vec<u64>>);
-    impl BlockDevice for Reads {
-        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-            self.1.lock().unwrap().push(offset);
-            self.0.read_at(offset, buf)
-        }
-        fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
-            self.0.write_at(offset, buf)
-        }
-        fn size_bytes(&self) -> u64 {
-            self.0.size_bytes()
-        }
-        fn is_writable(&self) -> bool {
-            true
-        }
-    }
     let dev = formatted(192 << 20, 192 << 20);
     let ino = mount(&dev).apply_create("/f", 0o644).unwrap();
     let reads = Arc::new(Reads(dev.clone(), Mutex::default()));
@@ -1019,14 +1021,20 @@ fn no_room_for_a_tree_block_is_no_space() {
 fn a_preallocation_too_long_for_one_extent_is_refused_before_any_work() {
     let dev = volume();
     let ino = mount(&dev).apply_create("/f", 0o644).unwrap();
-    refused(&dev, "preallocate", |fs| {
-        let answer = fs.apply_fallocate_keep_size(ino, 0, u64::from(u32::MAX) * BS);
-        assert!(
-            matches!(answer, Err(Error::InvalidArgument(_))),
-            "{answer:?}"
-        );
-        answer
-    });
+    let before = dev.bytes();
+    let reads = Arc::new(Reads(dev.clone(), Mutex::default()));
+    let fs = Filesystem::mount(reads.clone()).unwrap();
+    reads.1.lock().unwrap().clear();
+    let answer = fs.apply_fallocate_keep_size(ino, 0, u64::from(u32::MAX) * BS);
+    assert!(
+        matches!(answer, Err(Error::InvalidArgument(_))),
+        "{answer:?}"
+    );
+    // The inode and its bitmap; no block bitmap, no search for room.
+    let read = reads.1.lock().unwrap().clone();
+    assert!(read.len() <= 2, "{} reads: {read:?}", read.len());
+    drop(fs);
+    assert!(dev.bytes() == before);
 }
 
 /// A system block holding a copy of `/f`'s one leaf, its checksum good, and
@@ -1099,4 +1107,90 @@ fn a_tree_block_on_a_system_block_is_not_written() {
         dev.read_at(system * BS, &mut after).unwrap();
         assert!(before == after, "{}", what("recovery"));
     });
+}
+
+/// An orphan of four blocks, its blocks' bits in the block bitmap set by
+/// `bits` and the bitmap's checksum made by `checksum`, as a cut that fell
+/// between the two leaves them. With `shared` its xattr block has another
+/// user, so recovery keeps that block. Returns the orphan.
+fn orphan_cut_mid_commit(
+    dev: &Arc<Image>,
+    bits_set: bool,
+    checksum_set: bool,
+    shared: bool,
+) -> u32 {
+    let (orphan, runs) = {
+        let fs = mount(dev);
+        let orphan = fs.apply_create("/orphan", 0o644).unwrap();
+        fs.apply_pwrite("/orphan", 0, &[2; 4 * BS as usize])
+            .unwrap();
+        if shared {
+            fs.apply_setxattr("/orphan", "user.big", &[1; 2000])
+                .unwrap();
+        }
+        let (inode, _) = fs.read_inode_verified(orphan).unwrap();
+        if shared {
+            let at = inode.file_acl;
+            let mut block = fs.read_block(at).unwrap();
+            block[4..8].copy_from_slice(&2u32.to_le_bytes());
+            fs.csum.patch_xattr_block(at, &mut block);
+            fs.dev.write_at(at * BS, &block).unwrap();
+        }
+        (orphan, fs.extent_tree_runs(orphan, &inode).unwrap())
+    };
+    edit_inode(dev, orphan, |raw| raw[0x1A..0x1C].fill(0));
+    let fs = mount(dev);
+    let set_bits = |fs: &Filesystem, set: bool, restamp: bool| {
+        let mut buf = BlockBuffer::new(BS as u32);
+        let bitmap = buf.get_mut(fs, fs.groups[0].block_bitmap).unwrap();
+        for &(start, len) in &runs {
+            for bit in start..start + len {
+                let (byte, mask) = ((bit / 8) as usize, 1u8 << (bit % 8));
+                bitmap[byte] = if set {
+                    bitmap[byte] | mask
+                } else {
+                    bitmap[byte] & !mask
+                };
+            }
+        }
+        if restamp {
+            fs.buffer_refresh_bitmap_csum(&mut buf, 0, false).unwrap();
+        }
+        fs.commit_block_buffer(buf).unwrap();
+    };
+    set_bits(&fs, checksum_set, true);
+    set_bits(&fs, bits_set, false);
+    let mut buf = BlockBuffer::new(BS as u32);
+    fs.buffer_patch_sb_last_orphan(&mut buf, orphan).unwrap();
+    fs.commit_block_buffer(buf).unwrap();
+    orphan
+}
+
+/// A disk that reorders writes can put the bitmap down before its
+/// descriptor; and an xattr block another inode still uses stays allocated.
+#[test]
+fn a_recovery_cut_either_way_round_is_finished_without_a_journal_only() {
+    for (what, bits_set, checksum_set, shared) in [
+        ("bits cleared, checksum of them set", false, true, false),
+        (
+            "bits set, checksum of them cleared, xattr block kept",
+            true,
+            false,
+            true,
+        ),
+    ] {
+        let dev = volume();
+        orphan_cut_mid_commit(&dev, bits_set, checksum_set, shared);
+        let fs = mount(&dev);
+        assert_eq!(fs.sb.last_orphan, 0, "{what}");
+        assert!(
+            fs.verify_bitmap(&BlockBuffer::new(BS as u32), 0, false)
+                .is_ok(),
+            "{what}"
+        );
+        // With a journal no commit is cut in half: the same bitmap is damage.
+        let dev = journaled();
+        let orphan = orphan_cut_mid_commit(&dev, bits_set, checksum_set, shared);
+        assert_eq!(mount(&dev).sb.last_orphan, orphan, "{what}, journal");
+    }
 }
