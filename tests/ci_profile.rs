@@ -1281,6 +1281,78 @@ fn every_ci_job_takes_its_runner_from_its_own_gate_job() {
     }
 }
 
+/// The commits of rust-fs-core whose reusable workflows give every job its own
+/// runner gate. A `uses:` job has no `runs-on`, so the called workflow must.
+const GATED_CORE_WORKFLOWS: &str = "9116ea999ed57f835cd1cf9933f8e575dae42a4c";
+
+/// NO WORKFLOW NAMES A RUNNER. Every job has a `<job>-gate` job with the same
+/// condition, which asks the runner gate where the job should run.
+#[test]
+fn every_workflow_job_takes_its_runner_from_its_own_gate_job() {
+    let directory = workflow_path("ci.yml").parent().unwrap().to_path_buf();
+    let mut gated_jobs = 0;
+    for entry in std::fs::read_dir(directory).expect("read the workflow directory") {
+        let path = entry.expect("read a workflow entry").path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("yml") {
+            continue;
+        }
+        let file = path.file_name().unwrap().to_string_lossy().into_owned();
+        let text = read_or_panic(&path);
+        let document = load_document(&text, &path);
+        let jobs = field(&document, "jobs")
+            .and_then(Yaml::as_mapping)
+            .unwrap_or_else(|| panic!("{file} has no jobs"));
+        for (key, body) in jobs.iter() {
+            let name = key.as_str().expect("a job ID is a string");
+            if let Some(uses) = field(body, "uses").and_then(Yaml::as_str) {
+                assert!(
+                    uses.starts_with("antimatter-studios/rust-fs-core/.github/workflows/")
+                        && uses.ends_with(&format!("@{GATED_CORE_WORKFLOWS}")),
+                    "{file} jobs.{name} must call a rust-fs-core workflow whose jobs are gated"
+                );
+                continue;
+            }
+            let runs_on = field(body, "runs-on").and_then(Yaml::as_str);
+            if name.ends_with("-gate") {
+                assert_eq!(
+                    runs_on,
+                    Some("antimatter-vps-gate"),
+                    "{file} jobs.{name} must run on the gate runner"
+                );
+                for step in steps_of(body, name) {
+                    assert!(
+                        run_of(step).starts_with("runner-gate pick linux-"),
+                        "{file} jobs.{name} must only pick a runner"
+                    );
+                }
+                continue;
+            }
+            let gate_name = format!("{name}-gate");
+            let gate = job(&document, &gate_name, &path);
+            assert!(
+                needs_of(body).contains(&gate_name),
+                "{file} jobs.{name} must need {gate_name}"
+            );
+            assert_eq!(
+                field(gate, "if").and_then(Yaml::as_str),
+                field(body, "if").and_then(Yaml::as_str),
+                "{file} jobs.{gate_name} must carry the same condition as jobs.{name}"
+            );
+            assert!(
+                runs_on.is_some_and(|label| {
+                    label.starts_with(&format!("${{{{ needs.{gate_name}.outputs"))
+                }),
+                "{file} jobs.{name} must take its runner from {gate_name}, not from {runs_on:?}"
+            );
+            gated_jobs += 1;
+        }
+    }
+    assert!(
+        gated_jobs >= 18,
+        "found {gated_jobs} gated jobs in every workflow; ci.yml alone has 12"
+    );
+}
+
 #[test]
 fn the_pr_gate_builds_fixtures_once_in_the_harness_vm_and_tests_both_architectures_through_chore() {
     let path = workflow_path("ci.yml");

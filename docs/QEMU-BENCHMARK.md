@@ -218,13 +218,11 @@ rebuild the executable bundle but reuse the provisioned runner and guest keys.
 The `QEMU runner benchmark (pilot)` workflow runs when its implementation changes
 in an owner-authored PR. Once available on the default branch, it can also be
 dispatched with `workload=single`, `workload=smoke` or `workload=full`. Each trial starts independently
-and runs the QEMU argument regression tests itself. VPS trials explicitly request
-`vps-linux-x64`; hosted trials request `ubuntu-24.04`. There is no hosted
-bootstrap job delaying the VPS trials, and no fallback that could invalidate a
-placement comparison. A full or unavailable VPS pool leaves its trials queued
-until a matching runner is available; it does not silently send them to hosted.
-This fixed placement is specific to the controlled benchmark, not a replacement
-for production autobalancing. The required CI workflow and its gate stay unchanged.
+and runs the QEMU argument regression tests itself. Every job takes its runner
+from its own gate job, as in `ci.yml`: the x86_64 trial asks for `linux-x64-kvm`
+and uses KVM, and the ARM64 trial asks for `linux-x64` and uses TCG. Because the
+gate picks the machine, a trial records where it ran, and the report compares no
+placements.
 
 For a local trial, install QEMU, `cloud-image-utils` (or use macOS `hdiutil`),
 Python 3.11+, OpenSSH, ORAS 1.3.0, registry access, a running Docker-compatible
@@ -290,8 +288,8 @@ Single workloads must execute exactly one test. Per-trial passed, failed and
 ignored counts accompany the timing table; matching empty files are not proof.
 Source cleanliness must be explicitly recorded as JSON `false`; missing, null
 or non-boolean evidence cannot prove that a commit describes the tested checkout.
-Hosted evidence must identify both `ubuntu-24.04` and `github-hosted`; a VPS
-runner or missing placement metadata cannot count as the hosted comparison.
+Every trial must record the runner its gate picked and whether that runner is
+hosted or self-hosted; a trial without both is refused.
 
 The primary metric is **time from workflow submission to a verified result**,
 not raw CPU speed. Job `started_at` can precede runner allocation, so queue

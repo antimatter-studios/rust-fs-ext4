@@ -59,7 +59,10 @@ runs:
       shell: bash
       run: |
         test -e /dev/kvm
-        sudo chmod 0666 /dev/kvm
+        # A runner pod already has the device and may not change its mode.
+        if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+          sudo chmod 0666 /dev/kvm
+        fi
     - name: Run ext4 in the guest
       shell: bash
       env:
