@@ -5,12 +5,12 @@
 //! `Filesystem::mount`, `read_inode_raw`, and basic dir walks
 //! return `Err(...)` rather than panicking on untrusted input.
 //!
-//! Each test builds a synthetic `BlockDevice` whose bytes are
+//! Each test builds a scratch image on disk whose bytes are
 //! deliberately malformed in one way, and asserts we get a
 //! structured error back instead of a panic.
 
 use fs_ext4::block_io::{BlockDevice, FileDevice};
-use fs_ext4::error::{Error, Result};
+use fs_ext4::error::Error;
 use fs_ext4::fs::Filesystem;
 use std::{
     fs::{self, OpenOptions},
@@ -19,39 +19,37 @@ use std::{
     sync::Arc,
 };
 
-/// In-memory block device backed by a single `Vec<u8>`. Reads past EOF
-/// fail, matching a real disk.
-struct MemDevice {
-    bytes: Vec<u8>,
+mod image_device;
+use image_device::ImageDev;
+
+/// A read-only scratch image on disk holding `bytes` from offset 0 and
+/// zeros after, `len` bytes in all. Reads past its end fail, matching a
+/// real disk.
+fn image_of(tag: &str, len: u64, bytes: &[u8]) -> Arc<ImageDev> {
+    let dev = ImageDev::new(tag, len);
+    dev.write(0, bytes);
+    dev.read_only()
 }
 
-impl MemDevice {
-    fn new(bytes: Vec<u8>) -> Arc<Self> {
-        Arc::new(Self { bytes })
+/// A read-only scratch image of `len` bytes, every one of them `byte`,
+/// written 64 KiB at a time.
+fn filled(tag: &str, len: u64, byte: u8) -> Arc<ImageDev> {
+    let dev = ImageDev::new(tag, len);
+    let chunk = vec![byte; 64 * 1024];
+    let mut offset = 0;
+    while offset < len {
+        let count = (len - offset).min(chunk.len() as u64) as usize;
+        dev.write(offset, &chunk[..count]);
+        offset += count as u64;
     }
-}
-
-impl BlockDevice for MemDevice {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let end = (offset as usize)
-            .checked_add(buf.len())
-            .ok_or(Error::OutOfBounds)?;
-        if end > self.bytes.len() {
-            return Err(Error::OutOfBounds);
-        }
-        buf.copy_from_slice(&self.bytes[offset as usize..end]);
-        Ok(())
-    }
-    fn size_bytes(&self) -> u64 {
-        self.bytes.len() as u64
-    }
+    dev.read_only()
 }
 
 /// Truncated image that doesn't even contain a full superblock block
 /// must fail to mount, not panic.
 #[test]
 fn truncated_image_below_superblock_rejected() {
-    let dev = MemDevice::new(vec![0u8; 512]);
+    let dev = image_of("fuzz-smoke-truncated", 512, &[]);
     match Filesystem::mount(dev) {
         Ok(_) => panic!("unexpected Ok for 512-byte image"),
         Err(Error::Io(_))
@@ -67,7 +65,7 @@ fn truncated_image_below_superblock_rejected() {
 #[test]
 fn zero_filled_image_is_bad_magic() {
     // 2 MiB of zeros is enough for the superblock read to succeed.
-    let dev = MemDevice::new(vec![0u8; 2 * 1024 * 1024]);
+    let dev = image_of("fuzz-smoke-zeros", 2 * 1024 * 1024, &[]);
     match Filesystem::mount(dev) {
         Ok(_) => panic!("unexpected Ok for zero-filled image"),
         Err(Error::BadMagic { .. }) | Err(Error::Corrupt(_)) => {}
@@ -80,7 +78,7 @@ fn zero_filled_image_is_bad_magic() {
 /// any of the garbage fields.
 #[test]
 fn all_ones_image_is_rejected_without_panic() {
-    let dev = MemDevice::new(vec![0xFFu8; 2 * 1024 * 1024]);
+    let dev = filled("fuzz-smoke-ones", 2 * 1024 * 1024, 0xFF);
     match Filesystem::mount(dev) {
         Ok(_) => panic!("unexpected Ok for all-ones image"),
         Err(Error::BadMagic { .. })
@@ -107,7 +105,7 @@ fn prng_images_never_panic() {
             state ^= state >> 27;
             *b = (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8;
         }
-        let dev = MemDevice::new(bytes);
+        let dev = image_of("fuzz-smoke-prng", bytes.len() as u64, &bytes);
         // Either Ok (astronomically unlikely but not illegal) or a
         // structured Err is fine; a panic would fail the whole test.
         let _ = Filesystem::mount(dev);
@@ -238,13 +236,12 @@ fn dir_structure_walks_never_panic_on_byte_flipped_basic() {
 #[test]
 fn superblock_with_zero_inode_size_rejected() {
     // Start from a zero-filled 2 MiB image.
-    let mut bytes = vec![0u8; 2 * 1024 * 1024];
+    let dev = ImageDev::new("fuzz-smoke-zero-inode-size", 2 * 1024 * 1024);
     // ext4 magic at superblock offset 0x38 (from start of sb = 1024):
-    bytes[1024 + 0x38] = 0x53;
-    bytes[1024 + 0x39] = 0xEF;
+    dev.write(1024 + 0x38, &[0x53, 0xEF]);
     // Everything else is 0 — block_size=1024 (default for log=0), inode_size=0.
     // Expect a structured error (BadChecksum, Corrupt, UnsupportedFeature, etc.)
-    let dev = MemDevice::new(bytes);
+    let dev = dev.read_only();
     if Filesystem::mount(dev).is_ok() {
         panic!("zero-inode-size must be rejected");
     }

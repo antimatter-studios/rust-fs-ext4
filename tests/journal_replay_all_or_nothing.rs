@@ -10,50 +10,22 @@
 //! a control, so "nothing changed" cannot mean "the entry never applied".
 
 use fs_ext4::block_io::BlockDevice;
-use fs_ext4::error::{Error, Result};
+use fs_ext4::error::Error;
 use fs_ext4::fs::Filesystem;
 use fs_ext4::inode::Inode;
 use fs_ext4::journal::{ReplayEntry, ReplayPlan};
 use fs_ext4::{journal_apply, mkfs};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use crate::image_device::ImageDev;
 
 const BLOCK_SIZE: u32 = 4096;
 const IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 const PATTERN: u8 = 0xCC;
 
-struct MemDev {
-    bytes: Mutex<Vec<u8>>,
-}
-
-impl BlockDevice for MemDev {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        buf.copy_from_slice(&b[start..start + buf.len()]);
-        Ok(())
-    }
-    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
-        let mut b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        b[start..start + buf.len()].copy_from_slice(buf);
-        Ok(())
-    }
-    fn size_bytes(&self) -> u64 {
-        IMAGE_BYTES
-    }
-    fn is_writable(&self) -> bool {
-        true
-    }
-    fn flush(&self) -> Result<()> {
-        Ok(())
-    }
-}
-
 /// A formatted volume with a journal, and the destination block prefilled.
-fn volume() -> (Arc<MemDev>, Filesystem, u64) {
-    let dev = Arc::new(MemDev {
-        bytes: Mutex::new(vec![0u8; IMAGE_BYTES as usize]),
-    });
+fn volume() -> (Arc<ImageDev>, Filesystem, u64) {
+    let dev = ImageDev::new("journal-replay-all-or-nothing", IMAGE_BYTES);
     mkfs::format_filesystem_with_flavor(
         dev.as_ref(),
         Some("REPLAY"),
@@ -77,7 +49,7 @@ fn volume() -> (Arc<MemDev>, Filesystem, u64) {
     (dev, fs, dest)
 }
 
-fn block(dev: &MemDev, n: u64) -> Vec<u8> {
+fn block(dev: &ImageDev, n: u64) -> Vec<u8> {
     let mut buf = vec![0u8; BLOCK_SIZE as usize];
     dev.read_at(n * u64::from(BLOCK_SIZE), &mut buf).unwrap();
     buf

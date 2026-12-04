@@ -17,39 +17,13 @@
 
 use fs_ext4::block_io::BlockDevice;
 use fs_ext4::checksum::{group_desc_csum, Checksummer};
-use fs_ext4::error::{Error, Result};
+use fs_ext4::error::Error;
 use fs_ext4::features::FsFlavor;
 use fs_ext4::fs::Filesystem;
 use fs_ext4::mkfs;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-struct MemDev {
-    bytes: Mutex<Vec<u8>>,
-}
-
-impl BlockDevice for MemDev {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        buf.copy_from_slice(&b[start..start + buf.len()]);
-        Ok(())
-    }
-    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
-        let mut b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        b[start..start + buf.len()].copy_from_slice(buf);
-        Ok(())
-    }
-    fn size_bytes(&self) -> u64 {
-        self.bytes.lock().unwrap().len() as u64
-    }
-    fn is_writable(&self) -> bool {
-        true
-    }
-    fn flush(&self) -> Result<()> {
-        Ok(())
-    }
-}
+use crate::image_device::ImageDev;
 
 /// Descriptor field offsets (lo halves), from the ext4 on-disk layout.
 #[derive(Clone, Copy, Debug)]
@@ -74,14 +48,12 @@ enum Volume {
     Ext2OneKiB,
 }
 
-fn format(volume: Volume) -> Arc<MemDev> {
+fn format(volume: Volume) -> Arc<ImageDev> {
     let (bytes, block_size, flavor) = match volume {
         Volume::Ext4TwoKiBThreeGroups => (80u64 << 20, 2048, FsFlavor::Ext4),
         Volume::Ext2OneKiB => (8u64 << 20, 1024, FsFlavor::Ext2),
     };
-    let dev = Arc::new(MemDev {
-        bytes: Mutex::new(vec![0u8; bytes as usize]),
-    });
+    let dev = ImageDev::new("bgd-pointer-bounds", bytes);
     mkfs::format_filesystem_with_flavor(dev.as_ref(), None, None, bytes, block_size, flavor)
         .expect("format");
     dev
@@ -89,7 +61,7 @@ fn format(volume: Volume) -> Arc<MemDev> {
 
 /// Set one pointer of `group`'s descriptor to `value` (hi half zeroed) and
 /// restamp the descriptor's checksum, so the pointer is what gets judged.
-fn set_pointer(dev: &Arc<MemDev>, group: u64, pointer: Pointer, value: u32) {
+fn set_pointer(dev: &Arc<ImageDev>, group: u64, pointer: Pointer, value: u32) {
     let fs = Filesystem::mount(dev.clone()).expect("the volume as formatted mounts");
     let sb = fs.sb.clone();
     drop(fs);
@@ -110,7 +82,7 @@ fn set_pointer(dev: &Arc<MemDev>, group: u64, pointer: Pointer, value: u32) {
     dev.write_at(at, &desc).unwrap();
 }
 
-fn assert_refused(dev: Arc<MemDev>, what: &str, because: &str) {
+fn assert_refused(dev: Arc<ImageDev>, what: &str, because: &str) {
     match Filesystem::mount(dev) {
         Err(Error::Corrupt(why)) => assert!(
             why.contains(because),

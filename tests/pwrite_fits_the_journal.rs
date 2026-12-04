@@ -19,11 +19,12 @@
 //! advances it by one.
 
 use fs_ext4::block_io::BlockDevice;
-use fs_ext4::error::Result;
 use fs_ext4::fs::Filesystem;
 use fs_ext4::inode::Inode;
 use fs_ext4::{jbd2, mkfs};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use crate::image_device::ImageDev;
 
 const BLOCK_SIZE: u32 = 4096;
 const BS: usize = BLOCK_SIZE as usize;
@@ -37,42 +38,12 @@ const INCOMPAT_EXTENTS: u32 = 0x40;
 /// tail: (4096 - 12 - 4) / 16. The old chunk was this less eight.
 const TAGS_PER_DESCRIPTOR: usize = 255;
 
-struct MemDev {
-    bytes: Mutex<Vec<u8>>,
-}
-
-impl BlockDevice for MemDev {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        buf.copy_from_slice(&b[start..start + buf.len()]);
-        Ok(())
-    }
-    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
-        let mut b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        b[start..start + buf.len()].copy_from_slice(buf);
-        Ok(())
-    }
-    fn size_bytes(&self) -> u64 {
-        IMAGE_BYTES
-    }
-    fn is_writable(&self) -> bool {
-        true
-    }
-    fn flush(&self) -> Result<()> {
-        Ok(())
-    }
-}
-
 /// A 64 MiB, 4 KiB-block volume with a 1024-block (4 MiB) journal -- the
 /// JBD2 minimum -- whose new files are extent-mapped. This crate's mkfs
 /// journals only its ext3 flavour, so the extents feature is switched on
 /// afterwards; the flavour carries no metadata checksum to restamp.
-fn journaled_extent_volume() -> (Arc<MemDev>, Filesystem) {
-    let dev = Arc::new(MemDev {
-        bytes: Mutex::new(vec![0u8; IMAGE_BYTES as usize]),
-    });
+fn journaled_extent_volume() -> (Arc<ImageDev>, Filesystem) {
+    let dev = ImageDev::new("pwrite-fits-the-journal", IMAGE_BYTES);
     mkfs::format_filesystem_with_flavor(
         dev.as_ref(),
         None,
@@ -83,10 +54,10 @@ fn journaled_extent_volume() -> (Arc<MemDev>, Filesystem) {
     )
     .expect("format");
     {
-        let mut b = dev.bytes.lock().unwrap();
-        let at = SB_INCOMPAT_AT;
-        let incompat = u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) | INCOMPAT_EXTENTS;
-        b[at..at + 4].copy_from_slice(&incompat.to_le_bytes());
+        let at = SB_INCOMPAT_AT as u64;
+        let b = dev.read(at, 4);
+        let incompat = u32::from_le_bytes(b[..].try_into().unwrap()) | INCOMPAT_EXTENTS;
+        dev.write(at, &incompat.to_le_bytes());
     }
     let fs = Filesystem::mount(dev.clone() as Arc<dyn BlockDevice>).expect("mount");
     assert!(fs.journal.is_some(), "fixture: the volume has a journal");
@@ -99,7 +70,7 @@ fn journal_max_len(fs: &Filesystem) -> u64 {
 }
 
 /// The sequence number the journal will give its next transaction.
-fn journal_sequence(dev: &MemDev, fs: &Filesystem) -> u32 {
+fn journal_sequence(dev: &ImageDev, fs: &Filesystem) -> u32 {
     let jinode = Inode::parse(&fs.read_inode_raw(fs.sb.journal_inode).unwrap()).unwrap();
     let jsb_block = jbd2::journal_block_to_physical(fs, &jinode, 0)
         .unwrap()

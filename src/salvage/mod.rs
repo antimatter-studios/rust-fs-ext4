@@ -167,35 +167,32 @@ impl std::error::Error for SalvageError {
     }
 }
 
-/// A volume in memory for the salvage unit tests: writable for the crate's
-/// `mkfs` and its write path, readable as a salvage source.
+/// A volume for the salvage unit tests, in a sparse scratch image on disk:
+/// writable for the crate's `mkfs` and its write path, readable as a
+/// salvage source.
 #[cfg(test)]
 pub(crate) mod test_volume {
     use crate::block_io::BlockDevice;
     use crate::features::FsFlavor;
     use crate::fs::Filesystem;
     use crate::mkfs::format_filesystem_with_flavor;
-    use std::collections::BTreeMap;
-    use std::sync::{Arc, Mutex};
+    use fs_ext4_test_support::ScratchImage;
+    use std::sync::Arc;
 
-    /// The crate's `mkfs` writes only metadata, so a volume is kept as the
-    /// chunks written to it: four groups of 2 KiB blocks are 128 MiB, of
-    /// which a few hundred KiB are ever stored.
-    const CHUNK: u64 = 4096;
-
-    pub(crate) struct Memory {
-        size: u64,
-        chunks: Mutex<BTreeMap<u64, Vec<u8>>>,
+    /// The crate's `mkfs` writes only metadata, so the image is sparse: four
+    /// groups of 2 KiB blocks are 128 MiB, of which a few hundred KiB are
+    /// ever stored, on disk.
+    pub(crate) struct TestVolume {
+        image: ScratchImage,
     }
 
-    impl Memory {
+    impl TestVolume {
         pub(crate) fn format(flavor: FsFlavor, mib: u64, block_size: u32) -> Arc<Self> {
-            let memory = Memory {
-                size: mib << 20,
-                chunks: Mutex::new(BTreeMap::new()),
+            let volume = TestVolume {
+                image: ScratchImage::new("salvage", mib << 20),
             };
             format_filesystem_with_flavor(
-                &memory,
+                &volume,
                 Some("salvage"),
                 Some([7; 16]),
                 mib << 20,
@@ -203,7 +200,7 @@ pub(crate) mod test_volume {
                 flavor,
             )
             .unwrap();
-            Arc::new(memory)
+            Arc::new(volume)
         }
 
         /// The crate's own mount, to put files and directories on the
@@ -212,39 +209,22 @@ pub(crate) mod test_volume {
             Filesystem::mount(self.clone()).unwrap()
         }
 
+        /// Bytes past the end read as zeros, as they did from the chunk
+        /// map this volume used to be.
         pub(crate) fn copy(&self, offset: u64, buf: &mut [u8]) {
-            let chunks = self.chunks.lock().unwrap();
-            let mut done = 0;
-            while done < buf.len() {
-                let at = offset + done as u64;
-                let within = (at % CHUNK) as usize;
-                let take = (CHUNK as usize - within).min(buf.len() - done);
-                let out = &mut buf[done..done + take];
-                match chunks.get(&(at / CHUNK)) {
-                    Some(chunk) => out.copy_from_slice(&chunk[within..within + take]),
-                    None => out.fill(0),
-                }
-                done += take;
+            let inside = self
+                .image
+                .len()
+                .saturating_sub(offset)
+                .min(buf.len() as u64) as usize;
+            buf[inside..].fill(0);
+            if inside > 0 {
+                self.image.read_at(offset, &mut buf[..inside]).unwrap();
             }
         }
 
         pub(crate) fn poke(&self, offset: u64, bytes: &[u8]) {
-            let mut chunks = self.chunks.lock().unwrap();
-            let mut done = 0;
-            while done < bytes.len() {
-                let at = offset + done as u64;
-                let within = (at % CHUNK) as usize;
-                let take = (CHUNK as usize - within).min(bytes.len() - done);
-                let part = &bytes[done..done + take];
-                if let Some(chunk) = chunks.get_mut(&(at / CHUNK)) {
-                    chunk[within..within + take].copy_from_slice(part);
-                } else if part.iter().any(|&b| b != 0) {
-                    let mut chunk = vec![0; CHUNK as usize];
-                    chunk[within..within + take].copy_from_slice(part);
-                    chunks.insert(at / CHUNK, chunk);
-                }
-                done += take;
-            }
+            self.image.write(offset, bytes);
         }
 
         pub(crate) fn flip(&self, offset: u64) {
@@ -254,39 +234,38 @@ pub(crate) mod test_volume {
         }
     }
 
-    impl BlockDevice for Memory {
+    impl BlockDevice for TestVolume {
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> crate::error::Result<()> {
             self.copy(offset, buf);
             Ok(())
         }
         fn write_at(&self, offset: u64, buf: &[u8]) -> crate::error::Result<()> {
-            self.poke(offset, buf);
-            Ok(())
+            Ok(self.image.write_at(offset, buf)?)
         }
         fn size_bytes(&self) -> u64 {
-            self.size
+            self.image.len()
         }
         fn is_writable(&self) -> bool {
             true
         }
     }
 
-    impl fs_core::BlockRead for Memory {
+    impl fs_core::BlockRead for TestVolume {
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> fs_core::Result<()> {
             match offset.checked_add(buf.len() as u64) {
-                Some(end) if end <= self.size => {
+                Some(end) if end <= self.image.len() => {
                     self.copy(offset, buf);
                     Ok(())
                 }
                 _ => Err(fs_core::Error::OutOfBounds {
                     offset,
                     len: buf.len() as u64,
-                    size: self.size,
+                    size: self.image.len(),
                 }),
             }
         }
         fn size_bytes(&self) -> u64 {
-            self.size
+            self.image.len()
         }
     }
 }

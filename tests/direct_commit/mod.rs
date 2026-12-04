@@ -9,6 +9,7 @@ use fs_ext4::block_io::BlockDevice;
 use fs_ext4::error::{Error, Result};
 use fs_ext4::fs::Filesystem;
 use fs_ext4::mkfs;
+use fs_ext4_test_support::ScratchImage;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -16,11 +17,11 @@ pub const BLOCK_SIZE: u32 = 2048;
 pub const IMAGE_BYTES: u64 = 128 * 1024 * 1024;
 pub const NEVER: usize = usize::MAX;
 
-/// An in-memory device that fails exactly one `write_at` -- the `fail_at`-th,
-/// counting from zero once armed -- and records the byte offset of every
-/// write it is asked for.
+/// A device over a scratch image on disk that fails exactly one
+/// `write_at` -- the `fail_at`-th, counting from zero once armed -- and
+/// records the byte offset of every write it is asked for.
 pub struct Faulty {
-    bytes: Mutex<Vec<u8>>,
+    image: ScratchImage,
     writes: Mutex<Vec<u64>>,
     seen: AtomicUsize,
     fail_at: AtomicUsize,
@@ -29,7 +30,7 @@ pub struct Faulty {
 impl Faulty {
     pub fn new(size: u64) -> Arc<Self> {
         Arc::new(Self {
-            bytes: Mutex::new(vec![0u8; size as usize]),
+            image: ScratchImage::new("direct-commit", size),
             writes: Mutex::new(Vec::new()),
             seen: AtomicUsize::new(0),
             fail_at: AtomicUsize::new(NEVER),
@@ -47,38 +48,36 @@ impl Faulty {
         self.writes.lock().unwrap().clone()
     }
 
-    /// The whole volume as it stands.
-    pub fn bytes_snapshot(&self) -> Vec<u8> {
-        self.bytes.lock().unwrap().clone()
+    /// The path of the volume's image, for the independent checker, which
+    /// reads it in place.
+    pub fn image_path(&self) -> &str {
+        self.image.path_str()
     }
 
     pub fn block(&self, block: u64) -> Vec<u8> {
-        let bs = BLOCK_SIZE as usize;
-        let at = block as usize * bs;
-        self.bytes.lock().unwrap()[at..at + bs].to_vec()
+        let bs = BLOCK_SIZE as u64;
+        self.image.read(block * bs, bs as usize)
     }
 }
 
 impl BlockDevice for Faulty {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        let end = start + buf.len();
-        assert!(end <= b.len(), "read past EOF");
-        buf.copy_from_slice(&b[start..end]);
-        Ok(())
+        assert!(
+            offset + buf.len() as u64 <= self.image.len(),
+            "read past EOF"
+        );
+        Ok(self.image.read_at(offset, buf)?)
     }
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
         self.writes.lock().unwrap().push(offset);
         if self.seen.fetch_add(1, Ordering::SeqCst) == self.fail_at.load(Ordering::SeqCst) {
             return Err(Error::Corrupt("injected write failure"));
         }
-        let mut b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        let end = start + buf.len();
-        assert!(end <= b.len(), "write past EOF");
-        b[start..end].copy_from_slice(buf);
-        Ok(())
+        assert!(
+            offset + buf.len() as u64 <= self.image.len(),
+            "write past EOF"
+        );
+        Ok(self.image.write_at(offset, buf)?)
     }
     fn size_bytes(&self) -> u64 {
         IMAGE_BYTES

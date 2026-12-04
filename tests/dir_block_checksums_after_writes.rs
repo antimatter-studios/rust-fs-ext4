@@ -28,54 +28,17 @@
 
 use fs_ext4::block_io::BlockDevice;
 use fs_ext4::dir;
-use fs_ext4::error::Result;
 use fs_ext4::extent;
 use fs_ext4::fs::Filesystem;
 use fs_ext4::mkfs;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-struct MemDev {
-    bytes: Mutex<Vec<u8>>,
-    size: u64,
-}
-
-impl MemDev {
-    fn new(size: u64) -> Arc<Self> {
-        Arc::new(Self {
-            bytes: Mutex::new(vec![0u8; size as usize]),
-            size,
-        })
-    }
-}
-
-impl BlockDevice for MemDev {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        buf.copy_from_slice(&b[start..start + buf.len()]);
-        Ok(())
-    }
-    fn size_bytes(&self) -> u64 {
-        self.size
-    }
-    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
-        let mut b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        b[start..start + buf.len()].copy_from_slice(buf);
-        Ok(())
-    }
-    fn flush(&self) -> Result<()> {
-        Ok(())
-    }
-    fn is_writable(&self) -> bool {
-        true
-    }
-}
+use crate::image_device::ImageDev;
 
 /// A freshly formatted 64 MiB volume with `metadata_csum` on.
-fn fresh() -> (Arc<MemDev>, Arc<dyn BlockDevice>) {
+fn fresh() -> (Arc<ImageDev>, Arc<dyn BlockDevice>) {
     let size: u64 = 64 * 1024 * 1024;
-    let dev = MemDev::new(size);
+    let dev = ImageDev::new("dir-block-checksums", size);
     mkfs::format_filesystem(dev.as_ref(), Some("DIRCSUM"), Some([0x5A; 16]), size, 4096)
         .expect("format_filesystem");
     let dyn_dev: Arc<dyn BlockDevice> = dev.clone();

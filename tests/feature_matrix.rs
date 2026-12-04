@@ -20,33 +20,31 @@
 //! them, the feature bits in the superblock are the whole point — so the
 //! test builds them itself. It fails when the harness VM the e2fsprogs tools run in is unreachable.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use fs_ext4::block_io::{BlockDevice, FileDevice};
 use fs_ext4::Filesystem;
+use fs_ext4_test_support::ScratchImage;
 
 /// ext4's root directory is always inode 2.
 const ROOT_INO: u32 = 2;
 
 /// Build a 16 MiB image with the given `mke2fs` options.
-fn build(name: &str, opts: &[&str]) -> PathBuf {
+fn build(name: &str, opts: &[&str]) -> ScratchImage {
     let mke2fs = "mke2fs";
-    let path =
-        fs_ext4_test_support::temp_dir().join(format!("fs-ext4-fm-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_file(&path);
-    std::fs::write(&path, vec![0u8; 16 * 1024 * 1024]).expect("allocate image");
+    let image = ScratchImage::new(name, 16 * 1024 * 1024);
     let out = fs_ext4_test_support::oracle(mke2fs)
         .args(["-q", "-F"])
         .args(opts)
-        .arg(&path)
+        .arg(image.path())
         .output();
     assert!(
         out.status.success(),
         "mke2fs {opts:?} failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    path
+    image
 }
 
 fn mount(path: &Path) -> fs_ext4::error::Result<Filesystem> {
@@ -79,12 +77,11 @@ fn bigalloc_mounts_and_reads() {
         "bigalloc",
         &["-t", "ext4", "-b", "1024", "-O", "bigalloc", "-C", "16384"],
     );
-    let fs = mount(&img).expect("a bigalloc filesystem reads like any other");
+    let fs = mount(img.path()).expect("a bigalloc filesystem reads like any other");
     assert_eq!(fs.sb.block_size(), 1024, "the case this pins is 1 KiB");
     assert_eq!(fs.sb.first_data_block, 0);
     fs.read_inode_verified(ROOT_INO)
         .expect("the root inode must be readable after mounting");
-    let _ = std::fs::remove_file(&img);
 }
 
 /// The guard against fixing G1 too broadly.
@@ -96,10 +93,9 @@ fn bigalloc_mounts_and_reads() {
 #[test]
 fn an_ordinary_ext4_still_mounts_and_reads() {
     let img = build("plain", &["-t", "ext4"]);
-    let fs = mount(&img).expect("a plain ext4 filesystem must mount");
+    let fs = mount(img.path()).expect("a plain ext4 filesystem must mount");
     fs.read_inode_verified(ROOT_INO)
         .expect("the root inode must be readable after mounting");
-    let _ = std::fs::remove_file(&img);
 }
 
 /// An RO_COMPAT bit the crate has never heard of must still mount —
@@ -110,9 +106,8 @@ fn an_ordinary_ext4_still_mounts_and_reads() {
 #[test]
 fn a_tolerated_ro_compat_feature_still_mounts() {
     let img = build("project", &["-t", "ext4", "-O", "project,quota"]);
-    let fs = mount(&img).expect("project/quota are ignorable on a read-only mount");
+    let fs = mount(img.path()).expect("project/quota are ignorable on a read-only mount");
     fs.read_inode_verified(ROOT_INO).expect("root readable");
-    let _ = std::fs::remove_file(&img);
 }
 
 /// **G4.** A filesystem with Multi-Mount Protection must not be
@@ -134,7 +129,7 @@ fn an_mmp_filesystem_is_refused_for_writing_but_allowed_read_only() {
     let img = build("mmp", &["-t", "ext4", "-O", "mmp"]);
 
     // Writable: must be refused.
-    let dev = FileDevice::open_rw(img.to_str().unwrap()).expect("open read-write");
+    let dev = FileDevice::open_rw(img.path_str()).expect("open read-write");
     let writable: Arc<dyn BlockDevice> = Arc::new(dev);
     assert!(
         writable.is_writable(),
@@ -149,9 +144,7 @@ fn an_mmp_filesystem_is_refused_for_writing_but_allowed_read_only() {
     );
 
     // Read-only: must still work.
-    let ro = FileDevice::open(img.to_str().unwrap()).expect("open read-only");
+    let ro = FileDevice::open(img.path_str()).expect("open read-only");
     let ro_dyn: Arc<dyn BlockDevice> = Arc::new(ro);
     Filesystem::mount(ro_dyn).expect("a read-only mount of an MMP filesystem must still work");
-
-    let _ = std::fs::remove_file(&img);
 }

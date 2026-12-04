@@ -16,41 +16,13 @@
 //! directory blocks.
 
 use fs_ext4::block_io::BlockDevice;
-use fs_ext4::error::Result;
 use fs_ext4::extent::{self, ExtentHeader};
 use fs_ext4::fs::Filesystem;
 use fs_ext4::mkfs;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-struct MemDev {
-    bytes: Mutex<Vec<u8>>,
-    size: u64,
-}
-
-impl BlockDevice for MemDev {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        buf.copy_from_slice(&b[start..start + buf.len()]);
-        Ok(())
-    }
-    fn size_bytes(&self) -> u64 {
-        self.size
-    }
-    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
-        let mut b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        b[start..start + buf.len()].copy_from_slice(buf);
-        Ok(())
-    }
-    fn flush(&self) -> Result<()> {
-        Ok(())
-    }
-    fn is_writable(&self) -> bool {
-        true
-    }
-}
+use crate::image_device::ImageDev;
 
 /// Every extent-tree node below the inline root, by physical block, with
 /// the depth it sits at.
@@ -74,10 +46,7 @@ fn tree_nodes(node: &[u8], dev: &dyn BlockDevice, bs: u32, out: &mut Vec<(u64, u
 #[test]
 fn a_directory_promoted_to_depth_two_keeps_its_tree_nodes_on_distinct_blocks() {
     let size: u64 = 8 * 1024 * 1024;
-    let dev = Arc::new(MemDev {
-        bytes: Mutex::new(vec![0u8; size as usize]),
-        size,
-    });
+    let dev = ImageDev::new("deep-dir-extent-nodes", size);
     mkfs::format_filesystem(dev.as_ref(), Some("DEEPDIR"), Some([0x64; 16]), size, 1024)
         .expect("format");
     let dyn_dev: Arc<dyn BlockDevice> = dev.clone();
@@ -152,8 +121,5 @@ fn a_directory_promoted_to_depth_two_keeps_its_tree_nodes_on_distinct_blocks() {
     assert!(report.is_clean(), "audit: {:?}", report.anomalies);
     drop(fs);
     // And e2fsck, in the harness VM.
-    let image = fs_ext4_test_support::temp_path!("fs_ext4_deep_dir_{}.img", std::process::id());
-    std::fs::write(&image, &*dev.bytes.lock().unwrap()).unwrap();
-    fs_ext4_test_support::assert_e2fsck_clean(&image, "deep directory extent nodes");
-    let _ = std::fs::remove_file(&image);
+    fs_ext4_test_support::assert_e2fsck_clean(dev.path_str(), "deep directory extent nodes");
 }

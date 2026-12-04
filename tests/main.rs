@@ -9,6 +9,7 @@ mod direct_commit;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod disk_wait;
+mod image_device;
 mod sparse_device;
 mod strict_sector;
 mod unreadable_dir;

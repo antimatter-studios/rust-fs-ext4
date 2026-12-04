@@ -1,5 +1,6 @@
 use super::*;
 use crate::features::FsFlavor;
+use crate::test_image::ImageDev;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -22,34 +23,6 @@ impl Filesystem {
     }
 }
 
-pub(crate) struct MemDev(Mutex<Vec<u8>>);
-
-impl BlockDevice for MemDev {
-    fn read_at(&self, offset: u64, bytes: &mut [u8]) -> Result<()> {
-        let data = self.0.lock().unwrap();
-        bytes.copy_from_slice(&data[offset as usize..offset as usize + bytes.len()]);
-        Ok(())
-    }
-
-    fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<()> {
-        self.0.lock().unwrap()[offset as usize..offset as usize + bytes.len()]
-            .copy_from_slice(bytes);
-        Ok(())
-    }
-
-    fn size_bytes(&self) -> u64 {
-        self.0.lock().unwrap().len() as u64
-    }
-
-    fn flush(&self) -> Result<()> {
-        Ok(())
-    }
-
-    fn is_writable(&self) -> bool {
-        true
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 enum Case {
     Creates,
@@ -65,14 +38,14 @@ pub(super) static RACE_ACTORS: Mutex<()> = Mutex::new(());
 const WAIT: Duration = Duration::from_secs(20);
 const CONTENT: &[u8] = b"readers remain available";
 
-pub(crate) fn formatted(flavor: FsFlavor, large_file: bool) -> Arc<MemDev> {
-    let size = 32 * 1024 * 1024;
-    let dev = Arc::new(MemDev(Mutex::new(vec![0; size])));
+pub(crate) fn formatted(flavor: FsFlavor, large_file: bool) -> Arc<ImageDev> {
+    let size: u64 = 32 * 1024 * 1024;
+    let dev = ImageDev::new("concurrent-writers", size);
     crate::mkfs::format_filesystem_with_flavor(
         dev.as_ref(),
         None,
         Some([0x60; 16]),
-        size as u64,
+        size,
         4096,
         flavor,
     )
@@ -167,7 +140,7 @@ where
     results
 }
 
-fn exercise(dev: Arc<MemDev>, journaled: bool, case: Case) -> Arc<MemDev> {
+fn exercise(dev: Arc<ImageDev>, journaled: bool, case: Case) -> Arc<ImageDev> {
     let fs = Filesystem::mount(dev.clone()).unwrap();
     assert_eq!(fs.journal.is_some(), journaled);
     fs.apply_create("/warm", 0o644).unwrap();
@@ -302,7 +275,7 @@ cases! {
     large_file_with_journal: Ext3, LargeFile;
 }
 
-fn activate_large_file(flavor: FsFlavor) -> Arc<MemDev> {
+fn activate_large_file(flavor: FsFlavor) -> Arc<ImageDev> {
     let dev = formatted(flavor, false);
     assert_eq!(
         Superblock::read(dev.as_ref()).unwrap().feature_ro_compat
@@ -330,9 +303,7 @@ mod needs_host {
         for flavor in [FsFlavor::Ext4, FsFlavor::Ext3] {
             let dev = activate_large_file(flavor);
             let tag = format!("concurrent-large-file-activation-{flavor:?}");
-            let path = fs_ext4_test_support::temp_path!("{tag}.img");
-            std::fs::write(&path, &*dev.0.lock().unwrap()).unwrap();
-            fs_ext4_test_support::assert_e2fsck_clean(&path, &tag);
+            fs_ext4_test_support::assert_e2fsck_clean(dev.path_str(), &tag);
         }
     }
 
@@ -348,9 +319,7 @@ mod needs_host {
                 let dev = formatted(flavor, matches!(case, Case::LargeFile));
                 let dev = exercise(dev, flavor == FsFlavor::Ext3, case);
                 let tag = format!("concurrent-{flavor:?}-{case:?}");
-                let path = fs_ext4_test_support::temp_path!("{tag}.img");
-                std::fs::write(&path, &*dev.0.lock().unwrap()).unwrap();
-                fs_ext4_test_support::assert_e2fsck_clean(&path, &tag);
+                fs_ext4_test_support::assert_e2fsck_clean(dev.path_str(), &tag);
             }
         }
     }

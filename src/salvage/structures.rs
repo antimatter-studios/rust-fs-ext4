@@ -771,25 +771,25 @@ fn descriptor_damage(source: &dyn BlockRead, sb: &Superblock) -> Vec<Damage> {
 mod tests {
     use super::*;
     use crate::features::FsFlavor;
-    use crate::salvage::test_volume::Memory;
+    use crate::salvage::test_volume::TestVolume;
     use std::sync::Arc;
 
     /// 2 KiB blocks and 16384 blocks per group: 128 MiB is four groups,
     /// with backups in groups 1 and 3.
-    fn ext4() -> Arc<Memory> {
-        Memory::format(FsFlavor::Ext4, 128, 2048)
+    fn ext4() -> Arc<TestVolume> {
+        TestVolume::format(FsFlavor::Ext4, 128, 2048)
     }
 
     /// The crate's `mkfs` makes ext2 in one group only.
-    fn ext2() -> Arc<Memory> {
-        Memory::format(FsFlavor::Ext2, 8, 1024)
+    fn ext2() -> Arc<TestVolume> {
+        TestVolume::format(FsFlavor::Ext2, 8, 1024)
     }
 
-    fn source(memory: &Memory) -> &dyn BlockRead {
+    fn source(memory: &TestVolume) -> &dyn BlockRead {
         memory
     }
 
-    fn sb_of(memory: &Memory) -> Superblock {
+    fn sb_of(memory: &TestVolume) -> Superblock {
         find_superblock(source(memory)).unwrap().superblock.unwrap()
     }
 

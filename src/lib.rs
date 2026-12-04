@@ -61,6 +61,10 @@ pub mod transaction;
 pub mod verify;
 pub mod xattr;
 
+// The on-disk scratch volume the library's own tests format and mount.
+#[cfg(test)]
+pub(crate) mod test_image;
+
 // C ABI exports — surface defined in `include/fs_ext4.h`.
 pub mod capi;
 

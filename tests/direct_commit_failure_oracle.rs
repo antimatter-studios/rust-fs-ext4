@@ -82,11 +82,5 @@ fn a_failed_superblock_write_leaves_no_block_claimed_twice() {
     let failed = run(fail_at);
     assert!(failed.first.is_err(), "the injected failure was not hit");
 
-    let image = fs_ext4_test_support::temp_path!(
-        "fs_ext4_direct_commit_failure_{}.img",
-        std::process::id()
-    );
-    std::fs::write(&image, failed.dev.bytes_snapshot()).expect("write image");
-    assert_only_stale_superblock_totals(&image);
-    std::fs::remove_file(&image).expect("remove image");
+    assert_only_stale_superblock_totals(failed.dev.image_path());
 }

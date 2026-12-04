@@ -3,11 +3,13 @@
 //! holds itself to — e2fsprogs (see [`oracle`]), the Linux kernel (see
 //! [`kernel`]) and lwext4, a third implementation (see [`lwext4`]).
 
+mod image;
 mod kernel;
 mod lwext4;
 mod oracle;
 pub mod verdict;
 
+pub use image::ScratchImage;
 pub use kernel::{
     guest_kernel_capture_crash, guest_kernel_report, guest_kernel_stopped, guest_kernel_try_write,
     guest_kernel_write, sha256_file, sha256_hex, Stopped,

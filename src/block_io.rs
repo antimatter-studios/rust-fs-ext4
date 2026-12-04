@@ -349,6 +349,7 @@ mod aligned_device_tests {
     const SECTOR: u64 = 512;
 
     /// An in-memory device that refuses any request not aligned to SECTOR.
+    /// In memory on purpose: four sectors, 2 KiB, a byte model, not an image.
     struct Strict(Mutex<Vec<u8>>);
 
     impl Strict {

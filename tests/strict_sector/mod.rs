@@ -11,6 +11,7 @@
 #![allow(dead_code)]
 
 use fs_ext4::capi::*;
+use fs_ext4_test_support::ScratchImage;
 use std::ffi::CString;
 use std::os::raw::{c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -21,7 +22,8 @@ pub const IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 pub const FILE_BYTES: usize = 1024 * 1024;
 
 pub struct StrictDev {
-    pub bytes: Mutex<Vec<u8>>,
+    /// The volume, in a sparse scratch file on disk.
+    pub image: ScratchImage,
     /// Refuse unaligned requests (off while the byte-granular mkfs runs).
     pub strict: AtomicBool,
     pub requests: AtomicUsize,
@@ -32,7 +34,7 @@ pub struct StrictDev {
 impl StrictDev {
     pub fn new() -> Box<Self> {
         Box::new(StrictDev {
-            bytes: Mutex::new(vec![0u8; IMAGE_BYTES as usize]),
+            image: ScratchImage::new("strict-sector", IMAGE_BYTES),
             strict: AtomicBool::new(false),
             requests: AtomicUsize::new(0),
             unaligned: Mutex::new(Vec::new()),
@@ -93,16 +95,17 @@ extern "C" fn read_cb(ctx: *mut c_void, buf: *mut c_void, offset: u64, length: u
     if !dev.admit(false, offset, length) {
         return -1;
     }
-    let bytes = dev.bytes.lock().unwrap();
-    let Some(end) = offset
+    if offset
         .checked_add(length)
-        .filter(|&e| e <= bytes.len() as u64)
-    else {
+        .is_none_or(|end| end > dev.image.len())
+    {
         return -1;
-    };
-    let src = &bytes[offset as usize..end as usize];
-    unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), buf as *mut u8, src.len()) };
-    0
+    }
+    let dst = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, length as usize) };
+    match dev.image.read_at(offset, dst) {
+        Ok(()) => 0,
+        Err(_) => -1,
+    }
 }
 
 extern "C" fn write_cb(ctx: *mut c_void, buf: *const c_void, offset: u64, length: u64) -> c_int {
@@ -110,16 +113,17 @@ extern "C" fn write_cb(ctx: *mut c_void, buf: *const c_void, offset: u64, length
     if !dev.admit(true, offset, length) {
         return -1;
     }
-    let mut bytes = dev.bytes.lock().unwrap();
-    let Some(end) = offset
+    if offset
         .checked_add(length)
-        .filter(|&e| e <= bytes.len() as u64)
-    else {
+        .is_none_or(|end| end > dev.image.len())
+    {
         return -1;
-    };
-    let dst = &mut bytes[offset as usize..end as usize];
-    unsafe { std::ptr::copy_nonoverlapping(buf as *const u8, dst.as_mut_ptr(), dst.len()) };
-    0
+    }
+    let src = unsafe { std::slice::from_raw_parts(buf as *const u8, length as usize) };
+    match dev.image.write_at(offset, src) {
+        Ok(()) => 0,
+        Err(_) => -1,
+    }
 }
 
 /// A payload whose every byte depends on its position, so a misplaced

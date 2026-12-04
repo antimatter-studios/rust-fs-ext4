@@ -12,30 +12,31 @@
 //! - Without a journal, the flag reaches the disk before the size does, so
 //!   a crash at any write of that commit never leaves the file without it.
 //!
-//! In-memory volume: no fixture, no VM.
+//! A scratch volume on disk: no fixture, no VM.
 
 use fs_ext4::block_io::BlockDevice;
 use fs_ext4::error::Result;
 use fs_ext4::features::{FsFlavor, RoCompat};
 use fs_ext4::{mkfs, Filesystem};
+use fs_ext4_test_support::ScratchImage;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// The largest size a file may have on a volume without the flag.
 const SMALL_FILE_MAX: u64 = (1 << 31) - 1;
 
 const NEVER: usize = usize::MAX;
 
-/// An in-memory device that can be made to lose power: once armed, the
-/// `crash_at`-th write (counting from zero) and every write after it fail
-/// and change nothing, as if the machine stopped there.
-struct MemDev {
-    bytes: Mutex<Vec<u8>>,
+/// A device over a scratch image on disk that can be made to lose power:
+/// once armed, the `crash_at`-th write (counting from zero) and every write
+/// after it fail and change nothing, as if the machine stopped there.
+struct CrashDev {
+    image: ScratchImage,
     seen: AtomicUsize,
     crash_at: AtomicUsize,
 }
 
-impl MemDev {
+impl CrashDev {
     fn arm(&self, crash_at: usize) {
         self.seen.store(0, Ordering::SeqCst);
         self.crash_at.store(crash_at, Ordering::SeqCst);
@@ -47,24 +48,18 @@ impl MemDev {
     }
 }
 
-impl BlockDevice for MemDev {
+impl BlockDevice for CrashDev {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        buf.copy_from_slice(&b[start..start + buf.len()]);
-        Ok(())
+        Ok(self.image.read_at(offset, buf)?)
     }
     fn size_bytes(&self) -> u64 {
-        self.bytes.lock().unwrap().len() as u64
+        self.image.len()
     }
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
         if self.seen.fetch_add(1, Ordering::SeqCst) >= self.crash_at.load(Ordering::SeqCst) {
             return Err(fs_ext4::Error::Corrupt("injected power loss"));
         }
-        let mut b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        b[start..start + buf.len()].copy_from_slice(buf);
-        Ok(())
+        Ok(self.image.write_at(offset, buf)?)
     }
     fn flush(&self) -> Result<()> {
         Ok(())
@@ -74,10 +69,10 @@ impl BlockDevice for MemDev {
     }
 }
 
-fn formatted(flavor: FsFlavor, block_size: u32) -> Arc<MemDev> {
+fn formatted(flavor: FsFlavor, block_size: u32) -> Arc<CrashDev> {
     let size: u64 = 32 << 20;
-    let dev = Arc::new(MemDev {
-        bytes: Mutex::new(vec![0u8; size as usize]),
+    let dev = Arc::new(CrashDev {
+        image: ScratchImage::new("large-file-feature", size),
         seen: AtomicUsize::new(0),
         crash_at: AtomicUsize::new(NEVER),
     });
@@ -95,25 +90,25 @@ fn formatted(flavor: FsFlavor, block_size: u32) -> Arc<MemDev> {
 
 /// Take `LARGE_FILE` off the superblock, as a volume made without it has,
 /// keeping the superblock checksum right on a metadata_csum volume.
-fn clear_large_file(dev: &MemDev) {
-    let mut b = dev.bytes.lock().unwrap();
-    let sb = &mut b[1024..2048];
+fn clear_large_file(dev: &CrashDev) {
+    let mut sb = dev.image.read(1024, 1024);
     let ro = u32::from_le_bytes(sb[0x64..0x68].try_into().unwrap());
     sb[0x64..0x68].copy_from_slice(&(ro & !RoCompat::LARGE_FILE.bits()).to_le_bytes());
     if ro & RoCompat::METADATA_CSUM.bits() != 0 {
         let c = fs_ext4::checksum::linux_crc32c(!0, &sb[..0x3FC]);
         sb[0x3FC..0x400].copy_from_slice(&c.to_le_bytes());
     }
+    dev.image.write(1024, &sb);
 }
 
-fn has_large_file(dev: &Arc<MemDev>) -> bool {
+fn has_large_file(dev: &Arc<CrashDev>) -> bool {
     let fs = Filesystem::mount(dev.clone()).expect("remount");
     fs.sb.feature_ro_compat & RoCompat::LARGE_FILE.bits() != 0
 }
 
 /// A volume without the flag, holding an empty regular file `/f`, and
 /// that file's inode number.
-fn without_flag(flavor: FsFlavor, block_size: u32) -> (Arc<MemDev>, u32) {
+fn without_flag(flavor: FsFlavor, block_size: u32) -> (Arc<CrashDev>, u32) {
     let dev = formatted(flavor, block_size);
     clear_large_file(&dev);
     assert!(!has_large_file(&dev), "the flag was cleared for the test");

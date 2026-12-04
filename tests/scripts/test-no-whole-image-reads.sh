@@ -38,3 +38,67 @@ if [ -n "$calls" ]; then
     printf 'small-file reads need a reviewed size justification in the allowlist:\n%s\n' "$calls" >&2
     exit 1
 fi
+
+# DISK IMAGES BELONG ON DISK. A test volume is a sparse scratch file
+# (fs_ext4_test_support::ScratchImage, behind tests/image_device for the
+# integration tests and src/test_image.rs for the library's own), never a
+# Vec the size of the image: libtest runs many tests at once and multiplies
+# every such copy by them.
+#
+# An in-memory image device is a type that holds bytes in memory -- a
+# Vec<u8>, or a map of chunks of them -- and implements a block-device
+# trait. Each one in the tree is listed below with the reason it is not a
+# disk image; a new one fails until it moves to a scratch image or is
+# reviewed into the list, and an entry nothing matches fails too.
+devices=$(find src tests fuzz/shared -name '*.rs' -print0 | sort -z | xargs -0 perl -e '
+    undef $/;
+    for my $file (@ARGV) {
+        open(my $fh, "<", $file) or die "$file: $!";
+        my $src = <$fh>;
+        close $fh;
+        my %holds;
+        while ($src =~ /\bstruct\s+(\w+)\s*(?:<[^>{(;]*>)?\s*(\{.*?\n\s*\}|\(.*?\);)/sg) {
+            my ($name, $body) = ($1, $2);
+            $holds{$name} = 1 if $body =~ /Vec<u8>/;
+        }
+        for my $name (sort keys %holds) {
+            print "$file|$name\n"
+                if $src =~ /\bimpl\b[^{;]*?\b(?:BlockDevice|BlockRead)\s+for\s+\Q$name\E\b/;
+        }
+    }')
+while IFS='|' read -r file name reason; do
+    if ! printf '%s\n' "$devices" | grep -x -F "$file|$name" >/dev/null; then
+        printf '%s: %s is listed as a reviewed in-memory device but is not one (%s)\n' \
+            "$file" "$name" "$reason" >&2
+        exit 1
+    fi
+    devices=$(printf '%s\n' "$devices" | grep -v -x -F "$file|$name" || true)
+done <<'DEVICES'
+fuzz/shared/walk.rs|Bytes|the fuzzer's own input, already in memory
+src/block_cache.rs|CountingDevice|at most 64 KiB, a few blocks for the cache under test
+src/block_io.rs|Strict|four 512-byte sectors, a byte model for alignment
+src/fs.rs|StagedTreeNodes|library code: extent-tree nodes staged over a mounted volume
+src/fs_core_bridge.rs|InMemoryFsCore|4 KiB at most, bytes to round-trip through the adapter
+tests/journal_mount_recovery.rs|InterruptedDevice|a file device; holds only writes pending write-back
+tests/layers_conformance.rs|Memory|moves to run_sources once rust-fs-core 0.5.2 is released
+tests/layers_conformance.rs|Owned|moves to run_sources once rust-fs-core 0.5.2 is released
+tests/wasm.rs|MemDev|wasm32-unknown-unknown has no file system to put an image on
+DEVICES
+
+if [ -n "$devices" ]; then
+    printf 'in-memory image devices are forbidden; use a scratch image on disk (tests/image_device, src/test_image.rs):\n%s\n' \
+        "$devices" >&2
+    exit 1
+fi
+
+# A whole image built in memory and written out: a device's buffer dumped
+# to a file, or a MiB-sized vec! written as one. Format into a scratch
+# image, hand a tool its path, size a file with set_len.
+dumps=$(grep -R -n -E --include='*.rs' \
+    '(^|[^[:alnum:]_])(std::)?fs::write[[:space:]]*\([^;]*(\.lock\(\)|_snapshot\(\)|vec!\[[^]]*;[^]]*(<<[[:space:]]*[23][0-9]|1024[[:space:]]*\*[[:space:]]*1024))' \
+    src tests || true)
+if [ -n "$dumps" ]; then
+    printf 'whole images built in memory and written out are forbidden; use a scratch image on disk:\n%s\n' \
+        "$dumps" >&2
+    exit 1
+fi

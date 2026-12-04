@@ -13,48 +13,19 @@ use fs_ext4::fs::Filesystem;
 use fs_ext4::inode::Inode;
 use fs_ext4::journal_writer::JournalWriter;
 use fs_ext4::{jbd2, mkfs};
-use std::sync::{Arc, Mutex};
+
+use crate::image_device::ImageDev;
 
 const BLOCK_SIZE: u32 = 4096;
 const IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 /// `s_maxlen`, big-endian, in the JBD2 superblock.
 const MAXLEN_AT: u64 = 0x10;
 
-struct MemDev {
-    bytes: Mutex<Vec<u8>>,
-}
-
-impl BlockDevice for MemDev {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        buf.copy_from_slice(&b[start..start + buf.len()]);
-        Ok(())
-    }
-    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
-        let mut b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        b[start..start + buf.len()].copy_from_slice(buf);
-        Ok(())
-    }
-    fn size_bytes(&self) -> u64 {
-        IMAGE_BYTES
-    }
-    fn is_writable(&self) -> bool {
-        true
-    }
-    fn flush(&self) -> Result<()> {
-        Ok(())
-    }
-}
-
 /// Mount a journaled volume whose JBD2 superblock declares
 /// `max_len(inode_blocks)`. A writable mount opens the journal writer, so
 /// this is where the bound is met.
 fn mount_with_maxlen(max_len: impl Fn(u64) -> u32) -> Result<Filesystem> {
-    let dev = Arc::new(MemDev {
-        bytes: Mutex::new(vec![0u8; IMAGE_BYTES as usize]),
-    });
+    let dev = ImageDev::new("journal-maxlen-bound", IMAGE_BYTES);
     mkfs::format_filesystem_with_flavor(
         dev.as_ref(),
         None,

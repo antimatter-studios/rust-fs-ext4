@@ -20,6 +20,10 @@ use fs_ext4::error::{Error as Ext4Error, Result as Ext4Result};
 ///
 /// The default `write_at` refuses, which is the right answer here and
 /// keeps the fuzzing read-only.
+///
+/// In memory on purpose: the bytes are the fuzzer's own input, already in
+/// memory where libFuzzer put them, and a file per case would only slow
+/// the fuzzing down.
 pub struct Bytes(pub Vec<u8>);
 
 impl BlockDevice for Bytes {

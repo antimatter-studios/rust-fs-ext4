@@ -348,11 +348,11 @@ mod tests {
     use super::*;
     use crate::features::FsFlavor;
     use crate::salvage::find_superblock;
-    use crate::salvage::test_volume::Memory;
+    use crate::salvage::test_volume::TestVolume;
 
     #[test]
     fn a_volume_without_a_journal_has_nothing_to_scan() {
-        let memory = Memory::format(FsFlavor::Ext4, 32, 2048);
+        let memory = TestVolume::format(FsFlavor::Ext4, 32, 2048);
         let sb = find_superblock(&*memory).unwrap().superblock.unwrap();
         let scan = scan_journal(&*memory, &sb).unwrap();
         assert!(scan.superblock.is_none());
@@ -362,7 +362,7 @@ mod tests {
 
     #[test]
     fn the_crates_own_journalled_writes_are_found_committed() {
-        let memory = Memory::format(FsFlavor::Ext3, 8, 1024);
+        let memory = TestVolume::format(FsFlavor::Ext3, 8, 1024);
         {
             let fs = memory.mount();
             fs.apply_mkdir("/d", 0o755).unwrap();
@@ -377,7 +377,7 @@ mod tests {
 
     #[test]
     fn a_journal_superblock_with_a_wrong_magic_is_a_fault() {
-        let memory = Memory::format(FsFlavor::Ext3, 8, 1024);
+        let memory = TestVolume::format(FsFlavor::Ext3, 8, 1024);
         let sb = find_superblock(&*memory).unwrap().superblock.unwrap();
         let at = scan_journal(&*memory, &sb)
             .unwrap()

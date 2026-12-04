@@ -2,54 +2,25 @@
 //! (`eh_max`), which is the block's last four bytes only where a whole number of
 //! entries fits. In 2, 8 and 32 KiB blocks it is four bytes earlier.
 //!
-//! The place and the sum are worked out here from the format, on volumes in memory, so
+//! The place and the sum are worked out here from the format, on scratch volumes, so
 //! no tool or guest is needed. `tests/extent_block_checksum_oracle.rs` asks e2fsprogs.
 
+use crate::image_device::ImageDev;
 use fs_ext4::block_io::BlockDevice;
 use fs_ext4::checksum::linux_crc32c;
 use fs_ext4::{Error, Filesystem};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 const SIZES: [u32; 7] = [1024, 2048, 4096, 8192, 16384, 32768, 65536];
 
-struct Mem(Mutex<Vec<u8>>);
-
-impl BlockDevice for Mem {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> fs_ext4::Result<()> {
-        let bytes = self.0.lock().unwrap();
-        let at = offset as usize;
-        let from = bytes.get(at..at + buf.len()).ok_or(Error::OutOfBounds)?;
-        buf.copy_from_slice(from);
-        Ok(())
-    }
-    fn write_at(&self, offset: u64, buf: &[u8]) -> fs_ext4::Result<()> {
-        let mut bytes = self.0.lock().unwrap();
-        let at = offset as usize;
-        let to = bytes
-            .get_mut(at..at + buf.len())
-            .ok_or(Error::OutOfBounds)?;
-        to.copy_from_slice(buf);
-        Ok(())
-    }
-    fn size_bytes(&self) -> u64 {
-        self.0.lock().unwrap().len() as u64
-    }
-    fn is_writable(&self) -> bool {
-        true
-    }
-    fn flush(&self) -> fs_ext4::Result<()> {
-        Ok(())
-    }
-}
-
-fn volume(bs: u32) -> Arc<Mem> {
+fn volume(bs: u32) -> Arc<ImageDev> {
     let bytes = (bs as usize * 8192).clamp(8 << 20, 64 << 20);
-    let disk = Arc::new(Mem(Mutex::new(vec![0; bytes])));
+    let disk = ImageDev::new("extent-block-checksum", bytes as u64);
     fs_ext4::mkfs::format_filesystem(&*disk, None, Some([7; 16]), bytes as u64, bs).unwrap();
     disk
 }
 
-fn mount(disk: &Arc<Mem>) -> Filesystem {
+fn mount(disk: &Arc<ImageDev>) -> Filesystem {
     Filesystem::mount(disk.clone() as Arc<dyn BlockDevice>).unwrap()
 }
 
@@ -62,7 +33,7 @@ struct Found {
     right: u32,
 }
 
-fn found(fs: &Filesystem, disk: &Mem, ino: u32) -> Found {
+fn found(fs: &Filesystem, disk: &ImageDev, ino: u32) -> Found {
     let (inode, _) = fs.read_inode_verified(ino).unwrap();
     let root = &inode.block;
     assert_eq!(root[..2], [0x0a, 0xf3]);
@@ -126,7 +97,7 @@ fn scattered_folder(fs: &Filesystem) -> u32 {
     dir
 }
 
-fn assert_right(fs: &Filesystem, disk: &Mem, ino: u32, what: &str) {
+fn assert_right(fs: &Filesystem, disk: &ImageDev, ino: u32, what: &str) {
     let f = found(fs, disk, ino);
     assert_eq!(
         f.stored, f.right,
@@ -177,7 +148,7 @@ fn a_folders_extent_block_has_its_checksum_after_its_last_slot() {
 
 /// Make `/f`'s extent block what `writer` would have left: `true` the format's own
 /// place for the sum, `false` the end of the block, where this driver used to put it.
-fn rewrite(disk: &Arc<Mem>, ino: u32, after_slots: bool) {
+fn rewrite(disk: &Arc<ImageDev>, ino: u32, after_slots: bool) {
     let fs = mount(disk);
     let f = found(&fs, disk, ino);
     let bs = fs.sb.block_size() as usize;
