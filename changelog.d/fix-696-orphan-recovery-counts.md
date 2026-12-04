@@ -12,3 +12,10 @@
   group's free counts from the bitmaps it updates, and sets the superblock's
   totals from the sum over the group descriptors, so a retry ends with the
   same counts however much of the earlier attempt reached the disk (#696).
+- **Orphan recovery retried after a cut no longer drops a shared xattr
+  block's reference twice.** Without a journal, a retry after a cut that had
+  written the orphan's shared xattr block but not cleared the orphan lowered
+  the block's reference count again, and at a count of one freed the block
+  under the file still using it. A retry now takes the count from the inodes
+  that still name the block, and the block is written before the orphan's
+  inode, so the count ends right whatever the cut (#706).

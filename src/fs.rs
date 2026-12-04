@@ -1514,7 +1514,7 @@ impl Filesystem {
             if let Some((ino, dtime)) = unstamped.take() {
                 self.buffer_stamp_dtime(&mut buf, ino, dtime)?;
             }
-            let Some((_freed, final_dtime, deleted)) =
+            let Some((xattr_block, final_dtime, deleted)) =
                 self.buffer_recover_orphan(&mut buf, orphan_ino, next)?
             else {
                 // AN ORPHAN THIS CANNOT RECLAIM STAYS AT THE HEAD (CodeRabbit
@@ -1552,9 +1552,22 @@ impl Filesystem {
             // inode still whole, and the inode table and the superblock
             // after; a cut in the first leaves a retry that frees the same
             // blocks again and recounts.
+            //
+            // The xattr block goes in a commit of its own between them
+            // (#706). Lowering a shared block's `h_refcount` cannot be
+            // repeated safely, so a retry recounts it instead whenever the
+            // orphan's inode bit is already clear -- which the first commit
+            // guarantees is so before the count is ever written. Written
+            // before the inode, a cut after it leaves the inode still naming
+            // the block for the recount to see.
             if self.journal.is_none() {
                 let naming = self.split_off_inode_tables_and_superblock(&mut buf);
+                let mut xattr = BlockBuffer::new(bs);
+                if let Some(bytes) = buf.dirty.remove(&xattr_block) {
+                    xattr.put(xattr_block, bytes);
+                }
                 self.commit_block_buffer(buf)?;
+                self.commit_block_buffer(xattr)?;
                 self.commit_block_buffer(naming)?;
             } else {
                 self.commit_block_buffer(buf)?;
@@ -1606,8 +1619,9 @@ impl Filesystem {
     }
 
     /// Reclaim one chain member into `buf`, leaving `link` in its
-    /// `i_dtime`. Returns the blocks freed, the `i_dtime` the member ends
-    /// with, and whether the inode itself was freed; `None`, having touched
+    /// `i_dtime`. Returns the xattr block it released (0 for none), the
+    /// `i_dtime` the member ends with, and whether the inode itself was
+    /// freed; `None`, having touched
     /// nothing, for a member this cannot reclaim whole -- one that does not
     /// parse, one whose indirect tree cannot be read or points outside the
     /// filesystem, or one whose extent tree the truncate planner does not
@@ -1619,6 +1633,10 @@ impl Filesystem {
         link: u32,
     ) -> Result<Option<(u64, u32, bool)>> {
         let bs = self.sb.block_size();
+        // A first attempt finds the orphan still allocated. Its bit already
+        // clear means an earlier attempt was cut after its bitmaps, and may
+        // or may not have released the xattr block too (#706).
+        let retried = !self.inode_bit_is_set(orphan_ino)?;
         // Read the orphan's raw bytes (skip csum verify — orphan
         // inodes routinely carry stale csums by design).
         let mut raw = self.read_inode_raw(orphan_ino)?;
@@ -1631,16 +1649,14 @@ impl Filesystem {
         // truncate, not a deletion. Finish the truncate and leave
         // the file alone.
         if parsed.links_count != 0 {
-            let Some(freed) =
-                self.buffer_finish_interrupted_truncate(buf, orphan_ino, &parsed, raw)?
+            let Some(_) = self.buffer_finish_interrupted_truncate(buf, orphan_ino, &parsed, raw)?
             else {
                 return Ok(None);
             };
             self.buffer_stamp_dtime(buf, orphan_ino, link)?;
-            return Ok(Some((freed, 0, false)));
+            return Ok(Some((0, 0, false)));
         }
 
-        let mut freed = 0u64;
         // LEGACY INDIRECT: every ext2 and ext3 file. Its data blocks and
         // the indirect blocks that map them are freed with it, as far as
         // its size reaches -- the bound the kernel's truncate uses -- in
@@ -1679,21 +1695,27 @@ impl Filesystem {
                 return Ok(None);
             }
             for run in &tree.data_runs {
-                freed += self.buffer_free_block_run_and_bgd(buf, run.start, run.len as u64)?;
+                self.buffer_free_block_run_and_bgd(buf, run.start, run.len as u64)?;
             }
             for &block in &tree.indirect_blocks {
-                freed += self.buffer_free_block_run_and_bgd(buf, block, 1)?;
+                self.buffer_free_block_run_and_bgd(buf, block, 1)?;
             }
         }
         if parsed.has_extents() {
             let Ok(runs) = self.extent_tree_runs(orphan_ino, &parsed) else {
                 return Ok(None);
             };
-            freed += self.buffer_free_runs(buf, &runs)?;
+            self.buffer_free_runs(buf, &runs)?;
         }
-        // Its xattr block: freed, or one reference fewer if shared.
+        // Its xattr block: freed, or one reference fewer if shared. On a
+        // retry the reference may already be gone, so the count is taken
+        // from the inodes that still name the block instead.
         if parsed.file_acl != 0 {
-            freed += self.buffer_release_xattr_block(buf, parsed.file_acl)?;
+            if retried {
+                self.buffer_recount_xattr_block(buf, orphan_ino, parsed.file_acl)?;
+            } else {
+                self.buffer_release_xattr_block(buf, parsed.file_acl)?;
+            }
         }
         // Free the inode bitmap slot + BGD free_inodes++.
         self.buffer_free_inode_slot(buf, orphan_ino)?;
@@ -1709,7 +1731,67 @@ impl Filesystem {
         raw[0x64..0x68].copy_from_slice(&old_gen.to_le_bytes());
         self.finalize_inode_raw(orphan_ino, old_gen, &mut raw)?;
         self.buffer_write_inode(buf, orphan_ino, &raw)?;
-        Ok(Some((freed, self.dtime_now(), true)))
+        Ok(Some((parsed.file_acl, self.dtime_now(), true)))
+    }
+
+    /// Set the external xattr block `block_nr`'s `h_refcount` to the number
+    /// of allocated inodes other than `orphan` that name it, or free it when
+    /// none does (#706).
+    ///
+    /// For a recovery retried after a cut, which cannot tell whether the
+    /// earlier attempt already dropped the orphan's reference: lowering the
+    /// count again left it one below the files using it, and at one freed
+    /// the block under a live file. This walks every allocated inode, which
+    /// is costly, and runs only on that retry.
+    fn buffer_recount_xattr_block(
+        &self,
+        buf: &mut BlockBuffer,
+        orphan: u32,
+        block_nr: u64,
+    ) -> Result<()> {
+        let mut block = self.buffer_read_xattr_block(buf, block_nr)?;
+        let ipg = self.sb.inodes_per_group;
+        let groups = self.allocation_groups();
+        let mut names = 0u32;
+        for gi in 0..groups.len() {
+            let group = &groups[gi];
+            if group.flags().contains(bgd::BgdFlags::INODE_UNINIT) {
+                continue;
+            }
+            let bitmap = self.read_block(group.inode_bitmap)?;
+            for bit in 0..ipg {
+                let Some(byte) = bitmap.get((bit / 8) as usize) else {
+                    break;
+                };
+                if byte & (1 << (bit % 8)) == 0 {
+                    continue;
+                }
+                let ino = gi as u32 * ipg + bit + 1;
+                if ino == orphan {
+                    continue;
+                }
+                let raw = self.read_inode_raw(ino)?;
+                if raw.len() < 0x78 {
+                    continue;
+                }
+                let lo = u64::from(u32::from_le_bytes(raw[0x68..0x6C].try_into().unwrap()));
+                let hi = u64::from(u16::from_le_bytes(raw[0x76..0x78].try_into().unwrap()));
+                if (hi << 32) | lo == block_nr {
+                    names += 1;
+                }
+            }
+        }
+        if names == 0 {
+            buf.dirty.remove(&block_nr);
+            self.buffer_free_block_run_and_bgd(buf, block_nr, 1)?;
+            return Ok(());
+        }
+        block[4..8].copy_from_slice(&names.to_le_bytes());
+        if self.csum.enabled {
+            self.csum.patch_xattr_block(block_nr, &mut block);
+        }
+        buf.put(block_nr, block);
+        Ok(())
     }
 
     /// Finish a `truncate()` that a crash interrupted, for an orphan that
@@ -9951,6 +10033,116 @@ mod tests {
                 failures.push(format!(
                     "cut {cut}: group 1 has {free1} free blocks, {free1_before} before the orphan"
                 ));
+            }
+            if cut >= written {
+                break;
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(total.unwrap_or(0) > 2, "recovery must span several writes");
+    }
+
+    /// Unjournaled recovery of an orphan that shares its xattr block with a
+    /// live file, cut after every write, leaves the block's reference count
+    /// equal to the inodes that name it (#706).
+    ///
+    /// The reference is dropped by lowering `h_refcount`, which is not
+    /// idempotent: a cut after the xattr block was written and before the
+    /// orphan's inode was cleared made the retry lower it again, to a count
+    /// one below the files using it, and the next delete of the live file
+    /// would free a block still named. At a count of one the retry freed the
+    /// block outright under the live file.
+    #[test]
+    fn unjournaled_recovery_of_an_orphan_sharing_an_xattr_block_survives_every_cut() {
+        let dev = formatted();
+        let (planted, keep, shared) = {
+            let fs = mount(&dev);
+            assert!(fs.journal.is_none(), "fixture: the unjournaled path");
+            let keep = fs.apply_create("/keep", 0o644).expect("create keep");
+            // Too large for the inode, so it goes to an external block.
+            fs.apply_setxattr("/keep", "user.big", &[0x5A; 1500])
+                .expect("setxattr");
+            let ino = fs.apply_create("/gone.txt", 0o644).expect("create");
+            fs.apply_pwrite("/gone.txt", 0, &[0xAB; 3 * BS as usize])
+                .expect("write");
+            let (kept, _) = fs.read_inode_verified(keep).expect("keep");
+            assert_ne!(kept.file_acl, 0, "fixture: an external xattr block");
+            (ino, keep, kept.file_acl)
+        };
+        {
+            // Share it: the orphan names the same block, which counts two.
+            let fs = mount(&dev);
+            let mut buf = BlockBuffer::new(fs.sb.block_size());
+            let (inode, mut raw) = fs.read_inode_verified(planted).expect("orphan");
+            raw[0x68..0x6C].copy_from_slice(&(shared as u32).to_le_bytes());
+            raw[0x76..0x78].copy_from_slice(&((shared >> 32) as u16).to_le_bytes());
+            let sectors =
+                u32::from_le_bytes(raw[0x1C..0x20].try_into().unwrap()) + fs.sb.block_size() / 512;
+            raw[0x1C..0x20].copy_from_slice(&sectors.to_le_bytes());
+            fs.finalize_inode_raw(planted, inode.generation, &mut raw)
+                .expect("finalize");
+            fs.buffer_write_inode(&mut buf, planted, &raw)
+                .expect("write inode");
+            let block = buf.get_mut(&fs, shared).expect("xattr block");
+            block[4..8].copy_from_slice(&2u32.to_le_bytes());
+            fs.csum.patch_xattr_block(shared, block);
+            let (root, _) = fs.read_inode_verified(2).expect("root");
+            fs.buffer_remove_dir_entry(&mut buf, 2, &root, b"gone.txt")
+                .expect("remove the name");
+            fs.commit_block_buffer(buf).expect("commit");
+            plant_orphan(&fs, planted, 0, None);
+        }
+        let snapshot = dev.bytes.lock().unwrap().clone();
+
+        let mut total = None;
+        let mut failures = Vec::new();
+        for cut in 0.. {
+            let image = MemDev::new(VOL);
+            *image.bytes.lock().unwrap() = snapshot.clone();
+            let crash = std::sync::Arc::new(CrashDev {
+                inner: image.clone(),
+                budget: cut,
+                writes: std::sync::atomic::AtomicUsize::new(0),
+            });
+            drop(Filesystem::mount(crash.clone()).expect("mount through the cut"));
+            let written = crash.writes.load(std::sync::atomic::Ordering::SeqCst);
+            total.get_or_insert(written);
+
+            drop(mount(&image));
+            let fs = mount(&image);
+            if !fs.orphan_list().expect("orphan_list").is_empty() {
+                failures.push(format!("cut {cut}: the orphan is still on the chain"));
+            }
+            if fs.inode_bit_is_set(planted).expect("inode bitmap") {
+                failures.push(format!("cut {cut}: the orphan is still allocated"));
+            }
+            let block = fs.read_block(shared).expect("xattr block");
+            let refs = u32::from_le_bytes(block[4..8].try_into().unwrap());
+            if refs != 1 {
+                failures.push(format!(
+                    "cut {cut}: h_refcount {refs}, named by one inode (the live file)"
+                ));
+            }
+            let group = ((shared - u64::from(fs.sb.first_data_block))
+                / u64::from(fs.sb.blocks_per_group)) as usize;
+            let bit =
+                (shared - u64::from(fs.sb.first_data_block)) % u64::from(fs.sb.blocks_per_group);
+            let bitmap = fs
+                .read_block(fs.groups[group].block_bitmap)
+                .expect("bitmap");
+            if bitmap[(bit / 8) as usize] & (1 << (bit % 8)) == 0 {
+                failures.push(format!("cut {cut}: the live file's xattr block was freed"));
+            }
+            if let Err(e) = crate::xattr::check_external_block(&fs.csum, shared, &block) {
+                failures.push(format!("cut {cut}: the live file's xattr block: {e:?}"));
+            }
+            let (kept, _) = fs.read_inode_verified(keep).expect("keep");
+            if kept.file_acl != shared {
+                failures.push(format!("cut {cut}: the live file lost its xattr block"));
+            }
+            let report = crate::fsck::audit(&fs, u32::MAX, u32::MAX).expect("audit");
+            if !report.anomalies.is_empty() {
+                failures.push(format!("cut {cut}: {:?}", report.anomalies));
             }
             if cut >= written {
                 break;
