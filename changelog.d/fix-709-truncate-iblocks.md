@@ -6,8 +6,9 @@
   after a cut that had written the file's extent leaf and bitmaps but not its
   inode freed nothing and kept the old count, which `e2fsck` reports as
   "i_blocks is X, should be Y". Recovery now sets `i_blocks` from what the
-  file holds after the truncate: its data blocks, its extent tree blocks and
-  its xattr block (#709).
+  file holds after the truncate: its data blocks, its extent tree blocks, its
+  xattr block and the blocks of any xattr value held in an EA inode, which are
+  charged to the file that owns the value (#709).
 
 ### Added
 

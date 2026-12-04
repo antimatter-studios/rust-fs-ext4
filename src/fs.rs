@@ -1890,7 +1890,7 @@ impl Filesystem {
                     dev: self.dev.as_ref(),
                     block_size: bs,
                 };
-                let held = crate::fsck::blocks_held(&staged, self.sb.block_size(), &cut)?;
+                let held = crate::fsck::blocks_held(&staged, &self.sb, &cut, &raw)?;
                 let new_blocks = crate::fsck::i_blocks_for(&self.sb, &cut, held);
                 Self::patch_inode_size_and_blocks(&mut raw, parsed.size, new_blocks)?;
             }
@@ -10221,6 +10221,100 @@ mod tests {
         );
     }
 
+    /// An `ea_inode` volume holding `/owner.txt` with `blocks` data blocks
+    /// and an in-inode xattr whose 5000-byte value is the body of EA inode
+    /// `/value.bin`. The owner's `i_blocks` counts its data and the value's
+    /// two blocks, as e2fsprogs charges an EA-inode value to its owner
+    /// (review of #715). Returns the device and the owner's inode.
+    fn ea_inode_owner_volume(blocks: u64) -> (std::sync::Arc<MemDev>, u32) {
+        const VALUE: u32 = 5000;
+        let dev = formatted();
+        let owner = {
+            let fs = mount(&dev);
+            let owner = fs.apply_create("/owner.txt", 0o644).expect("create");
+            fs.apply_pwrite(
+                "/owner.txt",
+                0,
+                &vec![0xAB; (blocks * u64::from(BS)) as usize],
+            )
+            .expect("write");
+            let ea = fs.apply_create("/value.bin", 0o644).expect("create ea");
+            fs.apply_pwrite("/value.bin", 0, &[0x5A; VALUE as usize])
+                .expect("write value");
+            mark_as_ea_inode(&fs, ea);
+            plant_ea_inode_xattr(&fs, owner, "user.big", ea, &[0xEE; 16]);
+            let (inode, mut raw) = fs.read_inode_verified(owner).expect("owner");
+            let at = 128 + usize::from(u16::from_le_bytes([raw[128], raw[129]])) + 4;
+            raw[at + 8..at + 12].copy_from_slice(&VALUE.to_le_bytes());
+            let charge = u64::from(VALUE.div_ceil(BS)) * u64::from(BS / 512);
+            Filesystem::patch_inode_size_and_blocks(&mut raw, inode.size, inode.blocks + charge)
+                .expect("patch");
+            let mut buf = BlockBuffer::new(BS);
+            fs.finalize_inode_raw(owner, inode.generation, &mut raw)
+                .expect("finalize");
+            fs.buffer_write_inode(&mut buf, owner, &raw)
+                .expect("write inode");
+            fs.commit_block_buffer(buf).expect("commit");
+            owner
+        };
+        set_incompat_bit(&dev, crate::features::Incompat::EA_INODE.bits());
+        (dev, owner)
+    }
+
+    /// The audit charges an EA-inode value to the inode that owns it, so a
+    /// clean `ea_inode` volume is clean, and an owner whose `i_blocks`
+    /// leaves the charge out is reported (review of #715).
+    #[test]
+    fn the_audit_counts_an_ea_inode_value_in_its_owners_i_blocks() {
+        let (dev, owner) = ea_inode_owner_volume(3);
+        let fs = mount(&dev);
+        let (inode, mut raw) = fs.read_inode_verified(owner).expect("owner");
+        assert_eq!(inode.blocks, 5 * u64::from(BS / 512), "fixture: i_blocks");
+        let report = crate::fsck::audit(&fs, u32::MAX, u32::MAX).expect("audit");
+        assert!(report.anomalies.is_empty(), "{:?}", report.anomalies);
+
+        Filesystem::patch_inode_size_and_blocks(&mut raw, inode.size, 3 * u64::from(BS / 512))
+            .expect("patch");
+        let mut buf = BlockBuffer::new(BS);
+        fs.finalize_inode_raw(owner, inode.generation, &mut raw)
+            .expect("finalize");
+        fs.buffer_write_inode(&mut buf, owner, &raw)
+            .expect("write inode");
+        fs.commit_block_buffer(buf).expect("commit");
+        let report = crate::fsck::audit(&fs, u32::MAX, u32::MAX).expect("audit");
+        assert_eq!(
+            report.anomalies,
+            vec![crate::fsck::Anomaly::BlocksCountWrong {
+                ino: owner,
+                stored: 3 * u64::from(BS / 512),
+                held: 5 * u64::from(BS / 512),
+            }]
+        );
+    }
+
+    /// Recovery of a truncate orphan that owns an EA-inode value keeps the
+    /// value's charge in `i_blocks` (review of #715): counting only the
+    /// tree and the xattr block wrote two blocks too few.
+    #[test]
+    fn recovering_a_truncate_orphan_keeps_its_ea_inode_charge() {
+        let (dev, owner) = ea_inode_owner_volume(4);
+        {
+            let fs = mount(&dev);
+            plant_orphan(&fs, owner, 1, Some(u64::from(BS)));
+        }
+        let fs = mount(&dev);
+        assert!(fs.orphan_list().expect("orphan_list").is_empty());
+        let (inode, _) = fs.read_inode_verified(owner).expect("owner");
+        assert_eq!(inode.size, u64::from(BS));
+        assert_eq!(
+            inode.blocks,
+            3 * u64::from(BS / 512),
+            "one data block and the value's two"
+        );
+        let report = crate::fsck::audit(&fs, u32::MAX, u32::MAX).expect("audit");
+        assert!(report.anomalies.is_empty(), "{:?}", report.anomalies);
+    }
+
     /// Unjournaled recovery of a truncate orphan whose extent leaf is
     /// rewritten, not freed, cut after every write, leaves `i_blocks`
     /// counting what the tree holds (#709).
@@ -10585,12 +10679,32 @@ mod tests {
             .expect("write sb");
     }
 
+    /// Free the blocks `dir` holds and zero its `i_blocks` in `raw`, as
+    /// turning it into an inline directory leaves it: an inline-data inode
+    /// holds no block, and Linux stores `i_blocks` 0 for one
+    /// (`ext4-inline.img`).
+    fn release_blocks_for_inline(fs: &Filesystem, dir: u32, raw: &mut [u8]) {
+        let (inode, _) = fs.read_inode_verified(dir).unwrap();
+        let mut buf = BlockBuffer::new(fs.sb.block_size());
+        let mut freed = 0;
+        for (start, len) in fs.extent_tree_runs(dir, &inode).unwrap() {
+            freed += fs
+                .buffer_free_block_run_and_bgd(&mut buf, start, len)
+                .unwrap();
+        }
+        fs.buffer_patch_sb_counters(&mut buf, freed as i64, 0)
+            .unwrap();
+        fs.commit_block_buffer(buf).unwrap();
+        Filesystem::patch_inode_size_and_blocks(raw, inode.size, 0).unwrap();
+    }
+
     /// Turn the directory `dir` (child of `parent`) into an inline-data
     /// directory the way the kernel lays one out: `i_block` holds the
     /// parent's inode number, then entries; `i_size` is 60. `entry`, if
     /// given, is `(inode, name, file_type)` placed as its one entry.
     fn make_inline_dir(fs: &Filesystem, dir: u32, parent: u32, entry: Option<(u32, &[u8], u8)>) {
         let (inode, mut raw) = fs.read_inode_verified(dir).unwrap();
+        release_blocks_for_inline(fs, dir, &mut raw);
         let mut flags = u32::from_le_bytes(raw[0x20..0x24].try_into().unwrap());
         flags &= !crate::inode::InodeFlags::EXTENTS.bits();
         flags |= crate::inode::InodeFlags::INLINE_DATA.bits();
@@ -13245,6 +13359,7 @@ mod tests {
         ) {
             assert_eq!(in_block.len(), 56, "i_block holds 56 bytes of entries");
             let (inode, mut raw) = fs.read_inode_verified(dir).unwrap();
+            release_blocks_for_inline(fs, dir, &mut raw);
             let flags =
                 (inode.flags & !InodeFlags::EXTENTS.bits()) | InodeFlags::INLINE_DATA.bits();
             raw[OFF_FLAGS..OFF_FLAGS + 4].copy_from_slice(&flags.to_le_bytes());

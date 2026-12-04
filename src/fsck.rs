@@ -171,8 +171,9 @@ pub enum Anomaly {
     /// format puts it. Only on `metadata_csum` volumes.
     ExtentBlockChecksumMisplaced { ino: u32, block: u64 },
     /// An inode's `i_blocks` does not count the blocks it holds: its data blocks, the
-    /// index and leaf blocks of its extent tree (or its indirect blocks), and its
-    /// external xattr block. e2fsck reports it as "i_blocks is X, should be Y".
+    /// index and leaf blocks of its extent tree (or its indirect blocks), its external
+    /// xattr block, and the blocks of each xattr value it owns in an EA inode. e2fsck
+    /// reports it as "i_blocks is X, should be Y".
     ///
     /// `stored` and `held` are in the inode's own `i_blocks` units: 512-byte sectors, or
     /// filesystem blocks for an inode flagged `HUGE_FILE` on a `huge_file` volume (the
@@ -540,9 +541,9 @@ fn audit_inner(
     let tick = Duration::from_millis(500);
     for (&ino, &count) in observed.iter() {
         match fs.read_inode_verified(ino) {
-            Ok((inode, _)) => {
+            Ok((inode, raw)) => {
                 audit_extent_blocks(fs, ino, &inode, on_finding, report);
-                audit_blocks_count(fs, ino, &inode, on_finding, report);
+                audit_blocks_count(fs, ino, &inode, &raw, on_finding, report);
                 let stored = inode.links_count;
                 if stored == 0 {
                     let a = Anomaly::DanglingEntry {
@@ -717,10 +718,11 @@ fn audit_blocks_count(
     fs: &Filesystem,
     ino: u32,
     inode: &Inode,
+    raw: &[u8],
     on_finding: &mut dyn FnMut(&Anomaly),
     report: &mut AuditReport,
 ) {
-    let Ok(held) = blocks_held(fs.dev.as_ref(), fs.sb.block_size(), inode) else {
+    let Ok(held) = blocks_held(fs.dev.as_ref(), &fs.sb, inode, raw) else {
         return;
     };
     let held = i_blocks_for(&fs.sb, inode, held);
@@ -749,16 +751,27 @@ pub(crate) fn i_blocks_for(sb: &Superblock, inode: &Inode, blocks: u64) -> u64 {
 
 /// How many filesystem blocks `inode` holds, as `i_blocks` counts them: the data
 /// blocks its extent tree or block map points at, the tree's index and leaf blocks or
-/// the map's indirect blocks, and its external xattr block. An inode whose data lives
-/// in `i_block` -- inline data, a fast symlink, a device -- holds no data blocks.
+/// the map's indirect blocks, its external xattr block, and, on an `ea_inode` volume,
+/// each of its xattr values held in an EA inode, charged to the owner as the value's
+/// length rounded up to whole blocks. An inode whose data lives in `i_block` -- inline
+/// data, a fast symlink, a device -- holds no data blocks. `raw` is the inode's bytes,
+/// for its in-inode xattrs.
+///
+/// The EA-inode charge was observed, not documented: on an `ea_inode` volume e2fsprogs
+/// made, `e2fsck -fn` accepts an owner's `i_blocks` only with each such value counted
+/// this way (review of #715).
 pub(crate) fn blocks_held(
     dev: &dyn crate::block_io::BlockDevice,
-    block_size: u32,
+    sb: &Superblock,
     inode: &Inode,
+    raw: &[u8],
 ) -> Result<u64> {
+    let block_size = sb.block_size();
     // A symlink target shorter than `i_block` is held in it (the format
-    // documentation, "Symbolic Links").
-    let fast_symlink = inode.is_symlink() && !inode.has_extents() && inode.size < 60;
+    // documentation, "Symbolic Links"). One of no length is not: e2fsck reads
+    // such a symlink's `i_block` as a block map.
+    let fast_symlink =
+        inode.is_symlink() && !inode.has_extents() && inode.size > 0 && inode.size < 60;
     let mapped = (inode.is_file() || inode.is_dir() || inode.is_symlink())
         && !inode.has_inline_data()
         && !fast_symlink;
@@ -773,7 +786,16 @@ pub(crate) fn blocks_held(
         map.data_runs.iter().map(|r| u64::from(r.len)).sum::<u64>()
             + map.indirect_blocks.len() as u64
     };
-    Ok(data + u64::from(inode.file_acl != 0))
+    let ea_inodes = if sb.feature_incompat & features::Incompat::EA_INODE.bits() != 0 {
+        crate::xattr::read_all(dev, inode, raw, sb.inode_size, block_size)?
+            .iter()
+            .filter(|e| e.value_inum != 0)
+            .map(|e| u64::from(e.value_size).div_ceil(u64::from(block_size)))
+            .sum()
+    } else {
+        0
+    };
+    Ok(data + u64::from(inode.file_acl != 0) + ea_inodes)
 }
 
 /// Whether an extent block's header and entries are sound: its magic, its entry count
