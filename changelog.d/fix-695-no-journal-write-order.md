@@ -13,5 +13,4 @@
   `BLOCK_UNINIT` or `INODE_UNINIT` now reaches the disk before anything that
   points into its group: written after, a cut left a file's new block or a
   new directory's inode in a group every reader took for empty, and the next
-  write handed it out again (#695). A cut inside a leaf
-  split can still leave the moved extents mapped twice (#704).
+  write handed it out again (#695).

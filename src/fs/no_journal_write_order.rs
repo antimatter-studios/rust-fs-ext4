@@ -112,15 +112,43 @@ fn read_file(image: &Arc<ImageDev>, ino: u32) -> std::result::Result<Vec<u8>, St
 }
 
 /// What the in-tree verifier finds wrong with `image`.
-fn verify_errors(image: &Arc<ImageDev>) -> Vec<String> {
+fn verify_errors(image: &Arc<ImageDev>, files: &[u32]) -> Vec<String> {
     let fs = match Filesystem::mount(image.clone()) {
         Ok(fs) => fs,
         Err(e) => return vec![format!("mount: {e:?}")],
     };
-    match crate::verify::verify(&fs) {
+    let mut errors = match crate::verify::verify(&fs) {
         Ok(report) => report.errors,
-        Err(e) => vec![format!("verify: {e:?}")],
+        Err(e) => return vec![format!("verify: {e:?}")],
+    };
+    // The verifier claims file data but does not check the allocation
+    // bits of the extent nodes themselves.
+    for &ino in files {
+        if let Ok(nodes) = extent_nodes(&fs, ino) {
+            for block in nodes {
+                match node_is_allocated(&fs, block) {
+                    Ok(true) => {}
+                    Ok(false) => errors.push(format!(
+                        "inode {ino}: extent node {block} is reachable but free"
+                    )),
+                    Err(e) => errors.push(format!("extent node {block} allocation: {e:?}")),
+                }
+            }
+        }
     }
+    errors
+}
+
+fn extent_nodes(fs: &Filesystem, ino: u32) -> Result<Vec<u64>> {
+    let (inode, _) = fs.read_inode_verified(ino)?;
+    crate::extent::collect_all_with_nodes(&inode.block, fs.dev.as_ref(), fs.sb.block_size())
+        .map(|(_, nodes)| nodes)
+}
+
+fn node_is_allocated(fs: &Filesystem, block: u64) -> Result<bool> {
+    let (group, bit, _) = fs.group_chunks(block, 1)?[0];
+    let bitmap = fs.committed_block_bitmap(group)?;
+    Ok(bitmap[(bit / 8) as usize] & (1 << (bit % 8)) != 0)
 }
 
 /// A formatted volume without a journal on a recording device, mounted.
@@ -192,7 +220,7 @@ fn every_cut(
                 )),
             }
         }
-        let errors = verify_errors(&image);
+        let errors = verify_errors(&image, files);
         if !errors.is_empty() {
             wrong.push(format!(
                 "cut after write {cut} of {}: verify: {errors:?}",
@@ -257,9 +285,18 @@ fn extent_growth_survives_write_cuts(pieces: u64, before: (u16, u16), after: (u1
     assert!(wrong.is_empty(), "{writes} writes:\n{}", wrong.join("\n"));
 }
 
+/// A 4 KiB node holds (4096 - 12) / 12 = 340 entries.
+const NODE_CAPACITY: u64 = (BLOCK - 12) / 12;
+
 #[test]
 fn extent_root_promotion_survives_write_cuts() {
     extent_growth_survives_write_cuts(4, (0, 4), (1, 1));
+}
+
+#[test]
+fn extent_index_root_promotion_survives_write_cuts() {
+    // Three half-full leaves and a full fourth leaf fill the inline index.
+    extent_growth_survives_write_cuts(NODE_CAPACITY + 3 * (NODE_CAPACITY / 2), (1, 4), (2, 2));
 }
 
 /// Punching the middle of the first of four extents needs a fifth entry,
@@ -380,7 +417,7 @@ fn a_cut_inside_a_write_into_an_uninit_group_leaves_no_live_block_free() {
             )),
             Err(e) => wrong.push(format!("cut after write {cut} of {}: {e}", writes.len())),
         }
-        let errors = verify_errors(&cut_dev);
+        let errors = verify_errors(&cut_dev, &[]);
         if !errors.is_empty() {
             wrong.push(format!(
                 "cut after write {cut} of {}: verify: {errors:?}",
@@ -445,7 +482,7 @@ fn a_cut_inside_a_mkdir_into_an_uninit_inode_group_leaves_no_live_inode_free() {
                 }
             }
         }
-        let errors = verify_errors(&cut_dev);
+        let errors = verify_errors(&cut_dev, &[]);
         if !errors.is_empty() {
             wrong.push(format!(
                 "cut after write {cut} of {}: verify: {errors:?}",
@@ -459,4 +496,74 @@ fn a_cut_inside_a_mkdir_into_an_uninit_inode_group_leaves_no_live_inode_free() {
         writes.len(),
         wrong.join("\n")
     );
+}
+
+/// A full leaf takes one more extent and splits in place (#704).
+#[test]
+fn extent_leaf_split_survives_write_cuts() {
+    extent_growth_survives_write_cuts(NODE_CAPACITY, (1, 1), (1, 2));
+}
+
+/// A full leaf takes one more extent: it splits into a new leaf the index
+/// in the inode must point at.
+#[test]
+fn a_cut_inside_a_leaf_split_leaves_the_old_or_the_new_file() {
+    // A 4 KiB leaf holds (4096 - 12) / 12 = 340 extents.
+    let before: Vec<u64> = (0..340).map(|i| i * 2).collect();
+    let (wrong, writes) = cut_every_write(&before, 1, 1);
+    assert!(wrong.is_empty(), "{writes} writes:\n{}", wrong.join("\n"));
+}
+
+/// The rightmost leaf and the index above it are both full. Cutting the
+/// next split must leave the entire old path or the entire new one visible.
+#[test]
+fn a_cut_inside_an_index_split_leaves_the_old_or_the_new_file() {
+    // At 1 KiB a node holds 84 entries. Appending splits each full leaf
+    // into 42 and 43. The root promoted at five leaves, leaving two
+    // under its left index. Fill the other index and its rightmost leaf.
+    const SMALL_BLOCK: u64 = 1024;
+    let size: u64 = 8 * 1024 * 1024;
+    let dev = RecordingDev::new(ImageDev::new("index-split", size));
+    crate::mkfs::format_filesystem_with_flavor(
+        dev.as_ref(),
+        None,
+        Some([0x60; 16]),
+        size,
+        SMALL_BLOCK as u32,
+        FsFlavor::Ext4,
+    )
+    .unwrap();
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    let ino = fs.apply_create("/f", 0o644).unwrap();
+    let pieces = (2 + 83) * 42 + 84;
+    for piece in 0..pieces {
+        fs.apply_pwrite_ino(ino, 2 * piece * SMALL_BLOCK, &[0x47; SMALL_BLOCK as usize])
+            .unwrap();
+    }
+    assert_eq!(shape(&fs, ino), (2, 2), "the tree before the write");
+    let before = fs.read_inode_verified(ino).unwrap().0.blocks;
+    let old_nodes = extent_nodes(&fs, ino).unwrap();
+    let free_before = Superblock::read(dev.as_ref()).unwrap().free_blocks_count;
+    let (wrong, writes) = every_cut(&dev, fs, &[ino], |fs| {
+        let offset = (2 * pieces - 3) * SMALL_BLOCK;
+        fs.apply_pwrite_ino(ino, offset, &[0xa5; SMALL_BLOCK as usize])
+            .unwrap();
+        assert_eq!(shape(fs, ino), (2, 3), "the tree after the write");
+    });
+    assert!(wrong.is_empty(), "{writes} writes:\n{}", wrong.join("\n"));
+
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    let after = fs.read_inode_verified(ino).unwrap().0.blocks;
+    assert_eq!(after - before, 3 * (SMALL_BLOCK / 512));
+    let new_nodes = extent_nodes(&fs, ino).unwrap();
+    let retired: Vec<_> = old_nodes
+        .iter()
+        .filter(|node| !new_nodes.contains(node))
+        .collect();
+    assert_eq!(retired.len(), 2);
+    for &block in retired {
+        assert!(!node_is_allocated(&fs, block).unwrap());
+    }
+    let free_after = Superblock::read(dev.as_ref()).unwrap().free_blocks_count;
+    assert_eq!(free_before - free_after, 3);
 }
