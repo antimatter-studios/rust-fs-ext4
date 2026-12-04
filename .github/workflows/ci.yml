@@ -371,6 +371,11 @@ jobs:
     needs: [fixtures, test-gate]
     runs-on: ${{ needs.test-gate.outputs.runner }}
     timeout-minutes: 90
+    env:
+      # Keep the debug overflow checks and optimized tests. Save the bytes
+      # from generating, restoring and repacking their line tables here.
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_TEST_OPT_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
       - name: Ensure C toolchain packages
@@ -381,6 +386,8 @@ jobs:
         run: chore siblings
       - name: Install pinned Rust
         run: scripts/ci-install-rust.sh --component rustfmt --component clippy
+      - name: Before Cargo cache restore
+        run: bash scripts/ci-oracle-io.sh
       - name: Cache cargo
         uses: actions/cache@v4
         with:
@@ -388,8 +395,10 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-x86_64-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-x86_64-cargo-
+          key: ${{ runner.os }}-x86_64-oracle-no-line-tables-v1-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-x86_64-oracle-no-line-tables-v1-
+      - name: After Cargo cache restore
+        run: bash scripts/ci-oracle-io.sh
       - name: Upstream virtiofsd 1.14.0
         # Ubuntu 24.04 packages virtiofsd 1.10.0, which never answers a
         # non-UTF-8 xattr name (fs-linux-test-harness #274). The tag must
@@ -427,11 +436,19 @@ jobs:
             sudo chmod +x "$path"
             echo "poisoned $path"
           done
+      - name: After VM prerequisites and fixture download
+        run: bash scripts/ci-oracle-io.sh
       - name: chore lint
         run: chore lint
+      - name: Before the test tiers
+        run: bash scripts/ci-oracle-io.sh
       - name: chore test
         id: tier
+        env:
+          FS_EXT4_KERNEL_TMPFS: "1"
         run: chore test
+      - name: After the test tiers
+        run: bash scripts/ci-oracle-io.sh
       - name: Keep the tier logs
         # A quiet tier writes its detail to tmp/logs/<tier>.log and prints a
         # verdict; without this the detail dies with the runner and the only
