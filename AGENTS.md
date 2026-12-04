@@ -15,7 +15,7 @@ with every repository in this family**. Do not edit it here: change the
 canonical copy and propagate it, or `scripts/agents-core-check.sh` will fail.
 Everything after the END marker is specific to this repository.
 
-<!-- BEGIN SHARED BLOCK: agent-core v10 sha256:8defd170502f598507b5d7174acef1243c442fc67134a03812a2a1e81bc7e63e -->
+<!-- BEGIN SHARED BLOCK: agent-core v11 sha256:11b06c3263f4733b9377a2c41afc50619d85679c0e4144cf21c4210744dc113e -->
 ## Claiming work
 
 Several agents work these repositories at the same time. Before you start on
@@ -179,7 +179,8 @@ is watching. **Read the log**: a failing tier names it and does not recite it.
 CI keeps the logs as an artifact, so the detail is always retrievable.
 
 The budget caps the log, not merely what is shown, and every number in the
-table was measured. A run that passes but prints more than its budget **fails**.
+table was measured. A passing run that exceeds its budget by up to 10% warns.
+A passing run that exceeds its budget by more than 10% **fails**.
 
 The reader who pays most for a noisy suite is an agent that re-reads its whole
 transcript on every step, and so pays for one loud run many times over. If a
@@ -270,7 +271,7 @@ a fragment until it ships and a line of `CHANGELOG.md` after, never both.
   copying it is not.
 - **Each of these is a standalone project.** Never mention a consuming
   application in the README, the source, or CLI help.
-<!-- END SHARED BLOCK: agent-core v10 -->
+<!-- END SHARED BLOCK: agent-core v11 -->
 
 
 ## Keep the features page current

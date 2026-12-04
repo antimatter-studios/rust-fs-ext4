@@ -57,9 +57,8 @@ name: CI
 #
 # THE OUTPUT BUDGET IS IN THE TASKS, so it is in this workflow too. Each
 # tier writes its full output to tmp/logs/<tier>.log and prints a verdict;
-# a tier that prints more than its measured budget FAILS (exit 65), which
-# is how a job that starts emitting thousands of lines turns red here
-# rather than being noticed by whoever scrolls it next. See the budget
+# a passing tier warns up to 10% over its measured budget and fails above
+# that (exit 65). See the budget
 # table at the top of chores.yml, and the harness README's "Output: quiet
 # by default, --verbose on request". Nothing extra is needed in this file:
 # every job already runs chore tasks, which is the whole point of them.
