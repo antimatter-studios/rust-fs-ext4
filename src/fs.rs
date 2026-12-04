@@ -9945,7 +9945,7 @@ mod tests {
     fn unjournaled_recovery_of_an_orphan_whose_blocks_are_in_another_group_survives_every_cut() {
         const V: u64 = 64 * 1024 * 1024;
         const SMALL: u64 = 2048;
-        let dev = MemDev::new(V);
+        let dev = ImageDev::new("fs", V);
         crate::mkfs::format_filesystem(dev.as_ref(), Some("orphan"), None, V, SMALL as u32)
             .expect("format");
         let group1_free_bits = |fs: &Filesystem| {
@@ -9998,13 +9998,12 @@ mod tests {
             fs.commit_block_buffer(buf).expect("commit");
             plant_orphan(&fs, planted, 0, None);
         }
-        let snapshot = dev.bytes.lock().unwrap().clone();
+        let snapshot = dev.snapshot();
 
         let mut total = None;
         let mut failures = Vec::new();
         for cut in 0.. {
-            let image = MemDev::new(V);
-            *image.bytes.lock().unwrap() = snapshot.clone();
+            let image = snapshot.snapshot();
             let crash = std::sync::Arc::new(CrashDev {
                 inner: image.clone(),
                 budget: cut,
@@ -10092,13 +10091,12 @@ mod tests {
             fs.commit_block_buffer(buf).expect("commit");
             plant_orphan(&fs, planted, 0, None);
         }
-        let snapshot = dev.bytes.lock().unwrap().clone();
+        let snapshot = dev.snapshot();
 
         let mut total = None;
         let mut failures = Vec::new();
         for cut in 0.. {
-            let image = MemDev::new(VOL);
-            *image.bytes.lock().unwrap() = snapshot.clone();
+            let image = snapshot.snapshot();
             let crash = std::sync::Arc::new(CrashDev {
                 inner: image.clone(),
                 budget: cut,
