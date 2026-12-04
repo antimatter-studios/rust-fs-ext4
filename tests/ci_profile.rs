@@ -1198,7 +1198,8 @@ fn a_log_upload_that_refuses_an_empty_path_waits_for_its_tier_to_run() {
 ///   GitHub's arm64 runners have no KVM. So no step of it may start a VM.
 /// - `unit` runs the tier that needs no tool and no fixture, which is
 ///   where the overflow handshake lives (the guard above).
-/// - `ci-ok` is the one required check. It runs `if: always()` and must
+/// - `ci-ok` is the one required check. It runs even after failed jobs on
+///   every event except a draft pull request, and must
 ///   need EVERY other job: a job it does not wait on can fail, or be
 ///   skipped, under a green required check. The set is computed from the
 ///   parsed jobs, so adding a job and forgetting ci-ok fails here.
@@ -1279,6 +1280,64 @@ fn every_ci_job_takes_its_runner_from_its_own_gate_job() {
             "jobs.{name} must take its runner from {gate_name}"
         );
     }
+}
+
+const READY_PR: &str = "github.event_name != 'pull_request' || !github.event.pull_request.draft";
+
+#[test]
+fn pull_request_workflows_skip_runner_allocation_for_drafts() {
+    let directory = workflow_path("ci.yml").parent().unwrap().to_path_buf();
+    let mut failures = Vec::new();
+    for entry in std::fs::read_dir(directory).expect("read the workflow directory") {
+        let path = entry.expect("read a workflow entry").path();
+        if !matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some("yml" | "yaml")
+        ) {
+            continue;
+        }
+        let text = read_or_panic(&path);
+        if !runs_on_pull_request(&parse_workflow(&text)) {
+            continue;
+        }
+        let document = load_document(&text, &path);
+        let types = field(&document, "on")
+            .and_then(|on| field(on, "pull_request"))
+            .and_then(|pr| field(pr, "types"))
+            .and_then(Yaml::as_sequence);
+        for event in ["opened", "synchronize", "reopened", "ready_for_review"] {
+            if !types.is_some_and(|types| types.iter().any(|ty| ty.as_str() == Some(event))) {
+                failures.push(format!(
+                    "{}: missing pull_request.types entry {event}",
+                    path.display()
+                ));
+            }
+        }
+
+        let jobs = field(&document, "jobs")
+            .and_then(Yaml::as_mapping)
+            .expect("a pull request workflow has jobs");
+        for (name, body) in jobs.iter() {
+            let name = name.as_str().expect("a job ID is a string");
+            let condition = field(body, "if").and_then(Yaml::as_str).unwrap_or_default();
+            let compact_condition: String = condition.split_whitespace().collect();
+            // A skipped dependency stops a job unless its condition
+            // overrides GitHub's implicit success() status check.
+            let overrides_success = ["always()", "cancelled()", "failure()", "success()"]
+                .iter()
+                .any(|function| compact_condition.contains(function));
+            if (needs_of(body).is_empty() || overrides_success)
+                && condition != READY_PR
+                && !condition.starts_with(&format!("({READY_PR}) && "))
+            {
+                failures.push(format!(
+                    "{}: jobs.{name} needs a draft guard",
+                    path.display()
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// The commits of rust-fs-core whose reusable workflows give every job its own
@@ -1508,9 +1567,8 @@ fn the_pr_gate_builds_fixtures_once_in_the_harness_vm_and_tests_both_architectur
     let ci_ok = job(&document, "ci-ok", &path);
     assert_eq!(
         field(ci_ok, "if").and_then(Yaml::as_str),
-        Some("always()"),
-        "jobs.ci-ok must run `if: always()`, or a failed job skips it and a skipped \
-         required check can read as passing"
+        Some(format!("({READY_PR}) && always()").as_str()),
+        "jobs.ci-ok must report even after a failed job, except on draft pull requests"
     );
     let mut others: Vec<String> = field(&document, "jobs")
         .map(keys_of)

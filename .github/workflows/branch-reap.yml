@@ -8,13 +8,14 @@ name: branch-reap
 # scripts/branch-reap.sh). GitHub's own delete-on-merge stays off: it deletes a branch a stacked pull request is still based on.
 on:
   pull_request:
-    types: [closed]
+    types: [opened, synchronize, reopened, ready_for_review, closed]
 
 permissions:
   contents: read
 
 jobs:
   reap:
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && github.event.action == 'closed'
     permissions:
       contents: write
       pull-requests: read
