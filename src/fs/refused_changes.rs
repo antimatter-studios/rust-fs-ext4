@@ -1,0 +1,139 @@
+//! A change that is refused leaves the volume byte for byte as it was, and
+//! no change writes or frees what another file or the filesystem holds.
+//!
+//! Every test compares the whole image before and after.
+
+use super::*;
+use crate::features::FsFlavor;
+
+const BS: u64 = 4096;
+
+pub(super) struct Image(Mutex<Vec<u8>>);
+
+impl Image {
+    pub(super) fn bytes(&self) -> Vec<u8> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl BlockDevice for Image {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let bytes = self.0.lock().unwrap();
+        let at = offset as usize;
+        buf.copy_from_slice(bytes.get(at..at + buf.len()).ok_or(Error::OutOfBounds)?);
+        Ok(())
+    }
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+        let mut bytes = self.0.lock().unwrap();
+        let at = offset as usize;
+        bytes
+            .get_mut(at..at + buf.len())
+            .ok_or(Error::OutOfBounds)?
+            .copy_from_slice(buf);
+        Ok(())
+    }
+    fn size_bytes(&self) -> u64 {
+        self.0.lock().unwrap().len() as u64
+    }
+    fn is_writable(&self) -> bool {
+        true
+    }
+}
+
+/// An ext4 volume of `volume` bytes on a device of `device` bytes.
+fn formatted(volume: u64, device: u64) -> Arc<Image> {
+    let dev = Arc::new(Image(Mutex::new(vec![0; device as usize])));
+    crate::mkfs::format_filesystem_with_flavor(
+        dev.as_ref(),
+        None,
+        Some([7; 16]),
+        volume,
+        BS as u32,
+        FsFlavor::Ext4,
+    )
+    .unwrap();
+    dev
+}
+
+fn volume() -> Arc<Image> {
+    formatted(16 << 20, 16 << 20)
+}
+
+fn mount(dev: &Arc<Image>) -> Filesystem {
+    Filesystem::mount(dev.clone()).unwrap()
+}
+
+/// `change` is refused, and the image afterwards is the image before.
+fn refused<T>(dev: &Arc<Image>, what: &str, change: impl FnOnce(&Filesystem) -> Result<T>) {
+    let before = dev.bytes();
+    let fs = mount(dev);
+    let answer = change(&fs);
+    drop(fs);
+    let after = dev.bytes();
+    let changed = before.iter().zip(&after).position(|(a, b)| a != b);
+    assert!(
+        answer.is_err() && changed.is_none(),
+        "{what}: refused: {}; first changed byte: {changed:?}",
+        answer.is_err()
+    );
+}
+
+/// Rewrite the raw inode, its checksum made right again.
+fn edit_inode(dev: &Arc<Image>, ino: u32, edit: impl FnOnce(&mut [u8])) {
+    let fs = mount(dev);
+    let mut raw = fs.read_inode_raw(ino).unwrap();
+    edit(&mut raw);
+    let generation = Inode::parse(&raw).unwrap().generation;
+    fs.finalize_inode_raw(ino, generation, &mut raw).unwrap();
+    fs.write_inode_raw(ino, &raw).unwrap();
+}
+
+/// `/f`, two blocks long, whose one extent is made to start at `block`.
+fn file_over(dev: &Arc<Image>, block: u64) -> u32 {
+    let ino = {
+        let fs = mount(dev);
+        let ino = fs.apply_create("/f", 0o644).unwrap();
+        fs.apply_pwrite("/f", 0, &[1; 2 * BS as usize]).unwrap();
+        fs.apply_create("/g", 0o644).unwrap();
+        ino
+    };
+    edit_inode(dev, ino, |raw| {
+        raw[0x28 + 12 + 6..0x28 + 12 + 8].copy_from_slice(&((block >> 32) as u16).to_le_bytes());
+        raw[0x28 + 12 + 8..0x28 + 12 + 12].copy_from_slice(&(block as u32).to_le_bytes());
+    });
+    ino
+}
+
+/// The places a file's blocks can never be: each kind of system block.
+fn system_blocks(dev: &Arc<Image>) -> Vec<(&'static str, u64)> {
+    let fs = mount(dev);
+    vec![
+        ("superblock", 0),
+        ("descriptors", 1),
+        ("block bitmap", fs.groups[0].block_bitmap),
+        ("inode bitmap", fs.groups[0].inode_bitmap),
+        ("inode table", fs.groups[0].inode_table),
+    ]
+}
+
+#[test]
+fn freeing_a_file_over_system_blocks_changes_nothing() {
+    let blocks = system_blocks(&volume());
+    for (kind, block) in blocks {
+        let dev = volume();
+        let ino = file_over(&dev, block);
+        refused(&dev, &format!("{kind}: unlink"), |fs| fs.apply_unlink("/f"));
+        refused(&dev, &format!("{kind}: truncate"), |fs| {
+            fs.apply_truncate_ino(ino, 0)
+        });
+        refused(&dev, &format!("{kind}: replace"), |fs| {
+            fs.apply_replace_file_content("/f", b"new")
+        });
+        refused(&dev, &format!("{kind}: rename over"), |fs| {
+            fs.apply_rename("/g", "/f", true)
+        });
+        refused(&dev, &format!("{kind}: punch"), |fs| {
+            fs.apply_fallocate_punch_hole(ino, 0, BS)
+        });
+    }
+}

@@ -569,6 +569,9 @@ pub struct Filesystem {
     /// Read through [`Filesystem::allocation_groups`], which is what the
     /// planners must be given.
     uninit_cleared: Mutex<AllocationState>,
+    /// The blocks the volume's own structures hold, as sorted runs. Worked
+    /// out once, from the superblock and the descriptors in memory.
+    system_runs: std::sync::OnceLock<Vec<(u64, u64)>>,
     pub csum: Checksummer,
     /// Dialect detected at mount time from the superblock's feature flags.
     /// Drives runtime dispatch where ext2 / ext3 / ext4 differ — most
@@ -972,6 +975,7 @@ impl Filesystem {
             sb,
             groups,
             uninit_cleared: Mutex::new(AllocationState::default()),
+            system_runs: std::sync::OnceLock::new(),
             csum,
             flavor,
             journal: None,
@@ -1089,6 +1093,7 @@ impl Filesystem {
     /// Mount read both before replaying the journal, which may carry newer
     /// copies of either (#72).
     fn reload_geometry(&mut self) -> Result<()> {
+        self.system_runs = std::sync::OnceLock::new();
         let sb = Superblock::read(self.dev.as_ref())?;
         features::check_mountable(sb.feature_incompat, sb.feature_ro_compat)?;
         let csum = Checksummer::from_superblock(&sb);
@@ -1712,14 +1717,10 @@ impl Filesystem {
             ) else {
                 return Ok(None);
             };
-            let fs_blocks = self.sb.blocks_count;
-            let in_range = |start: u64, len: u64| {
-                start >= self.sb.first_data_block as u64
-                    && start.checked_add(len).is_some_and(|end| end <= fs_blocks)
-            };
-            // A pointer outside the filesystem is a corrupt tree; freeing
-            // around it would clear bits that belong to nothing. Leave the
-            // member whole, as for any member this cannot reclaim.
+            let in_range = |start: u64, len: u64| self.refuse_system_blocks(start, len).is_ok();
+            // A pointer outside the filesystem, or at its own structures, is
+            // a corrupt tree. Leave the member whole, as for any member this
+            // cannot reclaim.
             if !tree
                 .data_runs
                 .iter()
@@ -1739,6 +1740,12 @@ impl Filesystem {
             let Ok(runs) = self.extent_tree_runs(orphan_ino, &parsed) else {
                 return Ok(None);
             };
+            if runs
+                .iter()
+                .any(|&(start, len)| self.refuse_system_blocks(start, len).is_err())
+            {
+                return Ok(None);
+            }
             self.buffer_free_runs(buf, &runs)?;
         }
         // Its xattr block: freed, or one reference fewer if shared. On a
@@ -1941,6 +1948,13 @@ impl Filesystem {
                 let Ok((_sc, muts)) = self.plan_inode_truncate(ino, parsed, parsed.size) else {
                     return Ok(None);
                 };
+                for m in &muts {
+                    if let crate::extent_mut::ExtentMutation::FreePhysicalRun { start, len } = m {
+                        if self.refuse_system_blocks(*start, u64::from(*len)).is_err() {
+                            return Ok(None);
+                        }
+                    }
+                }
                 for m in &muts {
                     match m {
                         crate::extent_mut::ExtentMutation::WriteRoot { bytes } => {
@@ -3711,6 +3725,7 @@ impl Filesystem {
         start: u64,
         len: u64,
     ) -> Result<u64> {
+        self.refuse_system_blocks(start, len)?;
         for (gi, bit_start, chunk) in self.group_chunks(start, len)? {
             let bitmap_block = self.groups[gi].block_bitmap;
             {
@@ -3728,6 +3743,56 @@ impl Filesystem {
             self.buffer_patch_bgd_counters(buf, gi, chunk as i32, 0, 0)?;
         }
         Ok(len)
+    }
+
+    /// The superblock and descriptor copies, the bitmaps, the inode tables
+    /// and the journal in use, as sorted, merged `[start, end)` runs. Reads nothing.
+    fn system_runs(&self) -> &[(u64, u64)] {
+        self.system_runs.get_or_init(|| {
+            let sb = &self.sb;
+            let table_len = (u64::from(sb.inodes_per_group) * u64::from(sb.inode_size))
+                .div_ceil(u64::from(sb.block_size()));
+            let mut runs = Vec::with_capacity(self.groups.len() * 4 + 1);
+            // The boot sector's block, where the superblock is not in it.
+            runs.push((0, u64::from(sb.first_data_block)));
+            for (gi, group) in self.groups.iter().enumerate() {
+                let gi = gi as u64;
+                let first = u64::from(sb.first_data_block) + gi * u64::from(sb.blocks_per_group);
+                runs.push((first, first + sb.group_head_metadata_blocks(gi)));
+                runs.push((group.block_bitmap, group.block_bitmap + 1));
+                runs.push((group.inode_bitmap, group.inode_bitmap + 1));
+                runs.push((group.inode_table, group.inode_table + table_len));
+            }
+            if let Some(journal) = self.journal.as_ref().and_then(|j| j.lock().ok()) {
+                runs.extend(journal.blocks().iter().map(|&block| (block, block + 1)));
+            }
+            runs.retain(|(start, end)| start < end);
+            runs.sort_unstable();
+            let mut merged: Vec<(u64, u64)> = Vec::with_capacity(runs.len());
+            for (start, end) in runs {
+                match merged.last_mut() {
+                    Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                    _ => merged.push((start, end)),
+                }
+            }
+            merged
+        })
+    }
+
+    /// Refuse a run of blocks a file says it holds, or an allocation offers,
+    /// that leaves the volume or covers one of the volume's own structures.
+    /// Freeing or writing such a run destroys what every file depends on.
+    fn refuse_system_blocks(&self, start: u64, len: u64) -> Result<()> {
+        let end = start.checked_add(len).ok_or(Error::InvalidBlock(start))?;
+        if end > self.sb.blocks_count {
+            return Err(Error::InvalidBlock(self.sb.blocks_count));
+        }
+        let runs = self.system_runs();
+        let next = runs.partition_point(|run| run.1 <= start);
+        if runs.get(next).is_some_and(|run| run.0 < end) {
+            return Err(Error::Corrupt("a file's blocks cover system blocks"));
+        }
+        Ok(())
     }
 
     /// `[start, start + len)` split at block-group boundaries, as
@@ -9315,6 +9380,9 @@ mod large_file_activation;
 
 #[cfg(test)]
 mod no_journal_write_order;
+
+#[cfg(test)]
+mod refused_changes;
 
 #[cfg(test)]
 mod tests {
