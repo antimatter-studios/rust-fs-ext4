@@ -1028,3 +1028,75 @@ fn a_preallocation_too_long_for_one_extent_is_refused_before_any_work() {
         answer
     });
 }
+
+/// A system block holding a copy of `/f`'s one leaf, its checksum good, and
+/// `/f`'s root pointing at the copy. `/f`'s first block is zeroed first.
+fn leaf_on_a_system_block(dev: &Arc<Image>) -> (u32, u64) {
+    let (ino, node) = deep_file(dev);
+    mount(dev).apply_fallocate_zero_range(ino, 0, BS).unwrap();
+    let fs = mount(dev);
+    let system = match &fs.journal {
+        Some(journal) => *journal.lock().unwrap().blocks().last().unwrap(),
+        None => {
+            let table = u64::from(fs.sb.inodes_per_group) * u64::from(fs.sb.inode_size) / BS;
+            fs.groups[0].inode_table + table - 1
+        }
+    };
+    drop(fs);
+    let mut leaf = vec![0; BS as usize];
+    dev.read_at(node * BS, &mut leaf).unwrap();
+    dev.write_at(system * BS, &leaf).unwrap();
+    edit_inode(dev, ino, |raw| {
+        raw[0x28 + 12 + 4..0x28 + 12 + 8].copy_from_slice(&(system as u32).to_le_bytes());
+    });
+    let fs = mount(dev);
+    let (inode, _) = fs.read_inode_verified(ino).unwrap();
+    let (_, nodes) =
+        crate::extent::collect_all_with_nodes(&inode.block, fs.dev.as_ref(), BS as u32).unwrap();
+    assert_eq!(nodes, [system]);
+    (ino, system)
+}
+
+#[test]
+fn a_tree_block_on_a_system_block_is_not_written() {
+    on_both(|make| {
+        let what = |op: &str| format!("{op}, journal {}", mount(&make(16 << 20)).journal.is_some());
+        type Op = fn(&Filesystem, u32) -> Result<()>;
+        let ops: [(&str, Op); 4] = [
+            ("write into a zeroed block", |fs, _| {
+                fs.apply_pwrite("/f", 0, &[3; BS as usize]).map(drop)
+            }),
+            ("punch", |fs, ino| {
+                fs.apply_fallocate_punch_hole(ino, 2 * BS, BS)
+            }),
+            ("truncate", |fs, ino| fs.apply_truncate_shrink(ino, 5 * BS)),
+            ("preallocate", |fs, ino| {
+                fs.apply_fallocate_keep_size(ino, 40 * BS, BS)
+            }),
+        ];
+        for (op, change) in ops {
+            let dev = make(16 << 20);
+            let (ino, _) = leaf_on_a_system_block(&dev);
+            refused(&dev, &what(op), |fs| change(fs, ino));
+        }
+        // A truncate a cut left for recovery to finish.
+        let dev = make(16 << 20);
+        let (ino, system) = leaf_on_a_system_block(&dev);
+        edit_inode(&dev, ino, |raw| {
+            raw[4..8].copy_from_slice(&(5 * BS as u32).to_le_bytes())
+        });
+        {
+            let fs = mount(&dev);
+            let mut buf = BlockBuffer::new(BS as u32);
+            fs.buffer_patch_sb_last_orphan(&mut buf, ino).unwrap();
+            fs.commit_block_buffer(buf).unwrap();
+        }
+        let mut before = vec![0; BS as usize];
+        dev.read_at(system * BS, &mut before).unwrap();
+        let fs = mount(&dev);
+        assert_eq!(fs.sb.last_orphan, ino, "{}", what("recovery"));
+        let mut after = vec![0; BS as usize];
+        dev.read_at(system * BS, &mut after).unwrap();
+        assert!(before == after, "{}", what("recovery"));
+    });
+}

@@ -2062,6 +2062,7 @@ impl Filesystem {
                             Self::patch_inode_block_area(&mut raw, bytes)?;
                         }
                         crate::extent_mut::ExtentMutation::WriteTreeBlock { block, bytes } => {
+                            self.refuse_system_blocks(*block, 1)?;
                             buf.put(*block, bytes.clone());
                         }
                         crate::extent_mut::ExtentMutation::FreePhysicalRun { start, len } => {
@@ -2843,6 +2844,7 @@ impl Filesystem {
                     Self::patch_inode_block_area(&mut raw, bytes)?;
                 }
                 crate::extent_mut::ExtentMutation::WriteTreeBlock { block, bytes } => {
+                    self.refuse_system_blocks(*block, 1)?;
                     buf.put(*block, bytes.clone());
                 }
                 crate::extent_mut::ExtentMutation::FreePhysicalRun { start, len } => {
@@ -3385,6 +3387,7 @@ impl Filesystem {
                     )?
                 };
                 for (block, mut bytes) in deep_plan.block_writes {
+                    self.refuse_system_blocks(block, 1)?;
                     self.stamp_extent_tail(ino, inode.generation, &mut bytes)?;
                     buf.put(block, bytes);
                 }
@@ -3669,6 +3672,7 @@ impl Filesystem {
             };
             allocated_blocks += repacked.allocated_blocks.len() as u64;
             for (block, mut bytes) in repacked.block_writes {
+                self.refuse_system_blocks(block, 1)?;
                 self.stamp_extent_tail(ino, inode.generation, &mut bytes)?;
                 buf.put(block, bytes);
             }
@@ -7920,6 +7924,8 @@ impl Filesystem {
             map.root = bytes;
             return Ok(());
         }
+        // A tree node the file names on a system block is not the file's.
+        self.refuse_system_blocks(block, 1)?;
         self.stamp_extent_tail(ino, inode.generation, &mut bytes)?;
         map.tree_nodes.insert(block, bytes.clone());
         buf.put(block, bytes);
