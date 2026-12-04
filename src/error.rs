@@ -57,6 +57,10 @@ pub enum Error {
     CorruptExtentTree(&'static str),
     /// Directory entry corrupt (rec_len out of range, name too long, etc.).
     CorruptDirEntry(&'static str),
+    /// A change refused because an allocation bitmap cannot be trusted, as a
+    /// power cut can leave one on a volume without a journal. Nothing was
+    /// changed, files can still be read, and a file system check repairs it.
+    NeedsCheck(&'static str),
     /// Generic spec-violation error.
     Corrupt(&'static str),
 
@@ -124,6 +128,10 @@ impl std::fmt::Display for Error {
             Error::OutOfBounds => write!(f, "out of bounds"),
             Error::CorruptExtentTree(msg) => write!(f, "corrupt extent tree: {msg}"),
             Error::CorruptDirEntry(msg) => write!(f, "corrupt directory entry: {msg}"),
+            Error::NeedsCheck(msg) => write!(
+                f,
+                "{msg}: check the file system (e2fsck -f), then try again"
+            ),
             Error::Corrupt(msg) => write!(f, "corrupt: {msg}"),
             Error::Unsupported(msg) => write!(f, "unsupported: {msg}"),
             Error::JournalNotReplayed => {
@@ -165,6 +173,7 @@ impl Error {
             | Error::BadChecksum { .. }
             | Error::CorruptExtentTree(_)
             | Error::CorruptDirEntry(_)
+            | Error::NeedsCheck(_)
             | Error::Corrupt(_) => EIO,
             Error::UnsupportedIncompat(_)
             | Error::UnsupportedRoCompat(_)

@@ -783,3 +783,55 @@ fn a_zeroed_part_of_a_fragmented_file_can_be_written() {
         }
     }
 }
+
+/// A cut without a journal can fall between a bitmap and its checksum. What
+/// refuses a change then names the check that puts it right, and no file is
+/// harmed.
+#[test]
+fn a_volume_cut_mid_change_without_a_journal_asks_for_a_check() {
+    let dev = volume();
+    {
+        let fs = mount(&dev);
+        fs.apply_create("/a", 0o644).unwrap();
+        fs.apply_pwrite("/a", 0, &[1; 9000]).unwrap();
+        fs.apply_create("/b", 0o644).unwrap();
+        fs.apply_create("/keep", 0o644).unwrap();
+        fs.apply_pwrite("/keep", 0, &[5; 9000]).unwrap();
+    }
+    type Change = fn(&Filesystem) -> Result<()>;
+    let changes: [(&str, Change); 4] = [
+        ("create", |fs| fs.apply_create("/c", 0o644).map(drop)),
+        ("mkdir", |fs| fs.apply_mkdir("/d", 0o755).map(drop)),
+        ("write", |fs| fs.apply_pwrite("/b", 0, &[2; 9000]).map(drop)),
+        ("unlink", |fs| fs.apply_unlink("/a")),
+    ];
+    let mut asked = 0;
+    for (what, change) in changes {
+        cut_after_each_write(
+            &dev,
+            |cut| change(&Filesystem::mount(cut.clone())?),
+            |left, image| {
+                let fs = mount(image);
+                let answers = [
+                    fs.apply_create("/after", 0o644).map(drop),
+                    fs.apply_pwrite("/b", 0, &[3; 5000]).map(drop),
+                ];
+                for answer in answers {
+                    if let Err(e) = answer {
+                        asked += 1;
+                        assert!(
+                            matches!(e, Error::NeedsCheck(_))
+                                && e.to_string().contains("check the file system"),
+                            "{what}, {left} writes: {e:?}"
+                        );
+                    }
+                }
+                let mut out = vec![0; 9000];
+                let keep = fs.lookup_path_bytes(b"/keep").unwrap();
+                fs.read_ino(keep, 0, &mut out).unwrap();
+                assert!(out.iter().all(|b| *b == 5), "{what}, {left} writes: /keep");
+            },
+        );
+    }
+    assert!(asked > 0, "no cut left a bitmap and its checksum apart");
+}

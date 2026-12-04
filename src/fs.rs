@@ -1596,7 +1596,12 @@ impl Filesystem {
             let recovered = match self.buffer_recover_orphan(&mut buf, orphan_ino, next) {
                 // Damage found after part of the member was staged, such as
                 // a bitmap that fails its checksum: nothing of it is kept.
-                Err(Error::BadChecksum { .. } | Error::Corrupt(_) | Error::InvalidBlock(_)) => {
+                Err(
+                    Error::NeedsCheck(_)
+                    | Error::BadChecksum { .. }
+                    | Error::Corrupt(_)
+                    | Error::InvalidBlock(_),
+                ) => {
                     buf = BlockBuffer::new(bs);
                     if let Some((ino, dtime)) = stamp {
                         self.buffer_stamp_dtime(&mut buf, ino, dtime)?;
@@ -4371,9 +4376,9 @@ impl Filesystem {
         if explained {
             Ok(())
         } else {
-            Err(Error::BadChecksum {
-                what: "group bitmap",
-            })
+            Err(Error::NeedsCheck(
+                "a group bitmap does not match its checksum",
+            ))
         }
     }
 
@@ -4478,7 +4483,7 @@ impl Filesystem {
         // One that does not parse, or fails its checksum, is no file anyone
         // can read: free as far as the volume can tell.
         match self.buffered_inode_verified(buf, ino) {
-            Ok((inode, _)) if inode.links_count != 0 && inode.mode != 0 => Err(Error::Corrupt(
+            Ok((inode, _)) if inode.links_count != 0 && inode.mode != 0 => Err(Error::NeedsCheck(
                 "the inode bitmap calls an inode in use free",
             )),
             Ok(_) | Err(Error::BadChecksum { .. }) | Err(Error::Corrupt(_)) => Ok(()),
