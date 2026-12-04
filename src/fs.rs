@@ -418,38 +418,52 @@ impl<'a> crate::extent_mut::DeepReader for FsBlockReader<'a> {
 /// mapping blocks the bitmap calls free, and bypassed the journal.
 struct StagedTreeNodes<'a> {
     fs: &'a Filesystem,
-    nodes: &'a std::collections::BTreeMap<u64, Vec<u8>>,
+    map: &'a PwriteMap,
+    verify: crate::extent::ExtentVerifyCtx<'a>,
 }
 
 impl crate::extent_mut::DeepReader for StagedTreeNodes<'_> {
     fn read_block(&self, block: u64, out: &mut [u8]) -> Result<()> {
-        match self.nodes.get(&block) {
-            Some(bytes) if bytes.len() == out.len() => {
-                out.copy_from_slice(bytes);
-                Ok(())
+        if let Some(bytes) = self.map.tree_nodes.get(&block) {
+            if bytes.len() != out.len() {
+                return Err(Error::Corrupt(
+                    "StagedTreeNodes: block length mismatch (callers must pass a buffer sized to fs block_size)",
+                ));
             }
-            Some(_) => Err(Error::Corrupt(
-                "StagedTreeNodes: block length mismatch (callers must pass a buffer sized to fs block_size)",
-            )),
-            None => FsBlockReader { fs: self.fs }.read_block(block, out),
+            out.copy_from_slice(bytes);
+            return Ok(());
         }
+        // A node the write has not changed is read, and held to its
+        // checksum, the first time the write meets it.
+        let mut checked = self
+            .map
+            .checked_nodes
+            .lock()
+            .map_err(|_| Error::Corrupt("extent node cache poisoned"))?;
+        if let Some(bytes) = checked.get(&block).filter(|b| b.len() == out.len()) {
+            out.copy_from_slice(bytes);
+            return Ok(());
+        }
+        FsBlockReader { fs: self.fs }.read_block(block, out)?;
+        let v = &self.verify;
+        if v.csum.enabled && !v.csum.verify_extent_tail(v.ino, v.generation, out) {
+            return Err(Error::BadChecksum {
+                what: "extent block",
+            });
+        }
+        checked.insert(block, out.to_vec());
+        Ok(())
     }
 }
 
+/// For the tree walks, which read one whole node at a time.
 impl crate::block_io::BlockDevice for StagedTreeNodes<'_> {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        self.fs.dev.read_at(offset, buf)?;
-        let bs = self.fs.sb.block_size() as u64;
-        let end = offset + buf.len() as u64;
-        for (&block, bytes) in self.nodes.range(offset / bs..end.div_ceil(bs)) {
-            let (lo, hi) = ((block * bs).max(offset), ((block + 1) * bs).min(end));
-            if lo < hi {
-                buf[(lo - offset) as usize..(hi - offset) as usize].copy_from_slice(
-                    &bytes[(lo - block * bs) as usize..(hi - block * bs) as usize],
-                );
-            }
+        let bs = u64::from(self.fs.sb.block_size());
+        if !offset.is_multiple_of(bs) || buf.len() as u64 != bs {
+            return Err(Error::OutOfBounds);
         }
-        Ok(())
+        crate::extent_mut::DeepReader::read_block(self, offset / bs, buf)
     }
 
     fn size_bytes(&self) -> u64 {
@@ -679,6 +693,9 @@ struct PwriteMap {
     /// The tree nodes planned so far, staged here and in the buffer until
     /// the commit; every lookup reads through them (#389).
     tree_nodes: BTreeMap<u64, Vec<u8>>,
+    /// The nodes the write has read and not changed, each of which passed
+    /// its checksum.
+    checked_nodes: Mutex<BTreeMap<u64, Vec<u8>>>,
     /// Logical blocks whose block held none of the file's data before.
     newly_allocated: std::collections::BTreeSet<u64>,
     /// Blocks allocated, tree nodes included.
@@ -690,6 +707,7 @@ impl PwriteMap {
         Self {
             root: inode.block.to_vec(),
             tree_nodes: BTreeMap::new(),
+            checked_nodes: Mutex::default(),
             newly_allocated: std::collections::BTreeSet::new(),
             allocated_blocks: 0,
         }
@@ -7585,12 +7603,14 @@ impl Filesystem {
             ino,
             generation: inode.generation,
         };
-        let PwriteMap {
-            root: root_bytes,
-            tree_nodes,
-            newly_allocated: newly_alloc,
-            allocated_blocks: alloc_total_blocks,
-        } = map;
+        let reader = StagedTreeNodes {
+            fs: self,
+            map: &map,
+            verify,
+        };
+        let root_bytes = &map.root;
+        let newly_alloc = &map.newly_allocated;
+        let alloc_total_blocks = map.allocated_blocks;
 
         // Phase 2: splice the chunk into each affected block.
         let mut data_off: usize = 0;
@@ -7603,11 +7623,11 @@ impl Filesystem {
             let chunk_len = (chunk_end - chunk_start) as usize;
 
             let phys = crate::extent::map_logical_verified(
-                &root_bytes,
-                &StagedTreeNodes { fs: self, nodes: &tree_nodes },
+                root_bytes,
+                &reader,
                 self.sb.block_size(),
                 cur_lb,
-                Some(&verify),
+                None,
             )?
             .ok_or(Error::Corrupt(
                 "pwrite Phase 2: logical block unmapped after Phase 1 (allocator/extent insert mismatch)",
@@ -7640,7 +7660,7 @@ impl Filesystem {
 
         // Phase 3: patch the extent root onto `raw`, update size + sectors,
         // recompute the inode checksum, stage the inode write.
-        Self::patch_inode_block_area(&mut raw, &root_bytes)?;
+        Self::patch_inode_block_area(&mut raw, root_bytes)?;
         let new_size = inode.size.max(end);
         let added_blocks = alloc_total_blocks - buf.retired_extent_nodes.len() as u64;
         let new_sectors = inode
@@ -7707,11 +7727,12 @@ impl Filesystem {
                 &map.root,
                 &StagedTreeNodes {
                     fs: self,
-                    nodes: &map.tree_nodes,
+                    map,
+                    verify,
                 },
                 self.sb.block_size(),
                 lb,
-                Some(&verify),
+                None,
             )?;
             if let Some(block) = mapped {
                 self.refuse_system_blocks(block, 1)?;
@@ -7725,11 +7746,12 @@ impl Filesystem {
                     &map.root,
                     &StagedTreeNodes {
                         fs: self,
-                        nodes: &map.tree_nodes,
+                        map,
+                        verify,
                     },
                     self.sb.block_size(),
                     run_end,
-                    Some(&verify),
+                    None,
                 )?;
                 if p.is_some() {
                     break;
@@ -7835,9 +7857,10 @@ impl Filesystem {
         while at < end {
             let reader = StagedTreeNodes {
                 fs: self,
-                nodes: &map.tree_nodes,
+                map,
+                verify,
             };
-            let found = crate::extent::lookup_verified(&map.root, &reader, bs, at, Some(&verify))?;
+            let found = crate::extent::lookup(&map.root, &reader, bs, at)?;
             let Some(e) = found else {
                 at += 1;
                 continue;
@@ -7912,6 +7935,11 @@ impl Filesystem {
         new_extent: crate::extent::Extent,
         map: &mut PwriteMap,
     ) -> Result<()> {
+        let verify = crate::extent::ExtentVerifyCtx {
+            csum: &self.csum,
+            ino,
+            generation: inode.generation,
+        };
         let group = (ino - 1) / self.sb.inodes_per_group;
         // Try the inline-root insert first; on overflow fall back
         // to the depth-promoting deep insert. Both paths produce a
@@ -7942,7 +7970,8 @@ impl Filesystem {
                 // see the just-claimed bits.
                 let reader = StagedTreeNodes {
                     fs: self,
-                    nodes: &map.tree_nodes,
+                    map,
+                    verify,
                 };
                 let mut meta_blocks_alloc: u64 = 0;
                 let (deep_plan, retired) = {
