@@ -8537,6 +8537,9 @@ mod write_serialization;
 mod large_file_activation;
 
 #[cfg(test)]
+mod no_journal_write_order;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
