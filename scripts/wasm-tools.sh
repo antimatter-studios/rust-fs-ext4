@@ -40,12 +40,41 @@ have_runner() {
         [ "$(wasm-bindgen-test-runner --version 2>/dev/null | awk '{ print $2 }')" = "$want" ]
 }
 
+install_prebuilt_runner() (
+    # The Linux CI lane uses the upstream static runner. Match the same
+    # Cargo.lock version as a source install and verify the release checksum.
+    case "$(uname -s):$(uname -m)" in
+        Linux:x86_64) platform=x86_64-unknown-linux-musl ;;
+        Linux:aarch64) platform=aarch64-unknown-linux-musl ;;
+        *) echo "wasm-tools: no prebuilt runner for this host" >&2; exit 1 ;;
+    esac
+    package="wasm-bindgen-$want-$platform"
+    archive="$package.tar.gz"
+    url="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$want/$archive"
+    temp=$(mktemp -d)
+    trap 'rm -rf -- "$temp"' EXIT
+    cd "$temp"
+    curl -fsSL --retry 5 --retry-all-errors -o "$archive" "$url"
+    curl -fsSL --retry 5 --retry-all-errors -o checksum "$url.sha256sum"
+    read -r digest _ < checksum
+    printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --strict
+    tar -xzf "$archive" "$package/wasm-bindgen-test-runner"
+    install -D -m 0755 "$package/wasm-bindgen-test-runner" \
+        "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/wasm-bindgen-test-runner"
+)
+
 if [ "$MODE" = install ]; then
     # The first cargo call in the tree installs the toolchain rust-toolchain.toml
     # pins, so the target below is added to that toolchain and not another.
     (cd "$REPO" && cargo --version >/dev/null)
     have_target || (cd "$REPO" && rustup target add "$TARGET")
-    have_runner || cargo install --quiet wasm-bindgen-cli --version "$want" --locked
+    if ! have_runner; then
+        if [ "${FS_EXT4_WASM_PREBUILT:-0}" = 1 ]; then
+            install_prebuilt_runner
+        else
+            cargo install --quiet wasm-bindgen-cli --version "$want" --locked
+        fi
+    fi
 fi
 
 missing=0
