@@ -931,3 +931,33 @@ fn a_write_into_the_last_block_an_extent_can_not_end_at_is_refused() {
     let fs = mount(&dev);
     fs.apply_pwrite("/f", (last - 1) * BS, &[1; 10]).unwrap();
 }
+
+#[test]
+fn no_room_for_a_tree_block_is_no_space() {
+    let dev = volume();
+    let ino = {
+        let fs = mount(&dev);
+        let ino = fs.apply_create("/f", 0o644).unwrap();
+        for at in 0..4 {
+            fs.apply_pwrite("/f", at * 20 * BS, &[1; 10 * BS as usize])
+                .unwrap();
+        }
+        fs.apply_create("/fill", 0o644).unwrap();
+        fill(&fs, "/fill");
+        ino
+    };
+    let no_space = |answer: Result<()>| {
+        assert!(
+            matches!(answer, Err(Error::NoSpaceLeftOnDevice)),
+            "{answer:?}"
+        );
+        answer
+    };
+    // Splitting one of the four pieces needs a fifth entry.
+    refused(&dev, "zero range", |fs| {
+        no_space(fs.apply_fallocate_zero_range(ino, 3 * BS, 3 * BS))
+    });
+    refused(&dev, "punch", |fs| {
+        no_space(fs.apply_fallocate_punch_hole(ino, 3 * BS, 3 * BS))
+    });
+}

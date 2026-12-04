@@ -4225,7 +4225,13 @@ impl Filesystem {
         count: u32,
         hint: u32,
     ) -> Result<crate::alloc::BlockAllocationPlan> {
-        self.plan_buffered_block_allocation_excluding(buf, count, hint, &[])
+        match self.plan_buffered_block_allocation_excluding(buf, count, hint, &[]) {
+            // Not one block free anywhere: the volume is full, not damaged.
+            Err(Error::Corrupt(msg)) if count == 1 && msg.contains("contiguous free run") => {
+                Err(Error::NoSpaceLeftOnDevice)
+            }
+            plan => plan,
+        }
     }
 
     /// [`Self::plan_buffered_block_allocation`], with `reserved` blocks --
