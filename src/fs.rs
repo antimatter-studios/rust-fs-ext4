@@ -40,6 +40,17 @@ pub(crate) struct BlockBuffer {
     /// between leaves a volume `e2fsck` rejects. Setting a feature early is
     /// harmless: it says the volume may hold such a structure.
     pub ro_compat_first: u32,
+    /// Blocks this buffer allocates that are free on disk: nothing the
+    /// volume holds points at them until the buffer commits.
+    ///
+    /// A commit without a journal writes these first, flushed, before any
+    /// block that may point at them -- a parent index node, the inode table
+    /// -- so a cut in between never leaves a pointer to a block that does
+    /// not yet hold what it points to (#695). Writing them early is safe
+    /// because no block on disk refers to them. A block freed and taken
+    /// again in the same buffer is still allocated on disk, and so is not
+    /// in this set.
+    pub fresh: std::collections::BTreeSet<u64>,
 }
 
 impl BlockBuffer {
@@ -56,6 +67,7 @@ impl BlockBuffer {
             dirty: BTreeMap::new(),
             uninit_cleared: BTreeMap::new(),
             ro_compat_first: 0,
+            fresh: std::collections::BTreeSet::new(),
         }
     }
 
@@ -3604,6 +3616,7 @@ impl Filesystem {
         }
         let group_start = first_data + gi as u64 * bpg;
         let bit_start = (start - group_start) as u32;
+        self.note_fresh_blocks(buf, gi, bit_start as u64, len)?;
 
         // Same staleness problem as `buffer_mark_inode_used`, for the block
         // bitmap this time: BLOCK_UNINIT is every reader's license to skip
@@ -3640,6 +3653,37 @@ impl Filesystem {
             }
         }
         self.buffer_refresh_bitmap_csum(buf, gi, false)?;
+        Ok(())
+    }
+
+    /// Record in `buf.fresh` the blocks of group `gi`'s run (`len` bits from
+    /// `bit_start`) that are free on disk, which is what the bitmap as last
+    /// committed says, or for a group still `BLOCK_UNINIT` on disk the
+    /// bitmap that flag stands for.
+    fn note_fresh_blocks(
+        &self,
+        buf: &mut BlockBuffer,
+        gi: usize,
+        bit_start: u64,
+        len: u64,
+    ) -> Result<()> {
+        let group_start =
+            self.sb.first_data_block as u64 + gi as u64 * self.sb.blocks_per_group as u64;
+        let on_disk = self.allocation_groups()[gi].flags;
+        let committed = if on_disk & bgd::BgdFlags::BLOCK_UNINIT.bits() != 0 {
+            crate::alloc::uninit_block_bitmap(&self.sb, &self.groups, gi as u32)
+        } else {
+            self.read_block(self.groups[gi].block_bitmap)?
+        };
+        for bit in bit_start..bit_start + len {
+            let byte = (bit / 8) as usize;
+            let used = committed
+                .get(byte)
+                .is_none_or(|b| b & (1u8 << (bit % 8)) != 0);
+            if !used {
+                buf.fresh.insert(group_start + bit);
+            }
+        }
         Ok(())
     }
 
@@ -4322,7 +4366,9 @@ impl Filesystem {
                 .keys()
                 .map(|&gi| self.sb.descriptor_location(gi as u64).0)
                 .collect();
-            if let Err(e) = self.write_direct(buf.dirty, &descriptors, buf.ro_compat_first) {
+            if let Err(e) =
+                self.write_direct(buf.dirty, &buf.fresh, &descriptors, buf.ro_compat_first)
+            {
                 // Part of the commit may be on disk and none of it is in
                 // `uninit_cleared`: stop this mount writing (#319).
                 self.direct_commit_failed
@@ -4334,16 +4380,25 @@ impl Filesystem {
         }
     }
 
-    /// Write a committed buffer straight to the device, in three flushed
+    /// Write a committed buffer straight to the device, in four flushed
     /// stages, for a mount with no journal.
     ///
     /// 0. **Features the other blocks need** (`ro_compat_first`, see
     ///    [`BlockBuffer::ro_compat_first`]), set in the superblock on disk
-    ///    and nothing else of it changed, so the stage-3 markers still go
+    ///    and nothing else of it changed, so the stage-4 markers still go
     ///    last.
-    /// 1. **Everything else** -- bitmaps, inode tables, extent and directory
-    ///    blocks, data.
-    /// 2. **The descriptor blocks that clear an uninit flag** (`descriptors`).
+    /// 1. **The blocks this commit allocated** (`fresh`) -- new extent tree
+    ///    nodes, new data and directory blocks. Nothing on disk points at
+    ///    them yet, so they can go in any order, and they have to be on disk
+    ///    before whatever will point at them. In block-number order a parent
+    ///    index node or the inode table could go first, and a cut in between
+    ///    left a pointer to a block holding stale bytes: the next read failed
+    ///    on the extent header and `e2fsck` cleared the node with the data it
+    ///    mapped (#695).
+    /// 2. **Everything else** -- bitmaps, inode tables, the existing extent
+    ///    and directory blocks that now point at the new ones, data
+    ///    overwritten in place.
+    /// 3. **The descriptor blocks that clear an uninit flag** (`descriptors`).
     ///    The map iterates by block number and the descriptor table sits
     ///    near the front of the volume, so it went out before the bitmap it
     ///    vouches for. A failure in between left `BLOCK_UNINIT` down over a
@@ -4351,7 +4406,7 @@ impl Filesystem {
     ///    the next mount trusted it (#319). Written after the bitmaps, a
     ///    failure anywhere earlier leaves the flag standing, and the flag
     ///    tells every reader to ignore the bitmap.
-    /// 3. **The superblock, last.** It carries the markers that say work is
+    /// 4. **The superblock, last.** It carries the markers that say work is
     ///    finished -- `s_last_orphan` cleared, the free counts credited --
     ///    and block 0 came first. A crash after it and before the inode
     ///    table left an orphan still allocated, still holding its blocks,
@@ -4361,6 +4416,7 @@ impl Filesystem {
     fn write_direct(
         &self,
         mut dirty: std::collections::BTreeMap<u64, Vec<u8>>,
+        fresh: &std::collections::BTreeSet<u64>,
         descriptors: &std::collections::BTreeSet<u64>,
         ro_compat_first: u32,
     ) -> Result<()> {
@@ -4373,10 +4429,14 @@ impl Filesystem {
         let bs = self.sb.block_size() as u64;
         let sb_block = crate::superblock::SUPERBLOCK_OFFSET / bs;
         let superblock = dirty.remove(&sb_block);
-        let (late, early): (Vec<_>, Vec<_>) = dirty
+        let (late, rest): (Vec<_>, Vec<_>) = dirty
             .into_iter()
             .partition(|(block, _)| descriptors.contains(block));
+        let (new, early): (Vec<_>, Vec<_>) = rest
+            .into_iter()
+            .partition(|(block, _)| fresh.contains(block));
         for stage in [
+            new,
             early,
             late,
             superblock.map(|b| (sb_block, b)).into_iter().collect(),
