@@ -538,7 +538,7 @@ tasks:
   #   kernel        4        3    `test (x86_64, oracles in the VM)`
   #   lwext4        8        7    `test (x86_64, oracles in the VM)`
   #   suite      1115     1060    `test (x86_64, oracles in the VM)`
-  #   vm         1115     1060    `suite in the guest (the macOS path)`
+  #   vm         1115     1060    `suite in the guest`, a CI job since removed
   #
   # About 95% of the measurement (one below it for the two small tiers),
   # so merging two tests is not a failure and losing a test binary is.

@@ -28,9 +28,10 @@ name: CI
 #                oracles are architecture-independent (they read the same
 #                images) and are covered by `test`; so are the script
 #                tests, which check the tree rather than the machine.
-#   suite-in-vm  `chore test:vm`: the whole suite COMPILED AND RUN INSIDE
-#                the guest. That is how a macOS host runs a Linux suite,
-#                and this job is what keeps that path working.
+#   (removed)    `chore test:vm`, the whole suite COMPILED AND RUN INSIDE
+#                the guest, is how a macOS host runs a Linux suite. CI
+#                does not run it: it runs no test the jobs above do not,
+#                and cost 13 minutes and 19 GB written on every run.
 #   wasm         `chore test:wasm`: the browser build (wasm32-unknown-
 #                unknown) RUN under wasm-bindgen-test in Node, because std
 #                there compiles clock and process-ID calls that panic at
@@ -130,7 +131,7 @@ jobs:
   # merge queue group's (its base_sha to its head_sha: what the queue is about
   # to land), or a push to main's (before to after); a tag or a push it cannot
   # diff runs everything. The jobs that boot the VM or read its fixtures
-  # (test, test-arm64, suite-in-vm) run only when the answer is true, and
+  # (test, test-arm64) run only when the answer is true, and
   # ci-ok accepts their skip when, and only when, it is false.
   changes-gate:
     runs-on: antimatter-vps-gate
@@ -509,67 +510,6 @@ jobs:
           path: tmp/logs/*.log
           if-no-files-found: error
 
-  suite-in-vm-gate:
-    needs: fixtures
-    runs-on: antimatter-vps-gate
-    timeout-minutes: 1
-    outputs:
-      runner: ${{ steps.pick.outputs.runner }}
-    steps:
-      - id: pick
-        run: runner-gate pick linux-x64-kvm
-
-  suite-in-vm:
-    name: suite in the guest (the macOS path)
-    needs: [fixtures, suite-in-vm-gate]
-    runs-on: ${{ needs.suite-in-vm-gate.outputs.runner }}
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4
-      - name: Ensure C toolchain packages
-        run: bash scripts/ci-ensure-packages.sh --via sudo build-essential
-      - name: Install chore
-        run: scripts/ci-install-chore.sh
-      - name: chore siblings
-        run: chore siblings
-      - name: Upstream virtiofsd 1.14.0
-        # Ubuntu 24.04 packages virtiofsd 1.10.0, which never answers a
-        # non-UTF-8 xattr name (fs-linux-test-harness #274). The tag must
-        # match LINUX_HARNESS_REF in chores.yml.
-        uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@v0.12.0
-      - name: KVM, QEMU and Vagrant
-        id: vm-host
-        run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
-      - name: Cache the Vagrant box
-        uses: actions/cache@v4
-        with:
-          path: ~/.vagrant.d/boxes
-          key: ${{ steps.vm-host.outputs.box-cache-key }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: fixtures
-          path: test-disks
-      # No Rust on the runner: the toolchain that matters is the one the
-      # guest installs from rust-toolchain.toml. That is the point of the
-      # job — on a Mac there is no usable host toolchain for these tests
-      # either.
-      - name: chore test:vm
-        id: tier
-        run: chore test:vm
-      - name: Keep the tier logs
-        # A quiet tier writes its detail to tmp/logs/<tier>.log and prints a
-        # verdict; without this the detail dies with the runner and the only
-        # record left is the one line the terminal got. `if: always()` because
-        # the run worth reading is the one that failed; not before the tier
-        # ran, though, or there is no log and this step's red hides the real
-        # one (#306).
-        if: always() && steps.tier.outcome != 'skipped'
-        uses: actions/upload-artifact@v4
-        with:
-          name: tier-logs-suite-in-vm
-          path: tmp/logs/*.log
-          if-no-files-found: error
-
   wasm-gate:
     needs: changes
     if: needs.changes.outputs.profile == 'full'
@@ -825,7 +765,7 @@ jobs:
 
   ci-ok-gate:
     if: always()
-    needs: [changes-gate, changes, unit-gate, unit, fixtures-gate, fixtures, test-gate, test, test-arm64-gate, test-arm64, suite-in-vm-gate, suite-in-vm, wasm-gate, wasm, semver-gate, semver, msrv-gate, msrv, cli-gate, cli, provenance-gate, provenance]
+    needs: [changes-gate, changes, unit-gate, unit, fixtures-gate, fixtures, test-gate, test, test-arm64-gate, test-arm64, wasm-gate, wasm, semver-gate, semver, msrv-gate, msrv, cli-gate, cli, provenance-gate, provenance]
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -837,7 +777,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [changes-gate, changes, unit-gate, unit, fixtures-gate, fixtures, test-gate, test, test-arm64-gate, test-arm64, suite-in-vm-gate, suite-in-vm, wasm-gate, wasm, semver-gate, semver, msrv-gate, msrv, cli-gate, cli, provenance-gate, provenance, ci-ok-gate]
+    needs: [changes-gate, changes, unit-gate, unit, fixtures-gate, fixtures, test-gate, test, test-arm64-gate, test-arm64, wasm-gate, wasm, semver-gate, semver, msrv-gate, msrv, cli-gate, cli, provenance-gate, provenance, ci-ok-gate]
     runs-on: ${{ needs.ci-ok-gate.outputs.runner || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
