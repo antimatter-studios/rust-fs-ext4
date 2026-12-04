@@ -3101,6 +3101,7 @@ impl Filesystem {
             crate::extent::collect_all_with_nodes(&inode.block, self.dev.as_ref(), bs_u32)?;
         let mut new_entries: Vec<crate::extent::Extent> = Vec::new();
         let mut freed_blocks: u64 = 0;
+        let mut punched_runs: Vec<(u64, u64)> = Vec::new();
         let mut buf = BlockBuffer::new(bs_u32);
 
         // The partial edge blocks: zeroed in the same transaction. A hole or
@@ -3141,11 +3142,7 @@ impl Filesystem {
             }
             if el >= punch_first && er <= punch_last_excl {
                 // Fully inside punch — free entirely.
-                freed_blocks += self.buffer_free_block_run_and_bgd(
-                    &mut buf,
-                    e.physical_block,
-                    e.length as u64,
-                )?;
+                punched_runs.push((e.physical_block, e.length as u64));
                 continue;
             }
             // Partial overlap. Compute the freed sub-range; emit head /
@@ -3155,8 +3152,7 @@ impl Filesystem {
             let free_offset_in_e = free_lo - el;
             let free_len = (free_hi - free_lo) as u32;
             let free_phys = e.physical_block + free_offset_in_e;
-            freed_blocks +=
-                self.buffer_free_block_run_and_bgd(&mut buf, free_phys, free_len as u64)?;
+            punched_runs.push((free_phys, free_len as u64));
 
             if el < punch_first {
                 new_entries.push(crate::extent::Extent {
@@ -3183,6 +3179,16 @@ impl Filesystem {
         // need no blocks at all and go in the inode, which is all this used
         // to do: every file with more than four surviving extents — that is,
         // every large file, which is what a punch is for — was refused.
+        // A journal commits the whole buffer at once, so the repacked tree
+        // may take the punched blocks back in the same commit. Without one,
+        // a new tree block is written before the inode that stops mapping
+        // the punched range (#695): taken from that range, it overwrote data
+        // the inode on disk still mapped, and a cut in between left the old
+        // file reading a tree node as its bytes. So without a journal the
+        // punched blocks are freed only once the tree is planned.
+        if self.journal.is_some() {
+            freed_blocks += self.buffer_free_runs(&mut buf, &punched_runs)?;
+        }
         let mut allocated_blocks = 0;
         if frees_blocks {
             let gen = u32::from_le_bytes(inode.block[8..12].try_into().unwrap());
@@ -3208,6 +3214,9 @@ impl Filesystem {
                 freed_blocks += self.buffer_free_block_run_and_bgd(&mut buf, node, 1)?;
             }
             Self::patch_inode_block_area(&mut raw, &repacked.new_root)?;
+        }
+        if self.journal.is_none() {
+            freed_blocks += self.buffer_free_runs(&mut buf, &punched_runs)?;
         }
 
         // i_blocks decreases; i_size unchanged (KEEP_SIZE semantics
@@ -3656,6 +3665,21 @@ impl Filesystem {
         Ok(())
     }
 
+    /// Group `gi`'s block bitmap as committed: the bitmap block as last
+    /// written, or for a group still `BLOCK_UNINIT` on disk the bitmap that
+    /// flag stands for.
+    fn committed_block_bitmap(&self, gi: usize) -> Result<Vec<u8>> {
+        if self.allocation_groups()[gi].flags & bgd::BgdFlags::BLOCK_UNINIT.bits() != 0 {
+            Ok(crate::alloc::uninit_block_bitmap(
+                &self.sb,
+                &self.groups,
+                gi as u32,
+            ))
+        } else {
+            self.read_block(self.groups[gi].block_bitmap)
+        }
+    }
+
     /// Record in `buf.fresh` the blocks of group `gi`'s run (`len` bits from
     /// `bit_start`) that are free on disk, which is what the bitmap as last
     /// committed says, or for a group still `BLOCK_UNINIT` on disk the
@@ -3669,12 +3693,7 @@ impl Filesystem {
     ) -> Result<()> {
         let group_start =
             self.sb.first_data_block as u64 + gi as u64 * self.sb.blocks_per_group as u64;
-        let on_disk = self.allocation_groups()[gi].flags;
-        let committed = if on_disk & bgd::BgdFlags::BLOCK_UNINIT.bits() != 0 {
-            crate::alloc::uninit_block_bitmap(&self.sb, &self.groups, gi as u32)
-        } else {
-            self.read_block(self.groups[gi].block_bitmap)?
-        };
+        let committed = self.committed_block_bitmap(gi)?;
         for bit in bit_start..bit_start + len {
             let byte = (bit / 8) as usize;
             let used = committed
@@ -4380,25 +4399,29 @@ impl Filesystem {
         }
     }
 
-    /// Write a committed buffer straight to the device, in four flushed
+    /// Write a committed buffer straight to the device, in five flushed
     /// stages, for a mount with no journal.
     ///
     /// 0. **Features the other blocks need** (`ro_compat_first`, see
     ///    [`BlockBuffer::ro_compat_first`]), set in the superblock on disk
-    ///    and nothing else of it changed, so the stage-4 markers still go
+    ///    and nothing else of it changed, so the stage-5 markers still go
     ///    last.
     /// 1. **The blocks this commit allocated** (`fresh`) -- new extent tree
-    ///    nodes, new data and directory blocks. Nothing on disk points at
+    ///    nodes, new data and directory blocks -- and each changed block
+    ///    bitmap as it stands on disk with only those allocations added. Nothing on disk points at
     ///    them yet, so they can go in any order, and they have to be on disk
     ///    before whatever will point at them. In block-number order a parent
     ///    index node or the inode table could go first, and a cut in between
     ///    left a pointer to a block holding stale bytes: the next read failed
     ///    on the extent header and `e2fsck` cleared the node with the data it
     ///    mapped (#695).
-    /// 2. **Everything else** -- bitmaps, inode tables, the existing extent
-    ///    and directory blocks that now point at the new ones, data
-    ///    overwritten in place.
-    /// 3. **The descriptor blocks that clear an uninit flag** (`descriptors`).
+    /// 2. **Everything else** -- inode tables, the existing extent and
+    ///    directory blocks that now point at the new ones, data overwritten
+    ///    in place.
+    /// 3. **The block bitmaps, whole.** Only now does nothing on disk map
+    ///    the blocks they free; written earlier, a cut left blocks the old
+    ///    inode still mapped marked free (#695).
+    /// 4. **The descriptor blocks that clear an uninit flag** (`descriptors`).
     ///    The map iterates by block number and the descriptor table sits
     ///    near the front of the volume, so it went out before the bitmap it
     ///    vouches for. A failure in between left `BLOCK_UNINIT` down over a
@@ -4406,7 +4429,7 @@ impl Filesystem {
     ///    the next mount trusted it (#319). Written after the bitmaps, a
     ///    failure anywhere earlier leaves the flag standing, and the flag
     ///    tells every reader to ignore the bitmap.
-    /// 4. **The superblock, last.** It carries the markers that say work is
+    /// 5. **The superblock, last.** It carries the markers that say work is
     ///    finished -- `s_last_orphan` cleared, the free counts credited --
     ///    and block 0 came first. A crash after it and before the inode
     ///    table left an orphan still allocated, still holding its blocks,
@@ -4432,12 +4455,39 @@ impl Filesystem {
         let (late, rest): (Vec<_>, Vec<_>) = dirty
             .into_iter()
             .partition(|(block, _)| descriptors.contains(block));
-        let (new, early): (Vec<_>, Vec<_>) = rest
+        let (mut new, rest): (Vec<_>, Vec<_>) = rest
             .into_iter()
             .partition(|(block, _)| fresh.contains(block));
+        // A block bitmap can both take blocks this commit points at and give
+        // back blocks the inode on disk still maps. Written before the
+        // pointers, it marks still-mapped blocks free; after them, it leaves
+        // new tree blocks reachable but free. So it goes twice: first as the
+        // bitmap on disk with only the new allocations added, beside the new
+        // blocks, and then whole, once nothing on disk maps what it frees.
+        let bitmap_groups: BTreeMap<u64, usize> = self
+            .groups
+            .iter()
+            .enumerate()
+            .map(|(gi, g)| (g.block_bitmap, gi))
+            .collect();
+        let (bitmaps, early): (Vec<_>, Vec<_>) = rest
+            .into_iter()
+            .partition(|(block, _)| bitmap_groups.contains_key(block));
+        for (block, staged) in &bitmaps {
+            let committed = self.committed_block_bitmap(bitmap_groups[block])?;
+            let taken: Vec<u8> = committed
+                .iter()
+                .zip(staged)
+                .map(|(on_disk, staged)| on_disk | staged)
+                .collect();
+            if taken != committed {
+                new.push((*block, taken));
+            }
+        }
         for stage in [
             new,
             early,
+            bitmaps,
             late,
             superblock.map(|b| (sb_block, b)).into_iter().collect(),
         ] {

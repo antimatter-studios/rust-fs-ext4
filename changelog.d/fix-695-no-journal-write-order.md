@@ -6,5 +6,8 @@
   names. A power cut between them left a pointer to stale bytes: the next read
   failed on the extent header, and `e2fsck` would clear the node along with the
   data it mapped. The blocks a commit allocates now go first and are flushed
-  before the rest (#695). A cut inside a leaf split can still leave the moved
-  extents mapped twice (#704).
+  before the rest. A punch that moves the extent root into a new leaf no longer
+  takes that leaf from the blocks it frees, which the inode on disk still maps,
+  and a block bitmap is written whole only after the pointers, so a cut never
+  leaves blocks the file still maps marked free (#695). A cut inside a leaf
+  split can still leave the moved extents mapped twice (#704).
