@@ -1555,16 +1555,6 @@ fn the_pr_gate_builds_fixtures_once_in_the_harness_vm_and_tests_both_architectur
         !carries_any(&test_task.keys, &NON_GATING_TASK_KEYS),
         "chores.yml `test` must never be skipped as up to date or allowed to fail"
     );
-    let commands: Vec<&str> = test_task
-        .cmds
-        .iter()
-        .filter_map(|cmd| match cmd {
-            ChoreCmd::Shell { keys, command } if !carries_any(keys, &NON_GATING_CMD_KEYS) => {
-                Some(command.as_str())
-            }
-            _ => None,
-        })
-        .collect();
     let subtasks: Vec<&str> = test_task
         .cmds
         .iter()
@@ -1580,6 +1570,8 @@ fn the_pr_gate_builds_fixtures_once_in_the_harness_vm_and_tests_both_architectur
         "test:oracle",
         "test:kernel",
         "test:lwext4",
+        "check:native",
+        "test:suite",
         "test:scripts",
     ] {
         assert!(
@@ -1591,6 +1583,7 @@ fn the_pr_gate_builds_fixtures_once_in_the_harness_vm_and_tests_both_architectur
     // directory: scripts/test-targets.sh would otherwise count it as a
     // test that needs fixtures and leave it out of `chore test:unit`.
     let fixtures_check = ["test-", "disks/build-fixtures.sh --check"].concat();
+    let commands = chore_gating_commands(&tasks, "check:native", &mut Vec::new());
     for check in ["scripts/tools.sh --check", fixtures_check.as_str()] {
         assert!(
             commands.iter().any(|c| c.trim() == check),
@@ -1598,6 +1591,7 @@ fn the_pr_gate_builds_fixtures_once_in_the_harness_vm_and_tests_both_architectur
              once, naming the task that provides it; it runs {commands:?}"
         );
     }
+    let commands = chore_gating_commands(&tasks, "test:suite", &mut Vec::new());
     assert!(
         commands.iter().any(|c| {
             let as_cargo = c.replace(TEST_WRAPPER, "cargo test");
@@ -1612,13 +1606,10 @@ fn the_pr_gate_builds_fixtures_once_in_the_harness_vm_and_tests_both_architectur
          profile; it runs {commands:?}"
     );
     assert!(
-        task("lint").cmds.iter().any(|cmd| matches!(
-            cmd,
-            ChoreCmd::Shell { keys, command }
-                if !carries_any(keys, &NON_GATING_CMD_KEYS)
-                    && command.trim()
-                        == "cargo clippy --locked --workspace --all-targets --features cli -- -D warnings"
-        )),
+        chore_gating_commands(&tasks, "lint", &mut Vec::new())
+            .iter()
+            .any(|command| command.trim()
+                == "cargo clippy --locked --workspace --all-targets --features cli -- -D warnings"),
         "chores.yml `lint` must run `cargo clippy --locked --workspace --all-targets --features cli \
          -- -D warnings`: without the feature the command-line tools are not linted at all"
     );
