@@ -222,7 +222,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Ensure C toolchain packages
-        run: scripts/ci-ensure-build-packages.sh sudo
+        run: bash scripts/ci-ensure-packages.sh --via sudo build-essential
       - name: Install chore
         # Pinned (CHORE_VERSION) and checked against the release's
         # checksums: the siblings, the tools and the tests all come
@@ -330,7 +330,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Ensure C toolchain packages
-        run: scripts/ci-ensure-build-packages.sh sudo
+        run: bash scripts/ci-ensure-packages.sh --via sudo build-essential
       - name: Install chore
         run: scripts/ci-install-chore.sh
       - name: chore siblings
@@ -375,7 +375,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Ensure C toolchain packages
-        run: scripts/ci-ensure-build-packages.sh sudo
+        run: bash scripts/ci-ensure-packages.sh --via sudo build-essential
       - name: Install chore
         run: scripts/ci-install-chore.sh
       - name: chore siblings
@@ -465,7 +465,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Ensure C toolchain packages
-        run: scripts/ci-ensure-build-packages.sh sudo
+        run: bash scripts/ci-ensure-packages.sh --via sudo build-essential
       - name: Install chore
         run: scripts/ci-install-chore.sh
       - name: chore siblings
@@ -528,7 +528,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Ensure C toolchain packages
-        run: scripts/ci-ensure-build-packages.sh sudo
+        run: bash scripts/ci-ensure-packages.sh --via sudo build-essential
       - name: Install chore
         run: scripts/ci-install-chore.sh
       - name: chore siblings
@@ -591,7 +591,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Ensure C toolchain packages
-        run: scripts/ci-ensure-build-packages.sh sudo
+        run: bash scripts/ci-ensure-packages.sh --via sudo build-essential
       - name: Install chore
         run: scripts/ci-install-chore.sh
       - name: chore siblings
@@ -655,7 +655,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: C toolchain for the gated runner
         if: runner.environment == 'self-hosted'
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+        run: bash scripts/ci-ensure-packages.sh --via sudo build-essential
       - name: Install chore
         run: scripts/ci-install-chore.sh
       - name: chore siblings
@@ -705,7 +705,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Ensure C toolchain packages
-        run: scripts/ci-ensure-build-packages.sh sudo
+        run: bash scripts/ci-ensure-packages.sh --via sudo build-essential
       - name: Install chore
         run: scripts/ci-install-chore.sh
       - name: chore siblings
@@ -746,7 +746,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Ensure C toolchain packages
-        run: scripts/ci-ensure-build-packages.sh sudo
+        run: bash scripts/ci-ensure-packages.sh --via sudo build-essential
       - name: Install chore
         run: scripts/ci-install-chore.sh
       - name: chore siblings
@@ -816,7 +816,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Ensure C toolchain packages
-        run: scripts/ci-ensure-build-packages.sh sudo
+        run: bash scripts/ci-ensure-packages.sh --via sudo build-essential
       - name: Install chore
         run: scripts/ci-install-chore.sh
       - name: chore check:provenance
