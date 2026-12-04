@@ -10236,7 +10236,7 @@ mod tests {
     /// `/value.bin`. The owner's `i_blocks` counts its data and the value's
     /// two blocks, as e2fsprogs charges an EA-inode value to its owner
     /// (review of #715). Returns the device and the owner's inode.
-    fn ea_inode_owner_volume(blocks: u64) -> (std::sync::Arc<MemDev>, u32) {
+    fn ea_inode_owner_volume(blocks: u64) -> (std::sync::Arc<ImageDev>, u32) {
         const VALUE: u32 = 5000;
         let dev = formatted();
         let owner = {
@@ -10424,13 +10424,12 @@ mod tests {
             let fs = mount(&dev);
             plant_orphan(&fs, planted, 1, Some(17 * u64::from(BS)));
         }
-        let snapshot = dev.bytes.lock().unwrap().clone();
+        let snapshot = dev.snapshot();
 
         let mut total = None;
         let mut failures = Vec::new();
         for cut in 0.. {
-            let image = MemDev::new(VOL);
-            *image.bytes.lock().unwrap() = snapshot.clone();
+            let image = snapshot.snapshot();
             let crash = std::sync::Arc::new(CrashDev {
                 inner: image.clone(),
                 budget: cut,
