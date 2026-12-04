@@ -1235,7 +1235,6 @@ fn every_ci_job_takes_its_runner_from_its_own_gate_job() {
         ("fixtures", "linux-x64-kvm"),
         ("test", "linux-x64-kvm"),
         ("test-arm64", "linux-arm64"),
-        ("suite-in-vm", "linux-x64-kvm"),
         ("wasm", "linux-x64"),
         ("semver", "linux-x64"),
         ("msrv", "linux-x64"),
@@ -1442,20 +1441,18 @@ fn the_pr_gate_builds_fixtures_once_in_the_harness_vm_and_tests_both_architectur
         );
     }
 
-    // jobs.suite-in-vm — the whole suite built and run INSIDE the guest,
-    // which is how a host that is not Linux runs it.
-    let in_vm = job(&document, "suite-in-vm", &path);
-    assert_unconditional(in_vm, "suite-in-vm", "ci.yml");
-    let in_vm_steps = steps_of(in_vm, "suite-in-vm");
+    // The whole suite built and run INSIDE the guest (`chore test:vm`) is
+    // not a CI job: every test in it already runs in the jobs above, and
+    // no workflow runs it a second time.
     assert!(
-        runs_chore(in_vm_steps, "test:vm"),
-        "jobs.suite-in-vm must run `chore test:vm`, or the in-guest path rots unnoticed"
+        field(&document, "jobs")
+            .and_then(|jobs| field(jobs, "suite-in-vm"))
+            .is_none(),
+        "jobs.suite-in-vm runs every test a second time; it is removed"
     );
     assert!(
-        in_vm_steps
-            .iter()
-            .any(|step| run_of(step).contains("ci-setup-linux.sh")),
-        "jobs.suite-in-vm must set the VM host up with the harness's ci-setup-linux.sh"
+        !workflow_path("guest-suite.yml").exists(),
+        "no workflow runs the guest suite a second time"
     );
 
     // jobs.fixtures

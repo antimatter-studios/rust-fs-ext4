@@ -8,9 +8,9 @@
 # profile, or for a VM job when the change is documentation alone.
 set -uo pipefail
 
-all="changes unit fixtures test test-arm64 suite-in-vm wasm semver msrv cli provenance"
-full_only=" fixtures test test-arm64 suite-in-vm wasm cli "
-vm_only=" fixtures test test-arm64 suite-in-vm "
+all="changes unit fixtures test test-arm64 wasm semver msrv cli provenance"
+full_only=" fixtures test test-arm64 wasm cli "
+vm_only=" fixtures test test-arm64 "
 
 profile="${PROFILE:-}"
 code="${CODE:-}"

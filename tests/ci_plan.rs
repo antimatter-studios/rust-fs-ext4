@@ -15,28 +15,20 @@
 
 use std::path::PathBuf;
 
-const ALL: [&str; 11] = [
+const ALL: [&str; 10] = [
     "changes",
     "unit",
     "fixtures",
     "test",
     "test-arm64",
-    "suite-in-vm",
     "wasm",
     "semver",
     "msrv",
     "cli",
     "provenance",
 ];
-const FULL_ONLY: [&str; 6] = [
-    "fixtures",
-    "test",
-    "test-arm64",
-    "suite-in-vm",
-    "wasm",
-    "cli",
-];
-const VM_ONLY: [&str; 4] = ["fixtures", "test", "test-arm64", "suite-in-vm"];
+const FULL_ONLY: [&str; 5] = ["fixtures", "test", "test-arm64", "wasm", "cli"];
+const VM_ONLY: [&str; 3] = ["fixtures", "test", "test-arm64"];
 
 fn read(relative: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative);
