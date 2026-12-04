@@ -4484,11 +4484,14 @@ impl Filesystem {
     /// 6. **The descriptors that count the frees**, once the bitmaps that
     ///    free them are on disk. Written earlier, a cut left a descriptor
     ///    whose free count and bitmap checksum the bitmap on disk did not
-    ///    hold, and a kernel mount marked the group corrupt (#712). A cut
-    ///    between stage 5 and this one still leaves a descriptor behind its
-    ///    bitmap: two blocks without a journal cannot land together. Behind
-    ///    and never ahead, it only leaks the freed blocks or inodes until
-    ///    `e2fsck -p` counts them.
+    ///    hold, and a kernel mount marked the group corrupt (#712). Two
+    ///    blocks cannot land together without a journal, so at the one cut
+    ///    between stage 5 and this one the descriptor still describes the
+    ///    bitmap before the frees. Its free count only leaks the freed
+    ///    blocks or inodes, but on a metadata_csum volume its bitmap
+    ///    checksum does not match, so the kernel reports that group's bitmap
+    ///    as corrupt until `e2fsck -p` rewrites it. Before, every cut from
+    ///    the descriptor to the bitmap left the descriptor ahead.
     /// 7. **The superblock, last.** It carries the markers that say work is
     ///    finished -- `s_last_orphan` cleared, the free counts credited --
     ///    and block 0 came first. A crash after it and before the inode
