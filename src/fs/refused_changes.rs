@@ -299,3 +299,44 @@ fn a_name_for_a_reserved_or_free_inode_changes_nothing() {
         });
     }
 }
+
+/// `/f` with six extents, so its tree has a leaf outside the inode.
+fn deep_file(dev: &Arc<Image>) -> (u32, u64) {
+    let fs = mount(dev);
+    let ino = fs.apply_create("/f", 0o644).unwrap();
+    for block in 0..6 {
+        fs.apply_pwrite("/f", block * 2 * BS, &[1; BS as usize])
+            .unwrap();
+    }
+    let (inode, _) = fs.read_inode_verified(ino).unwrap();
+    let (_, nodes) =
+        crate::extent::collect_all_with_nodes(&inode.block, fs.dev.as_ref(), BS as u32).unwrap();
+    assert_eq!(nodes.len(), 1);
+    (ino, nodes[0])
+}
+
+#[test]
+fn an_extent_node_that_fails_its_checksum_is_not_followed() {
+    let dev = volume();
+    let (ino, node) = deep_file(&dev);
+    // The first extent's block becomes another file's.
+    let other = {
+        let fs = mount(&dev);
+        let other = fs.apply_create("/other", 0o644).unwrap();
+        fs.apply_pwrite("/other", 0, &[5; BS as usize]).unwrap();
+        let (inode, _) = fs.read_inode_verified(other).unwrap();
+        fs.map_inode_logical(&inode, 0).unwrap().unwrap()
+    };
+    dev.write_at(node * BS + 12 + 8, &(other as u32).to_le_bytes())
+        .unwrap();
+    refused(&dev, "pwrite", |fs| fs.apply_pwrite("/f", 0, b"damage"));
+    refused(&dev, "punch whole block", |fs| {
+        fs.apply_fallocate_punch_hole(ino, 0, BS)
+    });
+    refused(&dev, "punch part of a block", |fs| {
+        fs.apply_fallocate_punch_hole(ino, 1, 10)
+    });
+    refused(&dev, "preallocate", |fs| {
+        fs.apply_fallocate_keep_size(ino, BS, BS)
+    });
+}

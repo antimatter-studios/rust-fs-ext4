@@ -2766,7 +2766,18 @@ impl Filesystem {
         // bytes beyond the new EOF. Holes and unwritten extents need no write.
         let tail = (new_size % bs) as usize;
         if tail != 0 {
-            if let Some(block) = self.map_inode_logical(&inode, new_size / bs)? {
+            let verify = crate::extent::ExtentVerifyCtx {
+                csum: &self.csum,
+                ino,
+                generation: inode.generation,
+            };
+            if let Some(block) = crate::extent::map_logical_verified(
+                &inode.block,
+                self.dev.as_ref(),
+                self.sb.block_size(),
+                new_size / bs,
+                Some(&verify),
+            )? {
                 self.refuse_system_blocks(block, 1)?;
                 buf.get_mut(self, block)?[tail..].fill(0);
             }
@@ -3174,11 +3185,25 @@ impl Filesystem {
             ));
         }
 
+        let verify = crate::extent::ExtentVerifyCtx {
+            csum: &self.csum,
+            ino,
+            generation: inode.generation,
+        };
+
         // V1: refuse if any block in range is already mapped — handling
         // the partial-overlap case requires splitting existing extents
         // mid-range, deferred to a follow-up.
         for log in first_block..last_block_excl {
-            if crate::extent::map_logical(&inode.block, self.dev.as_ref(), bs_u32, log)?.is_some() {
+            if crate::extent::map_logical_verified(
+                &inode.block,
+                self.dev.as_ref(),
+                bs_u32,
+                log,
+                Some(&verify),
+            )?
+            .is_some()
+            {
                 return Err(Error::InvalidArgument(
                     "fallocate: range partially mapped (v1 limitation)",
                 ));
@@ -3363,6 +3388,8 @@ impl Filesystem {
             ));
         }
 
+        // A node that fails its checksum can name another file's blocks.
+        self.extent_tree_runs(ino, &inode)?;
         let (extents, tree_nodes) =
             crate::extent::collect_all_with_nodes(&inode.block, self.dev.as_ref(), bs_u32)?;
         let mut new_entries: Vec<crate::extent::Extent> = Vec::new();
@@ -7223,6 +7250,11 @@ impl Filesystem {
         // Working copy of the 60-byte inline extent root. Updated in place
         // as we insert extents for each unmapped run; patched into `raw`
         // once at the end.
+        let verify = crate::extent::ExtentVerifyCtx {
+            csum: &self.csum,
+            ino,
+            generation: inode.generation,
+        };
         let mut root_bytes: Vec<u8> = inode.block.to_vec();
         // The tree nodes this call has planned, staged here and in `buf`
         // until the commit; every lookup below reads through them (#389).
@@ -7248,7 +7280,7 @@ impl Filesystem {
         // preallocated block held never becomes readable.
         let mut preallocated = false;
         for lb in first_lb..last_lb_excl.min(u64::from(u32::MAX)) {
-            if let Some(e) = crate::extent::lookup(
+            if let Some(e) = crate::extent::lookup_verified(
                 &root_bytes,
                 &StagedTreeNodes {
                     fs: self,
@@ -7256,6 +7288,7 @@ impl Filesystem {
                 },
                 self.sb.block_size(),
                 lb,
+                Some(&verify),
             )? {
                 if e.uninitialized {
                     preallocated = true;
@@ -7291,7 +7324,7 @@ impl Filesystem {
         // lookups in the same loop.
         let mut lb = first_lb;
         while lb < last_lb_excl {
-            let mapped = crate::extent::map_logical(
+            let mapped = crate::extent::map_logical_verified(
                 &root_bytes,
                 &StagedTreeNodes {
                     fs: self,
@@ -7299,6 +7332,7 @@ impl Filesystem {
                 },
                 self.sb.block_size(),
                 lb,
+                Some(&verify),
             )?;
             if mapped.is_some() {
                 lb += 1;
@@ -7307,7 +7341,7 @@ impl Filesystem {
             // Find the end of this unmapped run.
             let mut run_end = lb + 1;
             while run_end < last_lb_excl {
-                let p = crate::extent::map_logical(
+                let p = crate::extent::map_logical_verified(
                     &root_bytes,
                     &StagedTreeNodes {
                         fs: self,
@@ -7315,6 +7349,7 @@ impl Filesystem {
                     },
                     self.sb.block_size(),
                     run_end,
+                    Some(&verify),
                 )?;
                 if p.is_some() {
                     break;
@@ -7483,12 +7518,11 @@ impl Filesystem {
             let in_block_off = (chunk_start - block_byte_start) as usize;
             let chunk_len = (chunk_end - chunk_start) as usize;
 
-            let phys = crate::extent::map_logical(
+            let phys = crate::extent::map_logical_verified(
                 &root_bytes,
                 &StagedTreeNodes { fs: self, nodes: &tree_nodes },
                 self.sb.block_size(),
-                cur_lb,
-            )?
+                cur_lb, Some(&verify))?
             .ok_or(Error::Corrupt(
                 "pwrite Phase 2: logical block unmapped after Phase 1 (allocator/extent insert mismatch)",
             ))?;
