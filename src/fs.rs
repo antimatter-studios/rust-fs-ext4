@@ -3250,6 +3250,12 @@ impl Filesystem {
             ));
         }
         let need_blocks = need_blocks_u64 as u32;
+        // Before the range is looked up block by block.
+        if need_blocks > 0x7FFF {
+            return Err(Error::InvalidArgument(
+                "fallocate: single-extent length > 32K blocks (split needed)",
+            ));
+        }
 
         let (inode, mut raw) = self.live_inode(ino.into())?;
         if !inode.is_file() {
@@ -3300,13 +3306,7 @@ impl Filesystem {
         )?;
 
         // Insert as an uninitialized extent so reads see zeros without
-        // hitting disk. Clamp to u16 — the range check above already
-        // bounded need_blocks, but the on-disk extent length is u16.
-        if need_blocks > 0x7FFF {
-            return Err(Error::InvalidArgument(
-                "fallocate: single-extent length > 32K blocks (split needed)",
-            ));
-        }
+        // hitting disk. The length was checked against one extent above.
         let new_extent = crate::extent::Extent {
             logical_block: first_block as u32,
             length: need_blocks as u16,

@@ -961,3 +961,17 @@ fn no_room_for_a_tree_block_is_no_space() {
         no_space(fs.apply_fallocate_punch_hole(ino, 3 * BS, 3 * BS))
     });
 }
+
+#[test]
+fn a_preallocation_too_long_for_one_extent_is_refused_before_any_work() {
+    let dev = volume();
+    let ino = mount(&dev).apply_create("/f", 0o644).unwrap();
+    refused(&dev, "preallocate", |fs| {
+        let answer = fs.apply_fallocate_keep_size(ino, 0, u64::from(u32::MAX) * BS);
+        assert!(
+            matches!(answer, Err(Error::InvalidArgument(_))),
+            "{answer:?}"
+        );
+        answer
+    });
+}
