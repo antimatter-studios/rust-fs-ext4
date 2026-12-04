@@ -7422,7 +7422,9 @@ impl Filesystem {
                 &root_bytes,
                 &StagedTreeNodes { fs: self, nodes: &tree_nodes },
                 self.sb.block_size(),
-                cur_lb, Some(&verify))?
+                cur_lb,
+                Some(&verify),
+            )?
             .ok_or(Error::Corrupt(
                 "pwrite Phase 2: logical block unmapped after Phase 1 (allocator/extent insert mismatch)",
             ))?;
