@@ -70,6 +70,30 @@ pub(crate) struct Stage {
     published: bool,
 }
 
+pub(super) fn split_destination(path: &[u8]) -> Result<(&[u8], &[u8]), CliError> {
+    let split = path.iter().rposition(|&b| b == b'/').map_or(0, |n| n + 1);
+    let (parent, destination) = path.split_at(split);
+    if destination.is_empty()
+        || destination == b"."
+        || destination == b".."
+        || destination.len() > 255
+        || destination.contains(&0)
+    {
+        return Err(error("PATH must name a file, without a trailing slash"));
+    }
+    Ok((parent, destination))
+}
+
+pub(super) fn refuse_several_names(path: &[u8], links: u16, option: &str) -> Result<(), CliError> {
+    if links > 1 {
+        return Err(CliError::not_implemented(format!(
+            "{option}: {} has {links} names; replacing one would leave the others on the old contents; nothing was written",
+            String::from_utf8_lossy(path)
+        )));
+    }
+    Ok(())
+}
+
 impl Stage {
     pub(crate) fn create(
         target: &OsStr,
@@ -77,18 +101,7 @@ impl Stage {
         path: &[u8],
         replace: bool,
     ) -> Result<Self, CliError> {
-        let split = path.iter().rposition(|&b| b == b'/').map_or(0, |n| n + 1);
-        let (parent, destination) = path.split_at(split);
-        if destination.is_empty()
-            || destination == b"."
-            || destination == b".."
-            || destination.len() > 255
-            || destination.contains(&0)
-        {
-            return Err(error(
-                "import PATH must name a file, without a trailing slash",
-            ));
-        }
+        let (parent, destination) = split_destination(path)?;
         let target = target.to_os_string();
         let fs = super::device::mount(&target, offset, false)?;
         let dir = fs.lookup_dir_path_bytes(parent).map_err(error)?;
@@ -116,6 +129,7 @@ impl Stage {
                 {
                     return Err(error("import can replace only a mutable regular file"));
                 }
+                refuse_several_names(path, inode.links_count, "import --replace")?;
                 true
             }
             Err(fs_ext4::Error::NotFound) => false,
