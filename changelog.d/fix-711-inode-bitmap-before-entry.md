@@ -8,6 +8,8 @@
   unused inode, and the next create could hand the same inode to a second
   name, so two files shared one inode and writing either overwrote the other.
   The inode bitmap with only the new inodes added, and the new inodes' table
-  entries, now reach the disk before the directory block; inodes a commit
-  frees are marked free only after the entries that named them are gone
-  (#711).
+  entries, now reach the disk before the directory block, and inodes a
+  commit frees are marked free only after the entries that named them are
+  gone. A power cut during a create, mkdir, unlink or rmdir now leaves at
+  worst a leaked inode, or a name on a cleared inode that is still marked in
+  use, which `e2fsck` clears; never one inode with two names (#711).

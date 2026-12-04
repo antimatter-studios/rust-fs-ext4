@@ -4522,7 +4522,11 @@ impl Filesystem {
         // inode must not reach the disk before the bitmap says the inode is
         // taken, or a cut between them left a name on an inode the next
         // create handed out again (#711). The bits it clears go late, once
-        // no directory block names those inodes.
+        // no directory block names those inodes, so a cut never frees an
+        // inode a name still holds. A freed inode's table slot still goes
+        // with the directory blocks, in block order: the worst a cut leaves
+        // is a leaked inode, or a name on a cleared inode the bitmap still
+        // holds, which e2fsck clears -- never an inode with two names.
         let inode_bitmap_groups: BTreeMap<u64, usize> = self
             .groups
             .iter()
