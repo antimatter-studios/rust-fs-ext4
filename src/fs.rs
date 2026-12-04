@@ -7502,7 +7502,7 @@ impl Filesystem {
             .ok_or(Error::InvalidArgument("pwrite: offset+len overflow"))?;
         let first_lb = offset / bs;
         let last_lb_excl = end.div_ceil(bs);
-        if last_lb_excl > 1 << 32 {
+        if last_lb_excl > u64::from(u32::MAX) {
             return Err(Error::FileTooLarge);
         }
 

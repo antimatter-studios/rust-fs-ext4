@@ -917,3 +917,17 @@ fn blocks_of_the_resize_inode_quota_files_and_orphan_file_are_system_blocks() {
         });
     }
 }
+
+#[test]
+fn a_write_into_the_last_block_an_extent_can_not_end_at_is_refused() {
+    let dev = volume();
+    mount(&dev).apply_create("/f", 0o644).unwrap();
+    let last = u64::from(u32::MAX);
+    refused(&dev, "block 2^32 - 1", |fs| {
+        let answer = fs.apply_pwrite("/f", last * BS, &[1; 10]);
+        assert!(matches!(answer, Err(Error::FileTooLarge)), "{answer:?}");
+        answer
+    });
+    let fs = mount(&dev);
+    fs.apply_pwrite("/f", (last - 1) * BS, &[1; 10]).unwrap();
+}
