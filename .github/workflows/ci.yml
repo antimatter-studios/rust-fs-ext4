@@ -613,6 +613,8 @@ jobs:
       - name: chore tools:wasm
         # The wasm32 target, and wasm-bindgen-test-runner at the exact
         # wasm-bindgen version Cargo.lock resolved.
+        env:
+          FS_EXT4_WASM_PREBUILT: "1"
         run: chore tools:wasm
       - name: chore test:wasm
         id: tier
