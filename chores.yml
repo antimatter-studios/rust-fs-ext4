@@ -340,7 +340,7 @@ vars:
   # grep check under pipefail no longer fails on its own match.
   # v0.11.0: guest test concurrency follows the resource profile, and each
   # guest run gets a private disk-backed temporary directory.
-  LINUX_HARNESS_REF: v0.12.0
+  LINUX_HARNESS_REF: v0.13.0
 
 # The harness's consumer tasks, as `chore vm:<task>`. OPTIONAL because the
 # harness is a sibling that `chore siblings` itself checks out: without
