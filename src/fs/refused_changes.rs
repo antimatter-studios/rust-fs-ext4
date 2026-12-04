@@ -222,3 +222,13 @@ fn a_bitmap_that_fails_its_checksum_is_not_changed() {
         fs.apply_create("/h", 0o644)
     });
 }
+
+#[test]
+fn an_inode_in_use_that_the_bitmap_calls_free_is_not_given_out() {
+    let dev = volume();
+    mount(&dev).apply_create("/f", 0o644).unwrap();
+    clear_bitmap(&dev, true, 10, true);
+    refused(&dev, "create", |fs| fs.apply_create("/h", 0o644));
+    refused(&dev, "mkdir", |fs| fs.apply_mkdir("/h", 0o755));
+    refused(&dev, "symlink", |fs| fs.apply_symlink("t", "/h"));
+}

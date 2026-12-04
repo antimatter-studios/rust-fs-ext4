@@ -4216,6 +4216,38 @@ impl Filesystem {
         self.buffer_patch_bgd_counters(buf, gi, 0, 1, 0)
     }
 
+    /// Refuse to give out an inode a file still has, though its bitmap bit
+    /// is clear. The slots a group has never used are not read: on a volume
+    /// that keeps `bg_itable_unused` they can hold anything.
+    fn refuse_inode_in_use(&self, buf: &BlockBuffer, ino: u32, was_uninit: bool) -> Result<()> {
+        let ipg = self.sb.inodes_per_group;
+        let gi = (ino - 1) / ipg;
+        if was_uninit {
+            return Ok(());
+        }
+        if self.csum.enabled || self.sb.feature_ro_compat & features::RoCompat::GDT_CSUM.bits() != 0
+        {
+            let (bgt_block, off) = self.sb.descriptor_location(u64::from(gi));
+            let d = self.buffered_block(buf, bgt_block)?;
+            let mut unused = u32::from(u16::from_le_bytes([d[off + 0x1C], d[off + 0x1D]]));
+            if self.sb.desc_size >= 0x40 {
+                unused |= u32::from(u16::from_le_bytes([d[off + 0x32], d[off + 0x33]])) << 16;
+            }
+            if (ino - 1) % ipg >= ipg.saturating_sub(unused) {
+                return Ok(());
+            }
+        }
+        // One that does not parse, or fails its checksum, is no file anyone
+        // can read: free as far as the volume can tell.
+        match self.buffered_inode_verified(buf, ino) {
+            Ok((inode, _)) if inode.links_count != 0 && inode.mode != 0 => Err(Error::Corrupt(
+                "the inode bitmap calls an inode in use free",
+            )),
+            Ok(_) | Err(Error::BadChecksum { .. }) | Err(Error::Corrupt(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Buffer-side equivalent of `mark_inode_used`: sets the inode
     /// bitmap bit. BGD/SB counter patches are the caller's
     /// responsibility (different ops want different deltas — e.g.
@@ -4247,6 +4279,7 @@ impl Filesystem {
         // allocation, every time, until this was fixed.
         self.verify_bitmap(buf, gi, true)?;
         let was_uninit = self.clear_bgd_uninit_flag_if_set(buf, gi, BgdUninitFlag::Inode)?;
+        self.refuse_inode_in_use(buf, ino, was_uninit)?;
         let bm = buf.get_mut(self, bitmap_block)?;
         if was_uninit {
             bm.iter_mut().for_each(|byte| *byte = 0);
