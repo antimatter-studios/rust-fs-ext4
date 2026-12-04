@@ -37,6 +37,7 @@ ci_only = {
     ("unit", "No fixtures are present"),  # Clean stale runner fixtures and assert isolation.
     ("test", "Make the runner's own e2fsprogs unusable"),  # Poison system binaries on CI only.
     ("ci-ok", "Every job ran and succeeded"),  # Aggregate GitHub job results.
+    ("semver", "pin"),  # Read the pinned toolchain for the Rust install step (#676).
 }
 verdict = "scripts/test-verdict.sh unit oracle kernel lwext4 suite cli"
 
