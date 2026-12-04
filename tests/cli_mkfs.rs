@@ -222,10 +222,11 @@ fn dash_n_sets_the_inode_count() {
 
 #[test]
 fn a_bad_inode_count_is_a_usage_error_before_the_device_is_opened() {
+    // One image for every case: each asserts that it left the bytes alone.
+    let image = ScratchImage::new("badinodes", SIZE);
+    let img = image.path_str();
+    write_repeated(img, 0xAA, SIZE);
     for bad in ["0", "-5", "lots", "4294967296"] {
-        let image = ScratchImage::new(&format!("badinodes{bad}"), SIZE);
-        let img = image.path_str();
-        write_repeated(img, 0xAA, SIZE);
         let out = tool("mkfs.ext4").args(["-N", bad, img]).output().unwrap();
         assert_eq!(out.status.code(), Some(2), "{bad}: {}", stderr(&out));
         assert!(
@@ -274,10 +275,11 @@ fn dash_i_sets_the_bytes_per_inode() {
 
 #[test]
 fn a_bad_bytes_per_inode_is_a_usage_error_before_the_device_is_opened() {
+    // One image for every case: each asserts that it left the bytes alone.
+    let image = ScratchImage::new("badratio", SIZE);
+    let img = image.path_str();
+    write_repeated(img, 0xAA, SIZE);
     for bad in ["0", "1023", "67108865", "lots"] {
-        let image = ScratchImage::new(&format!("badratio{bad}"), SIZE);
-        let img = image.path_str();
-        write_repeated(img, 0xAA, SIZE);
         let out = tool("mkfs.ext4").args(["-i", bad, img]).output().unwrap();
         assert_eq!(out.status.code(), Some(2), "{bad}: {}", stderr(&out));
         assert!(

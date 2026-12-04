@@ -173,8 +173,19 @@ pub fn prepared() -> Arc<Faulty> {
     drop(fs);
     let fs = Filesystem::mount(dev.clone()).expect("mount");
     let free = fs.groups[1].free_blocks_count as usize;
-    fs.apply_pwrite("/spread/fill", 0, &vec![0x5a; free * BLOCK_SIZE as usize])
+    // Allocated, not written: the scenario needs the group full, and nothing
+    // reads the file's 32 MiB.
+    let reader = &mut |ino: u32| fs.read_inode_verified(ino).map(|(inode, _)| inode);
+    let fill = fs_ext4::path::lookup(fs.dev.as_ref(), &fs.sb, reader, "/spread/fill")
+        .expect("look up the filler");
+    fs.apply_fallocate_keep_size(fill, 0, free as u64 * BLOCK_SIZE as u64)
         .expect("fill");
+    let filled = fs.read_inode_verified(fill).expect("the filler").0;
+    assert_eq!(
+        filled.blocks,
+        free as u64 * BLOCK_SIZE as u64 / 512,
+        "premise: the filler took every free block of group 1"
+    );
     drop(fs);
     dev
 }

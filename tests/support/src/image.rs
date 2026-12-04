@@ -22,6 +22,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// How much a comparison holds in memory at once, per side.
 const CHUNK: usize = 1024 * 1024;
 
+/// The unit in which a write leaves holes alone: smaller than one group's
+/// inode table, of which a format fills only the first blocks.
+const PIECE: usize = 64 * 1024;
+
 /// The most [`ScratchImage::read`] returns: a region of an image, never a
 /// whole one.
 pub const MAX_READ: usize = 16 * 1024 * 1024;
@@ -119,10 +123,43 @@ impl ScratchImage {
         self.file.read_exact_at(buf, offset)
     }
 
-    /// Write `buf` at `offset`.
+    /// Write `buf` at `offset`. Zeros over a hole are left as the hole,
+    /// which reads the same: a format clears its inode tables and journal,
+    /// and those zeros are most of what a test would otherwise write.
     pub fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
         self.check(offset, buf.len(), "write")?;
-        self.file.write_all_at(buf, offset)
+        let mut at = offset;
+        for piece in buf.chunks(PIECE) {
+            let zeros = piece.iter().all(|byte| *byte == 0);
+            if !(zeros && self.is_hole(at, piece.len() as u64)) {
+                self.file.write_all_at(piece, at)?;
+            }
+            at += piece.len() as u64;
+        }
+        Ok(())
+    }
+
+    /// Whether nothing was ever written to these bytes of the file.
+    #[cfg(target_os = "linux")]
+    fn is_hole(&self, offset: u64, len: u64) -> bool {
+        use std::os::fd::AsRawFd;
+
+        let Ok(start) = libc::off_t::try_from(offset) else {
+            return false;
+        };
+        // SAFETY: The descriptor stays open for the call. It moves only the
+        // file position, which the positioned reads and writes here ignore.
+        let data = unsafe { libc::lseek(self.file.as_raw_fd(), start, libc::SEEK_DATA) };
+        match u64::try_from(data) {
+            Ok(data) => data >= offset + len,
+            // ENXIO: no data from here to the end of the file.
+            Err(_) => io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn is_hole(&self, _offset: u64, _len: u64) -> bool {
+        false
     }
 
     /// `len` bytes from `offset`: a region, at most [`MAX_READ`].
@@ -145,10 +182,22 @@ impl ScratchImage {
             .unwrap_or_else(|error| panic!("write {}: {error}", self.path.display()));
     }
 
-    /// A sparse copy of the image as it stands, on disk.
+    /// A sparse copy of the image as it stands. Not a reflink: that would
+    /// first force this image's own pages out to the disk, and most scratch
+    /// images are gone before anything else would.
     #[track_caller]
     pub fn snapshot(&self) -> Self {
-        Self::copy_of("snapshot", &self.path)
+        let copy = Self::new("snapshot", self.len);
+        let mut chunk = vec![0; CHUNK];
+        let mut offset = 0u64;
+        while offset < self.len {
+            let count = (self.len - offset).min(CHUNK as u64) as usize;
+            self.read_at(offset, &mut chunk[..count])
+                .unwrap_or_else(|error| panic!("read {}: {error}", self.path.display()));
+            copy.write(offset, &chunk[..count]);
+            offset += count as u64;
+        }
+        copy
     }
 
     /// Whether every byte of the image is zero, read 1 MiB at a time.

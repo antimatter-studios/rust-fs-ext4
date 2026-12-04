@@ -161,25 +161,24 @@ fn a_write_larger_than_the_journal_is_split_and_lands() {
 #[test]
 fn a_write_into_fragmented_free_space_still_fits_the_journal() {
     let (_dev, fs) = journaled_extent_volume();
-    // Fill the volume, then free every other block of the filler.
+    // Fill the volume, then free every other block of the filler until the
+    // write has more single blocks than it needs. The filler is allocated,
+    // not written: nothing reads it.
+    let blocks = 1500usize;
     fs.apply_create("/fill.bin", 0o644).unwrap();
-    let free = fs.sb.free_blocks_count as usize;
-    let fill_blocks = free - 64;
-    let chunk = vec![0xA5u8; 256 * BS];
-    let mut off = 0usize;
-    while off < fill_blocks * BS {
-        let take = chunk.len().min(fill_blocks * BS - off);
-        fs.apply_pwrite("/fill.bin", off as u64, &chunk[..take])
-            .unwrap();
-        off += take;
-    }
     let fill = ino_of(&fs, "/fill.bin");
-    for b in (0..fill_blocks as u64).step_by(2) {
+    let fill_blocks = fs.sb.free_blocks_count - 64;
+    let run = 256u64;
+    for at in (0..fill_blocks).step_by(run as usize) {
+        let take = run.min(fill_blocks - at);
+        fs.apply_fallocate_keep_size(fill, at * BS as u64, take * BS as u64)
+            .unwrap();
+    }
+    for b in (0..fill_blocks).step_by(2).take(blocks + 256) {
         fs.apply_fallocate_punch_hole(fill, b * BS as u64, BS as u64)
             .unwrap();
     }
 
-    let blocks = 1500usize;
     fs.apply_create("/frag.bin", 0o644).unwrap();
     let payload = pattern(9, blocks * BS);
     let size = fs
@@ -187,4 +186,17 @@ fn a_write_into_fragmented_free_space_still_fits_the_journal() {
         .expect("a fragmented write fits the journal");
     assert_eq!(size, payload.len() as u64);
     assert!(read_all(&fs, "/frag.bin") == payload);
+
+    // Premise: but for the 64 blocks the filler left at the end, the write
+    // was given single blocks.
+    let (inode, _) = fs.read_inode_verified(ino_of(&fs, "/frag.bin")).unwrap();
+    let placed: Vec<u64> = (0..blocks as u64)
+        .map(|b| {
+            fs_ext4::extent::map_logical(&inode.block, fs.dev.as_ref(), BLOCK_SIZE, b)
+                .unwrap()
+                .expect("a written block is mapped")
+        })
+        .collect();
+    let adjoining = placed.windows(2).filter(|w| w[1] == w[0] + 1).count();
+    assert!(adjoining < 64, "{adjoining} of {blocks} blocks adjoin");
 }
