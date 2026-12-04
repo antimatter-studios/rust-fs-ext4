@@ -221,17 +221,22 @@ fn a_write_that_does_not_fit_leaves_the_image_byte_for_byte() {
     let img = image_path("no-room");
     ok(tool("mkfs.ext4").args(["-q", "--text", "--size", "16M", &img]));
     ok(tool("fs.ext4").args([&img, "mkdir", "/d"]));
-    let before = std::fs::read(&img).unwrap();
+    let before = fs_ext4_test_support::snapshot_file(&img).unwrap();
     let out = fs_write(&img, "/d/new", &vec![7; 17 << 20]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
-    assert!(before == std::fs::read(&img).unwrap());
+    assert!(
+        fs_ext4_test_support::first_different_offset(&img, &before)
+            .unwrap()
+            .is_none(),
+        "a refused change altered the image"
+    );
 }
 
 #[test]
 fn mkdir_parents_out_of_inodes_leaves_the_image_byte_for_byte() {
     let img = image_path("no-inodes");
     ok(tool("mkfs.ext4").args(["-q", "--text", "-N", "16", "--size", "16M", &img]));
-    let before = std::fs::read(&img).unwrap();
+    let before = fs_ext4_test_support::snapshot_file(&img).unwrap();
     let names: Vec<String> = (0..64).map(|n| n.to_string()).collect();
     let path = format!("/{}", names.join("/"));
     let out = tool("fs.ext4")
@@ -239,5 +244,10 @@ fn mkdir_parents_out_of_inodes_leaves_the_image_byte_for_byte() {
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(before == std::fs::read(&img).unwrap());
+    assert!(
+        fs_ext4_test_support::first_different_offset(&img, &before)
+            .unwrap()
+            .is_none(),
+        "a refused change altered the image"
+    );
 }
