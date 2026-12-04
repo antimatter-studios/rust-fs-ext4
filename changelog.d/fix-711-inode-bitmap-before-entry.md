@@ -11,5 +11,5 @@
   entries, now reach the disk before the directory block, and inodes a
   commit frees are marked free only after the entries that named them are
   gone. A power cut during a create, mkdir, unlink or rmdir now leaves at
-  worst a leaked inode, which `e2fsck` frees; never one inode with two names
-  (#711).
+  worst an inode and its blocks that nothing names, which `e2fsck` frees or
+  moves to `/lost+found`; never one inode with two names (#711).

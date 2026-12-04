@@ -9,5 +9,6 @@
   nor created again (`AlreadyExists`). The freed inode's table entry now
   reaches the disk only after every directory block that named it, and an
   inode table block that also holds a new or changed inode goes out twice:
-  first with only those inodes changed, then whole. A cut now leaves at worst a
-  leaked inode, which `e2fsck` frees (#717).
+  first with only those inodes changed, then whole. A cut now leaves at worst an
+  inode and its blocks that nothing names, which `e2fsck` frees or moves to
+  `/lost+found` (#717).
