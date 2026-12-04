@@ -388,3 +388,114 @@ fn fill(fs: &Filesystem, path: &str) {
         }
     }
 }
+
+#[test]
+fn a_write_longer_than_one_commit_that_does_not_fit_changes_nothing() {
+    let dev = formatted(64 << 20, 64 << 20);
+    {
+        let fs = mount(&dev);
+        fs.apply_create("/f", 0o644).unwrap();
+        fs.apply_pwrite("/f", 0, &[1; 3 * BS as usize]).unwrap();
+    }
+    refused(&dev, "pwrite", |fs| {
+        fs.apply_pwrite("/f", 10, &vec![9; 100 << 20])
+    });
+    // One that fits is written whole.
+    let fs = mount(&dev);
+    let data: Vec<u8> = (0..40u32 << 20).map(|n| (n / 4096) as u8).collect();
+    fs.apply_pwrite("/f", 10, &data).unwrap();
+    let ino = fs.lookup_path_bytes(b"/f").unwrap();
+    let mut out = vec![0; data.len()];
+    fs.read_ino(ino, 10, &mut out).unwrap();
+    assert!(out == data);
+}
+
+/// What the transaction already makes whole: nothing here needs a fix.
+#[test]
+fn operations_on_a_full_volume_are_refused_whole() {
+    let dev = volume();
+    {
+        let fs = mount(&dev);
+        fs.apply_create("/f", 0o644).unwrap();
+        fs.apply_create("/g", 0o644).unwrap();
+        fs.apply_create("/fill", 0o644).unwrap();
+        fs.apply_mkdir("/dir", 0o755).unwrap();
+        // /dir's one block ends with no room for a long name.
+        let mut n = 0;
+        while n < 15 {
+            fs.apply_create(&format!("/dir/{n:0>250}"), 0o644).unwrap();
+            n += 1;
+        }
+        fill(&fs, "/fill");
+    }
+    let long = "x".repeat(250);
+    refused(&dev, "create in a full directory", |fs| {
+        fs.apply_create(&format!("/dir/{long}"), 0o644)
+    });
+    refused(&dev, "link in a full directory", |fs| {
+        fs.apply_link("/f", &format!("/dir/{long}"))
+    });
+    refused(&dev, "rename into a full directory", |fs| {
+        fs.apply_rename("/f", &format!("/dir/{long}"), false)
+    });
+    refused(&dev, "mkdir", |fs| fs.apply_mkdir("/d", 0o755));
+    refused(&dev, "long symlink", |fs| {
+        fs.apply_symlink(&"t".repeat(100), "/s")
+    });
+    refused(&dev, "xattr block", |fs| {
+        fs.apply_setxattr("/f", "user.big", &[1; 2000])
+    });
+    refused(&dev, "xattr larger than a block", |fs| {
+        fs.apply_setxattr("/f", "user.big", &[1; 5000])
+    });
+    refused(&dev, "write", |fs| {
+        fs.apply_replace_file_content("/f", &[1; 5000])
+    });
+    refused(&dev, "replace of the file that fills it", |fs| {
+        fs.apply_replace_file_content("/fill", &vec![1; 17 << 20])
+    });
+    refused(&dev, "pwrite", |fs| fs.apply_pwrite("/f", 0, &[1; 5000]));
+    refused(&dev, "preallocate", |fs| {
+        fs.apply_fallocate_keep_size(fs.lookup_path_bytes(b"/f")?, 0, BS)
+    });
+}
+
+#[test]
+fn operations_without_a_free_inode_or_link_are_refused_whole() {
+    let dev = volume();
+    let ino = {
+        let fs = mount(&dev);
+        let ino = fs.apply_create("/f", 0o644).unwrap();
+        fs.apply_mkdir("/d", 0o755).unwrap();
+        for n in 0.. {
+            if fs.apply_create(&format!("/d/{n}"), 0o644).is_err() {
+                break;
+            }
+        }
+        ino
+    };
+    refused(&dev, "create", |fs| fs.apply_create("/n", 0o644));
+    refused(&dev, "mkdir", |fs| fs.apply_mkdir("/n", 0o755));
+    refused(&dev, "symlink", |fs| fs.apply_symlink("t", "/n"));
+    edit_inode(&dev, ino, |raw| {
+        raw[0x1A..0x1C].copy_from_slice(&MAX_LINKS.to_le_bytes())
+    });
+    refused(&dev, "link", |fs| fs.apply_link("/f", "/n"));
+}
+
+/// A damaged directory block, found after other blocks were staged.
+#[test]
+fn a_directory_that_cannot_grow_or_be_read_is_refused_whole() {
+    let dev = volume();
+    let phys = {
+        let fs = mount(&dev);
+        fs.apply_create("/f", 0o644).unwrap();
+        let dir = fs.apply_mkdir("/d", 0o755).unwrap();
+        let (inode, _) = fs.read_inode_verified(dir).unwrap();
+        fs.map_inode_logical(&inode, 0).unwrap().unwrap()
+    };
+    dev.write_at(phys * BS + 30, &[0xFF; 8]).unwrap();
+    refused(&dev, "create", |fs| fs.apply_create("/d/n", 0o644));
+    refused(&dev, "rename", |fs| fs.apply_rename("/f", "/d/n", false));
+    refused(&dev, "rmdir", |fs| fs.apply_rmdir("/d"));
+}

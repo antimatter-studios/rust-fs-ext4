@@ -661,6 +661,32 @@ struct NewInodePlan {
     buf: BlockBuffer,
 }
 
+/// Where a write's blocks are: the file's extent tree as the open
+/// transaction has it, and what the last call to
+/// `Filesystem::buffer_map_pwrite` allocated.
+struct PwriteMap {
+    /// The 60-byte root in the inode.
+    root: Vec<u8>,
+    /// The tree nodes planned so far, staged here and in the buffer until
+    /// the commit; every lookup reads through them (#389).
+    tree_nodes: BTreeMap<u64, Vec<u8>>,
+    /// Logical blocks whose block held none of the file's data before.
+    newly_allocated: std::collections::BTreeSet<u64>,
+    /// Blocks allocated, tree nodes included.
+    allocated_blocks: u64,
+}
+
+impl PwriteMap {
+    fn new(inode: &Inode) -> Self {
+        Self {
+            root: inode.block.to_vec(),
+            tree_nodes: BTreeMap::new(),
+            newly_allocated: std::collections::BTreeSet::new(),
+            allocated_blocks: 0,
+        }
+    }
+}
+
 /// Which BGD "uninit" flag a bitmap-marking call is about — see
 /// `Filesystem::clear_bgd_uninit_flag_if_set`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -7298,6 +7324,9 @@ impl Filesystem {
             .ok_or(Error::InvalidArgument("pwrite: offset+len overflow"))?;
         let first_lb = offset / bs;
         let last_lb_excl = end.div_ceil(bs);
+        if last_lb_excl > 1 << 32 {
+            return Err(Error::FileTooLarge);
+        }
 
         // A pwrite journals its data blocks and its metadata in ONE
         // transaction, and a transaction has to fit in the journal: the
@@ -7311,6 +7340,26 @@ impl Filesystem {
         let max_data_blocks = self.pwrite_chunk_blocks();
         let max_chunk = max_data_blocks * bs;
         if len > max_chunk {
+            // Every chunk is placed before the first is written, in the
+            // order and against the bitmaps the chunks will see, so a write
+            // that does not fit writes none of them.
+            {
+                let mut buf = BlockBuffer::new(self.sb.block_size());
+                let placed = if inode.has_inline_data() {
+                    self.buffer_convert_inline_file(&mut buf, ino, &inode, &raw, true)?
+                        .0
+                } else {
+                    inode.clone()
+                };
+                let mut map = PwriteMap::new(&placed);
+                let mut at = offset;
+                while at < end {
+                    let stop = at + max_chunk.min(end - at);
+                    let blocks = at / bs..stop.div_ceil(bs);
+                    self.buffer_map_pwrite(&mut buf, ino, &placed, blocks, &mut map)?;
+                    at = stop;
+                }
+            }
             let mut chunk_off = 0u64;
             while chunk_off < len {
                 let take = max_chunk.min(len - chunk_off);
@@ -7345,266 +7394,19 @@ impl Filesystem {
             (inode, raw)
         };
 
-        // Working copy of the 60-byte inline extent root. Updated in place
-        // as we insert extents for each unmapped run; patched into `raw`
-        // once at the end.
+        let mut map = PwriteMap::new(&inode);
+        self.buffer_map_pwrite(&mut buf, ino, &inode, first_lb..last_lb_excl, &mut map)?;
         let verify = crate::extent::ExtentVerifyCtx {
             csum: &self.csum,
             ino,
             generation: inode.generation,
         };
-        let mut root_bytes: Vec<u8> = inode.block.to_vec();
-        // The tree nodes this call has planned, staged here and in `buf`
-        // until the commit; every lookup below reads through them (#389).
-        let mut tree_nodes: std::collections::BTreeMap<u64, Vec<u8>> =
-            std::collections::BTreeMap::new();
-
-        let group_idx_of_inode = (ino - 1) / self.sb.inodes_per_group;
-
-        // Track which logical blocks were freshly allocated by this call.
-        // Phase-2 writes for these MUST NOT read from disk (the prior
-        // contents of those physical blocks are stale junk from whoever
-        // freed them last); they get a zero-init buffer instead.
-        let mut newly_alloc: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
-        let mut alloc_total_blocks: u64 = 0;
-
-        // A PREALLOCATED BLOCK IS NOT A HOLE. `map_logical` answers `None`
-        // for an uninitialized extent, so reads see zeros, and Phase 1
-        // below took that for a hole: it allocated a fresh block and was
-        // refused inserting an extent over the preallocated one. The
-        // blocks already belong to the file, so the write goes into them
-        // and the range it covers becomes initialized. They count as new
-        // in Phase 2: a zero-filled block holds the data, so whatever the
-        // preallocated block held never becomes readable.
-        let mut preallocated = false;
-        for lb in first_lb..last_lb_excl.min(u64::from(u32::MAX)) {
-            if let Some(e) = crate::extent::lookup_verified(
-                &root_bytes,
-                &StagedTreeNodes {
-                    fs: self,
-                    nodes: &tree_nodes,
-                },
-                self.sb.block_size(),
-                lb,
-                Some(&verify),
-            )? {
-                if e.uninitialized {
-                    preallocated = true;
-                    break;
-                }
-            }
-        }
-        if preallocated {
-            let (new_root, converted) = crate::extent_mut::plan_initialize_range(
-                &root_bytes,
-                first_lb as u32,
-                last_lb_excl.min(u64::from(u32::MAX)) as u32,
-            )
-            .map_err(|e| match e {
-                Error::CorruptExtentTree(msg)
-                    if msg.contains("multi-level") || msg.contains("LEAF_FULL") =>
-                {
-                    Error::Unsupported(
-                        "pwrite: writing into a preallocated range needs its extent split \
-                         in a tree deeper than the inode's inline root",
-                    )
-                }
-                e => e,
-            })?;
-            root_bytes = new_root;
-            newly_alloc.extend(converted.into_iter().map(u64::from));
-        }
-
-        // Phase 1: walk affected logical blocks; allocate each contiguous
-        // unmapped run as one physical extent and stage the bitmap/BGD
-        // updates. Repeated `map_logical` calls re-parse `root_bytes` each
-        // time, so the in-progress inserts are visible to subsequent
-        // lookups in the same loop.
-        let mut lb = first_lb;
-        while lb < last_lb_excl {
-            let mapped = crate::extent::map_logical_verified(
-                &root_bytes,
-                &StagedTreeNodes {
-                    fs: self,
-                    nodes: &tree_nodes,
-                },
-                self.sb.block_size(),
-                lb,
-                Some(&verify),
-            )?;
-            if mapped.is_some() {
-                lb += 1;
-                continue;
-            }
-            // Find the end of this unmapped run.
-            let mut run_end = lb + 1;
-            while run_end < last_lb_excl {
-                let p = crate::extent::map_logical_verified(
-                    &root_bytes,
-                    &StagedTreeNodes {
-                        fs: self,
-                        nodes: &tree_nodes,
-                    },
-                    self.sb.block_size(),
-                    run_end,
-                    Some(&verify),
-                )?;
-                if p.is_some() {
-                    break;
-                }
-                run_end += 1;
-            }
-            let run_len_u64 = run_end - lb;
-            if run_len_u64 > u32::MAX as u64 {
-                return Err(Error::InvalidArgument(
-                    "pwrite: unmapped run exceeds u32 block count",
-                ));
-            }
-
-            // Allocate physical blocks for this logical run, splitting
-            // across smaller contiguous physical runs when no single
-            // group has a free run that size. Each sub-allocation is
-            // staged into the buffer (bitmap + BGD) and inserted as its
-            // own extent. plan_insert_extent auto-merges adjacent extents
-            // so the *common* sequential-write case still produces one
-            // extent overall.
-            let mut remaining_in_run = run_len_u64 as u32;
-            let mut sub_lb = lb;
-            while remaining_in_run > 0 {
-                let mut want = remaining_in_run;
-                let plan = loop {
-                    let plan_result =
-                        self.plan_buffered_block_allocation(&buf, want, group_idx_of_inode);
-                    match plan_result {
-                        Ok(p) => break p,
-                        Err(Error::Corrupt(msg)) if msg.contains("contiguous free run") => {
-                            if want == 1 {
-                                // Even a single block isn't available
-                                // anywhere — true ENOSPC.
-                                return Err(Error::NoSpaceLeftOnDevice);
-                            }
-                            // Fragmented: halve the request and retry.
-                            // Each successful sub-run becomes its own
-                            // extent; the outer while loop keeps drawing
-                            // until the whole logical run is covered.
-                            want /= 2;
-                        }
-                        Err(e) => return Err(e),
-                    }
-                };
-
-                let got = want;
-                let got_u64 = got as u64;
-
-                self.buffer_mark_block_run_used(&mut buf, plan.first_block, got_u64)?;
-                self.buffer_patch_bgd_counters(
-                    &mut buf,
-                    plan.bgd.group_idx as usize,
-                    plan.bgd.free_blocks_delta,
-                    plan.bgd.free_inodes_delta,
-                    plan.bgd.used_dirs_delta,
-                )?;
-                alloc_total_blocks += got_u64;
-
-                let new_extent = crate::extent::Extent {
-                    logical_block: sub_lb as u32,
-                    length: got as u16,
-                    physical_block: plan.first_block,
-                    uninitialized: false,
-                };
-
-                // Try the inline-root insert first; on overflow fall back
-                // to the depth-promoting deep insert. Both paths produce a
-                // new 60-byte root that we splice into `raw` at the end.
-                match crate::extent_mut::plan_insert_extent(&root_bytes, new_extent) {
-                    Ok(muts) => {
-                        for m in &muts {
-                            if let crate::extent_mut::ExtentMutation::WriteRoot { bytes } = m {
-                                root_bytes = bytes.clone();
-                            }
-                        }
-                    }
-                    Err(Error::CorruptExtentTree(msg))
-                        if msg.contains("LEAF_FULL_NEEDS_PROMOTION")
-                            || msg.contains("multi-level tree mutation") =>
-                    {
-                        // Two distinct failures both route to the deep path:
-                        // 1. Inline leaf root has 4 entries already
-                        //    (LEAF_FULL_NEEDS_PROMOTION) → promote to depth 1.
-                        // 2. Root has *already* been promoted on a prior
-                        //    insert in this same call → root is an index
-                        //    node, so the inline-leaf-only `plan_insert_extent`
-                        //    bails with "multi-level tree mutation". The
-                        //    deep planner descends correctly.
-                        // Allocate tree-meta blocks one at a time via the
-                        // same buffer-aware allocator. Each call stages a
-                        // bitmap + BGD update so subsequent allocations
-                        // see the just-claimed bits.
-                        let reader = StagedTreeNodes {
-                            fs: self,
-                            nodes: &tree_nodes,
-                        };
-                        let mut meta_blocks_alloc: u64 = 0;
-                        let inode_generation = inode.generation;
-                        let (deep_plan, retired) = {
-                            let mut alloc_closure = || -> Result<u64> {
-                                let p = self.plan_buffered_block_allocation(
-                                    &buf,
-                                    1,
-                                    group_idx_of_inode,
-                                )?;
-                                self.buffer_mark_block_run_used(&mut buf, p.first_block, 1)?;
-                                self.buffer_patch_bgd_counters(
-                                    &mut buf,
-                                    p.bgd.group_idx as usize,
-                                    p.bgd.free_blocks_delta,
-                                    0,
-                                    0,
-                                )?;
-                                meta_blocks_alloc += 1;
-                                Ok(p.first_block)
-                            };
-                            crate::extent_mut::plan_insert_extent_deep_with_copy_on_write(
-                                &root_bytes,
-                                new_extent,
-                                self.sb.block_size(),
-                                &reader,
-                                &mut alloc_closure,
-                                self.journal.is_none(),
-                            )?
-                        };
-                        root_bytes = deep_plan.new_root;
-                        for (block, bytes) in deep_plan.block_writes {
-                            let mut bytes = bytes;
-                            self.stamp_extent_tail(ino, inode_generation, &mut bytes)?;
-                            // Staged, never written ahead of the commit: a
-                            // later sub-run's plan and every lookup read it
-                            // back through `tree_nodes` (#389).
-                            tree_nodes.insert(block, bytes.clone());
-                            buf.put(block, bytes);
-                        }
-                        for block in &retired {
-                            tree_nodes.remove(block);
-                        }
-                        alloc_total_blocks += meta_blocks_alloc;
-                        buf.retire_extent_nodes(retired);
-                    }
-                    Err(e) => return Err(e),
-                }
-
-                // Mark these logical blocks as freshly-allocated so Phase 2
-                // writes use put() (zero-init) instead of get_mut()
-                // (read-from-disk-and-modify).
-                for x in sub_lb..(sub_lb + got_u64) {
-                    newly_alloc.insert(x);
-                }
-
-                sub_lb += got_u64;
-                remaining_in_run -= got;
-            }
-
-            lb = run_end;
-        }
+        let PwriteMap {
+            root: root_bytes,
+            tree_nodes,
+            newly_allocated: newly_alloc,
+            allocated_blocks: alloc_total_blocks,
+        } = map;
 
         // Phase 2: splice the chunk into each affected block.
         let mut data_off: usize = 0;
@@ -7670,6 +7472,274 @@ impl Filesystem {
         // Phase 5: commit everything atomically (journaled if available).
         self.commit_block_buffer(buf)?;
         Ok(new_size)
+    }
+
+    /// Find a block for every logical block of `blocks` in an extent-mapped
+    /// file, staging what it allocates in `buf` and the tree in `map`. No
+    /// data is staged, so a caller can ask whether a write fits.
+    fn buffer_map_pwrite(
+        &self,
+        buf: &mut BlockBuffer,
+        ino: u32,
+        inode: &Inode,
+        blocks: std::ops::Range<u64>,
+        map: &mut PwriteMap,
+    ) -> Result<()> {
+        let (first_lb, last_lb_excl) = (blocks.start, blocks.end);
+        let verify = crate::extent::ExtentVerifyCtx {
+            csum: &self.csum,
+            ino,
+            generation: inode.generation,
+        };
+        let group_idx_of_inode = (ino - 1) / self.sb.inodes_per_group;
+
+        // Track which logical blocks were freshly allocated by this call.
+        // Phase-2 writes for these MUST NOT read from disk (the prior
+        // contents of those physical blocks are stale junk from whoever
+        // freed them last); they get a zero-init buffer instead.
+        map.newly_allocated.clear();
+        map.allocated_blocks = 0;
+
+        // A PREALLOCATED BLOCK IS NOT A HOLE. `map_logical` answers `None`
+        // for an uninitialized extent, so reads see zeros, and Phase 1
+        // below took that for a hole: it allocated a fresh block and was
+        // refused inserting an extent over the preallocated one. The
+        // blocks already belong to the file, so the write goes into them
+        // and the range it covers becomes initialized. They count as new
+        // in Phase 2: a zero-filled block holds the data, so whatever the
+        // preallocated block held never becomes readable.
+        let mut preallocated = false;
+        for lb in first_lb..last_lb_excl.min(u64::from(u32::MAX)) {
+            if let Some(e) = crate::extent::lookup_verified(
+                &map.root,
+                &StagedTreeNodes {
+                    fs: self,
+                    nodes: &map.tree_nodes,
+                },
+                self.sb.block_size(),
+                lb,
+                Some(&verify),
+            )? {
+                if e.uninitialized {
+                    preallocated = true;
+                    break;
+                }
+            }
+        }
+        if preallocated {
+            let (new_root, converted) = crate::extent_mut::plan_initialize_range(
+                &map.root,
+                first_lb as u32,
+                last_lb_excl.min(u64::from(u32::MAX)) as u32,
+            )
+            .map_err(|e| match e {
+                Error::CorruptExtentTree(msg)
+                    if msg.contains("multi-level") || msg.contains("LEAF_FULL") =>
+                {
+                    Error::Unsupported(
+                        "pwrite: writing into a preallocated range needs its extent split \
+                         in a tree deeper than the inode's inline root",
+                    )
+                }
+                e => e,
+            })?;
+            map.root = new_root;
+            map.newly_allocated
+                .extend(converted.into_iter().map(u64::from));
+        }
+
+        // Phase 1: walk affected logical blocks; allocate each contiguous
+        // unmapped run as one physical extent and stage the bitmap/BGD
+        // updates. Repeated `map_logical` calls re-parse `map.root` each
+        // time, so the in-progress inserts are visible to subsequent
+        // lookups in the same loop.
+        let mut lb = first_lb;
+        while lb < last_lb_excl {
+            let mapped = crate::extent::map_logical_verified(
+                &map.root,
+                &StagedTreeNodes {
+                    fs: self,
+                    nodes: &map.tree_nodes,
+                },
+                self.sb.block_size(),
+                lb,
+                Some(&verify),
+            )?;
+            if let Some(block) = mapped {
+                self.refuse_system_blocks(block, 1)?;
+                lb += 1;
+                continue;
+            }
+            // Find the end of this unmapped run.
+            let mut run_end = lb + 1;
+            while run_end < last_lb_excl {
+                let p = crate::extent::map_logical_verified(
+                    &map.root,
+                    &StagedTreeNodes {
+                        fs: self,
+                        nodes: &map.tree_nodes,
+                    },
+                    self.sb.block_size(),
+                    run_end,
+                    Some(&verify),
+                )?;
+                if p.is_some() {
+                    break;
+                }
+                run_end += 1;
+            }
+            let run_len_u64 = run_end - lb;
+            if run_len_u64 > u32::MAX as u64 {
+                return Err(Error::InvalidArgument(
+                    "pwrite: unmapped run exceeds u32 block count",
+                ));
+            }
+
+            // Allocate physical blocks for this logical run, splitting
+            // across smaller contiguous physical runs when no single
+            // group has a free run that size. Each sub-allocation is
+            // staged into the buffer (bitmap + BGD) and inserted as its
+            // own extent. plan_insert_extent auto-merges adjacent extents
+            // so the *common* sequential-write case still produces one
+            // extent overall.
+            let mut remaining_in_run = run_len_u64 as u32;
+            let mut sub_lb = lb;
+            while remaining_in_run > 0 {
+                let mut want = remaining_in_run;
+                let plan = loop {
+                    let plan_result =
+                        self.plan_buffered_block_allocation(buf, want, group_idx_of_inode);
+                    match plan_result {
+                        Ok(p) => break p,
+                        Err(Error::Corrupt(msg)) if msg.contains("contiguous free run") => {
+                            if want == 1 {
+                                // Even a single block isn't available
+                                // anywhere — true ENOSPC.
+                                return Err(Error::NoSpaceLeftOnDevice);
+                            }
+                            // Fragmented: halve the request and retry.
+                            // Each successful sub-run becomes its own
+                            // extent; the outer while loop keeps drawing
+                            // until the whole logical run is covered.
+                            want /= 2;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+
+                let got = want;
+                let got_u64 = got as u64;
+
+                self.buffer_mark_block_run_used(buf, plan.first_block, got_u64)?;
+                self.buffer_patch_bgd_counters(
+                    buf,
+                    plan.bgd.group_idx as usize,
+                    plan.bgd.free_blocks_delta,
+                    plan.bgd.free_inodes_delta,
+                    plan.bgd.used_dirs_delta,
+                )?;
+                map.allocated_blocks += got_u64;
+
+                let new_extent = crate::extent::Extent {
+                    logical_block: sub_lb as u32,
+                    length: got as u16,
+                    physical_block: plan.first_block,
+                    uninitialized: false,
+                };
+
+                // Try the inline-root insert first; on overflow fall back
+                // to the depth-promoting deep insert. Both paths produce a
+                // new 60-byte root that we splice into `raw` at the end.
+                match crate::extent_mut::plan_insert_extent(&map.root, new_extent) {
+                    Ok(muts) => {
+                        for m in &muts {
+                            if let crate::extent_mut::ExtentMutation::WriteRoot { bytes } = m {
+                                map.root = bytes.clone();
+                            }
+                        }
+                    }
+                    Err(Error::CorruptExtentTree(msg))
+                        if msg.contains("LEAF_FULL_NEEDS_PROMOTION")
+                            || msg.contains("multi-level tree mutation") =>
+                    {
+                        // Two distinct failures both route to the deep path:
+                        // 1. Inline leaf root has 4 entries already
+                        //    (LEAF_FULL_NEEDS_PROMOTION) → promote to depth 1.
+                        // 2. Root has *already* been promoted on a prior
+                        //    insert in this same call → root is an index
+                        //    node, so the inline-leaf-only `plan_insert_extent`
+                        //    bails with "multi-level tree mutation". The
+                        //    deep planner descends correctly.
+                        // Allocate tree-meta blocks one at a time via the
+                        // same buffer-aware allocator. Each call stages a
+                        // bitmap + BGD update so subsequent allocations
+                        // see the just-claimed bits.
+                        let reader = StagedTreeNodes {
+                            fs: self,
+                            nodes: &map.tree_nodes,
+                        };
+                        let mut meta_blocks_alloc: u64 = 0;
+                        let inode_generation = inode.generation;
+                        let (deep_plan, retired) = {
+                            let mut alloc_closure = || -> Result<u64> {
+                                let p = self.plan_buffered_block_allocation(
+                                    buf,
+                                    1,
+                                    group_idx_of_inode,
+                                )?;
+                                self.buffer_mark_block_run_used(buf, p.first_block, 1)?;
+                                self.buffer_patch_bgd_counters(
+                                    buf,
+                                    p.bgd.group_idx as usize,
+                                    p.bgd.free_blocks_delta,
+                                    0,
+                                    0,
+                                )?;
+                                meta_blocks_alloc += 1;
+                                Ok(p.first_block)
+                            };
+                            crate::extent_mut::plan_insert_extent_deep_with_copy_on_write(
+                                &map.root,
+                                new_extent,
+                                self.sb.block_size(),
+                                &reader,
+                                &mut alloc_closure,
+                                self.journal.is_none(),
+                            )?
+                        };
+                        map.root = deep_plan.new_root;
+                        for (block, bytes) in deep_plan.block_writes {
+                            let mut bytes = bytes;
+                            self.stamp_extent_tail(ino, inode_generation, &mut bytes)?;
+                            // Staged, never written ahead of the commit: a
+                            // later sub-run's plan and every lookup read it
+                            // back through `tree_nodes` (#389).
+                            map.tree_nodes.insert(block, bytes.clone());
+                            buf.put(block, bytes);
+                        }
+                        for block in &retired {
+                            map.tree_nodes.remove(block);
+                        }
+                        map.allocated_blocks += meta_blocks_alloc;
+                        buf.retire_extent_nodes(retired);
+                    }
+                    Err(e) => return Err(e),
+                }
+
+                // Mark these logical blocks as freshly-allocated so Phase 2
+                // writes use put() (zero-init) instead of get_mut()
+                // (read-from-disk-and-modify).
+                for x in sub_lb..(sub_lb + got_u64) {
+                    map.newly_allocated.insert(x);
+                }
+
+                sub_lb += got_u64;
+                remaining_in_run -= got;
+            }
+
+            lb = run_end;
+        }
+        Ok(())
     }
 
     /// Buffer-friendly variant of `finalize_inode_after_write`: patches
