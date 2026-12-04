@@ -46,7 +46,6 @@ miss = "steps.lookup.outputs.cache-hit != 'true'"
 assert all(step["if"].startswith(miss) for step in steps[steps.index(lookup) + 1:])
 assert any(step.get("run", "").endswith(" --add-box") for step in steps)
 assert main in upload["if"]
-print("ok main alone seeds the exact box key, with host setup and save only on a miss")
 
 consumers = []
 for path in workflows.glob("*.yml"):
@@ -59,5 +58,5 @@ for step in consumers:
     assert step["uses"].startswith("actions/cache/restore@"), step
     assert step["with"]["key"] == "${{ steps.vm-host.outputs.box-cache-key }}", step
     assert "restore-keys" not in step["with"], step
-print(f"ok all {len(consumers)} VM box cache steps restore the canonical key")
+print(f"ok main seeds the box, {len(consumers)} VM jobs restore")
 PYTEST
