@@ -1611,16 +1611,32 @@ fn edit_reporting<T>(
     Ok(done)
 }
 
+/// [`edit_reporting`] for a change that takes more than one commit: it is
+/// first tried whole with its writes kept in memory, so one that does not
+/// fit leaves the image byte for byte as it was.
+fn edit_tried<T>(
+    target: &OsString,
+    offset: u64,
+    what: &[u8],
+    report: fn(&[u8], fs_ext4::Error) -> CliError,
+    edit: impl Fn(&Filesystem) -> fs_ext4::Result<T>,
+) -> Result<T, CliError> {
+    edit(&super::device::mount_trial(target, offset)?).map_err(|e| report(what, e))?;
+    edit_reporting(target, offset, what, report, edit)
+}
+
 /// Create or replace a regular file with everything on stdin. The whole
 /// input is read before the image is opened, so a failing producer
 /// (`false | fs.ext4 img write /f`) leaves the image as it was, and a new
-/// file whose content cannot be written (it does not fit) is removed again.
+/// file whose content cannot be written (it does not fit) changes nothing.
 fn write(target: &OsString, offset: u64, path: &[u8]) -> Result<Outcome, CliError> {
     let name = utf8_path(path)?;
     let mut data = Vec::new();
     std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut data)
         .map_err(|e| CliError::failed(format!("read stdin: {e}")))?;
-    let (created, size) = edit(target, offset, path, |fs| {
+    // Replacing a file is one commit; making one and filling it is two.
+    let new = open(target, offset)?.lookup_path_bytes(path).is_err();
+    let write = |fs: &Filesystem| {
         let created = match fs.lookup_path_bytes(path) {
             Ok(ino) => {
                 let inode = fs.stat_ino(ino)?;
@@ -1650,7 +1666,12 @@ fn write(target: &OsString, offset: u64, path: &[u8]) -> Result<Outcome, CliErro
                 Err(e)
             }
         }
-    })?;
+    };
+    let (created, size) = if new {
+        edit_tried(target, offset, path, driver_error, write)?
+    } else {
+        edit(target, offset, path, write)?
+    };
     Ok(write_report(name, created, size))
 }
 
@@ -1757,14 +1778,15 @@ fn mkdir(target: &OsString, offset: u64, path: &[u8]) -> Result<Outcome, CliErro
 /// writable open. Every refusal is decided first, on a read-only mount, so
 /// a refused command never opens the image for writing and makes no part
 /// of the chain; a chain already there all the way is success without
-/// opening it for writing either. Should a directory fail to be made all
-/// the same (the volume is full), the ones made before it are removed
-/// again. The names are handed over as bytes, so none of them need be
+/// opening it for writing either. The chain is then tried whole with its
+/// writes kept in memory, so on a volume too full for it none is made.
+/// Should a directory fail to be made all the same (the device fails), the
+/// ones made before it are removed again. The names are handed over as bytes, so none of them need be
 /// UTF-8.
 fn mkdir_parents(target: &OsString, offset: u64, path: &[u8]) -> Result<Outcome, CliError> {
     let chain = chain(&open(target, offset)?, path)?;
     if !chain.is_empty() {
-        edit_namespace(target, offset, path, |fs| {
+        edit_tried(target, offset, path, state_error, |fs| {
             let mut made: Vec<u32> = Vec::with_capacity(chain.len());
             let parent = |step: &Step, made: &[u32]| match step.parent {
                 Dir::Existing(ino) => ino,
