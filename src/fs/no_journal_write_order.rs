@@ -568,18 +568,10 @@ fn a_cut_inside_an_index_split_leaves_the_old_or_the_new_file() {
     assert_eq!(free_before - free_after, 3);
 }
 
-/// `/f` holds 400 extents of `len` blocks each, `len + 1` blocks apart,
-/// so its tree is two leaves under the inode, and `/neighbor` one block.
-/// Every cut of `punch(first * BLOCK, count * BLOCK)` leaves both files as
-/// they were or as they are after it, and once it is done the tree is
-/// `after`, every node of the old tree it no longer uses is free, and
-/// `i_blocks` counts the new tree's nodes and the surviving data (#710).
-fn punch_across_two_leaves_survives_write_cuts(
-    len: u64,
-    first: u64,
-    count: u64,
-    after: (u16, u16),
-) {
+/// A no-journal volume holding `/neighbor`, one block, and `/f`, 400
+/// extents of `len` blocks each, `len + 1` blocks apart, in two leaves
+/// under the inode. Returns the device, the mount, `/f` and `/neighbor`.
+fn two_leaf_file(len: u64) -> (Arc<RecordingDev>, Filesystem, u32, u32) {
     let (dev, fs) = volume();
     let ino = fs.apply_create("/f", 0o644).unwrap();
     let neighbor = fs.apply_create("/neighbor", 0o644).unwrap();
@@ -593,6 +585,22 @@ fn punch_across_two_leaves_survives_write_cuts(
             .unwrap();
     }
     assert_eq!(shape(&fs, ino), (1, 2), "the tree before the punch");
+    (dev, fs, ino, neighbor)
+}
+
+/// `/f` holds 400 extents of `len` blocks each, `len + 1` blocks apart,
+/// so its tree is two leaves under the inode, and `/neighbor` one block.
+/// Every cut of `punch(first * BLOCK, count * BLOCK)` leaves both files as
+/// they were or as they are after it, and once it is done the tree is
+/// `after`, every node of the old tree it no longer uses is free, and
+/// `i_blocks` counts the new tree's nodes and the surviving data (#710).
+fn punch_across_two_leaves_survives_write_cuts(
+    len: u64,
+    first: u64,
+    count: u64,
+    after: (u16, u16),
+) {
+    let (dev, fs, ino, neighbor) = two_leaf_file(len);
     let old_nodes = extent_nodes(&fs, ino).unwrap();
     let (wrong, writes) = every_cut(&dev, fs, &[ino, neighbor], |fs| {
         fs.apply_fallocate_punch_hole(ino, first * BLOCK, count * BLOCK)
@@ -640,4 +648,122 @@ fn a_cut_inside_a_punch_that_splits_an_extent_leaves_the_old_or_the_new_file() {
 fn a_cut_inside_a_punch_that_empties_a_leaf_leaves_the_old_or_the_new_file() {
     // The survivors are the first 300 extents, blocks 0..600.
     punch_across_two_leaves_survives_write_cuts(1, 600, 200, (1, 1));
+}
+
+/// Without a journal the new tree needs new blocks. On a volume that has
+/// none, the punch fails as a full volume does, with ENOSPC, not as a
+/// corrupt one, and writes nothing.
+#[test]
+fn a_punch_on_a_full_volume_fails_with_no_space_and_writes_nothing() {
+    let (dev, fs, ino, _) = two_leaf_file(1);
+    let filler = fs.apply_create("/filler", 0o644).unwrap();
+    let mut at = 0;
+    loop {
+        match fs.apply_pwrite_ino(filler, at * BLOCK, &[0x33; BLOCK as usize]) {
+            Ok(_) => at += 1,
+            Err(Error::NoSpaceLeftOnDevice) => break,
+            Err(e) => panic!("filling the volume: {e:?}"),
+        }
+    }
+    drop(fs);
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    assert!(
+        Superblock::read(dev.as_ref()).unwrap().free_blocks_count <= 1,
+        "the volume is full"
+    );
+    // The mount's first write clears `EXT4_VALID_FS` in the superblock;
+    // let a chmod make it, so what is recorded is the punch alone.
+    fs.apply_chmod_ino(ino, 0o600).unwrap();
+    let before = dev.image.snapshot();
+    dev.recording.store(true, Ordering::SeqCst);
+    let result = fs.apply_fallocate_punch_hole(ino, 0, BLOCK);
+    dev.recording.store(false, Ordering::SeqCst);
+    assert!(
+        matches!(result, Err(Error::NoSpaceLeftOnDevice)),
+        "the punch on a full volume: {result:?}"
+    );
+    let w: Vec<(u64, usize)> = dev
+        .writes
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|w| (w.offset / BLOCK, w.bytes.len()))
+        .collect();
+    assert!(w.is_empty(), "the punch wrote blocks {w:?}");
+    assert!(dev.image.same_as(&before));
+}
+
+/// A punch past the end of the file covers no extent: the tree keeps its
+/// nodes, nothing is allocated, and no tree block is written.
+#[test]
+fn a_punch_that_covers_no_extent_leaves_the_tree_where_it_is() {
+    let (dev, fs, ino, _) = two_leaf_file(1);
+    let nodes = extent_nodes(&fs, ino).unwrap();
+    let free = Superblock::read(dev.as_ref()).unwrap().free_blocks_count;
+    let blocks = fs.read_inode_verified(ino).unwrap().0.blocks;
+    dev.recording.store(true, Ordering::SeqCst);
+    fs.apply_fallocate_punch_hole(ino, 10_000 * BLOCK, 100 * BLOCK)
+        .unwrap();
+    dev.recording.store(false, Ordering::SeqCst);
+    assert_eq!(extent_nodes(&fs, ino).unwrap(), nodes, "the tree's nodes");
+    assert_eq!(fs.read_inode_verified(ino).unwrap().0.blocks, blocks);
+    drop(fs);
+    assert_eq!(
+        Superblock::read(dev.as_ref()).unwrap().free_blocks_count,
+        free,
+        "free blocks"
+    );
+    let writes = dev.writes.lock().unwrap().clone();
+    for RecordedWrite { offset, bytes } in &writes {
+        let (first, last) = (offset / BLOCK, (offset + bytes.len() as u64 - 1) / BLOCK);
+        assert!(
+            !nodes.iter().any(|n| (first..=last).contains(n)),
+            "a write at {offset} touched a tree node"
+        );
+        assert!(
+            crate::extent::ExtentHeader::parse(bytes).is_err(),
+            "a write at {offset} is an extent node"
+        );
+    }
+}
+
+/// A depth-2 tree on 1 KiB blocks, some 88 nodes, repacked by a punch of
+/// its first extent: every cut leaves the old file or the new one.
+#[test]
+fn a_cut_inside_a_punch_of_a_depth_two_tree_leaves_the_old_or_the_new_file() {
+    const SMALL_BLOCK: u64 = 1024;
+    let size: u64 = 8 * 1024 * 1024;
+    let dev = RecordingDev::new(ImageDev::new("punch-depth-two", size));
+    crate::mkfs::format_filesystem_with_flavor(
+        dev.as_ref(),
+        None,
+        Some([0x63; 16]),
+        size,
+        SMALL_BLOCK as u32,
+        FsFlavor::Ext4,
+    )
+    .unwrap();
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    assert!(fs.journal.is_none(), "the volume has no journal");
+    let ino = fs.apply_create("/f", 0o644).unwrap();
+    // As in the index split above: two leaves under the left index, 83
+    // under the right, and a full rightmost leaf.
+    let pieces = (2 + 83) * 42 + 84;
+    for piece in 0..pieces {
+        let byte = (piece % 251) as u8 + 1;
+        fs.apply_pwrite_ino(ino, 2 * piece * SMALL_BLOCK, &[byte; SMALL_BLOCK as usize])
+            .unwrap();
+    }
+    assert_eq!(shape(&fs, ino), (2, 2), "the tree before the punch");
+    let old_nodes = extent_nodes(&fs, ino).unwrap();
+    let (wrong, writes) = every_cut(&dev, fs, &[ino], |fs| {
+        fs.apply_fallocate_punch_hole(ino, 0, SMALL_BLOCK).unwrap();
+        assert_eq!(shape(fs, ino).0, 2, "the tree's depth after the punch");
+    });
+    assert!(wrong.is_empty(), "{writes} writes:\n{}", wrong.join("\n"));
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    let new_nodes = extent_nodes(&fs, ino).unwrap();
+    for block in old_nodes.iter().filter(|b| !new_nodes.contains(b)) {
+        assert!(!node_is_allocated(&fs, *block).unwrap(), "old node {block}");
+    }
 }

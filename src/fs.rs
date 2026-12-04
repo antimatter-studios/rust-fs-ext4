@@ -3073,7 +3073,9 @@ impl Filesystem {
     /// fails the punch with the allocator's error rather than for size.
     /// Without a journal every node of the new tree is a new block, and the
     /// old nodes are freed after the inode switches to it (#710), so such a
-    /// punch needs as many free blocks as the new tree has nodes.
+    /// punch needs as many free blocks as the new tree has nodes, and on a
+    /// volume without them it fails with `NoSpaceLeftOnDevice` (ENOSPC),
+    /// writing nothing.
     ///
     /// Limits:
     /// - Indirect-block (ext2/3) inodes return EINVAL — punch is an
@@ -3209,7 +3211,9 @@ impl Filesystem {
         }
         let mut allocated_blocks = 0;
         let mut retired_blocks = 0;
-        if frees_blocks {
+        // A range that covers no extent leaves the tree as it is: laying it
+        // out again would only move its nodes.
+        if frees_blocks && !punched_runs.is_empty() {
             let gen = u32::from_le_bytes(inode.block[8..12].try_into().unwrap());
             // WITHOUT A JOURNAL THE NEW TREE GOES TO NEW BLOCKS (#710). Laid
             // out over the old nodes, one commit rewrote several leaves in
@@ -3226,7 +3230,14 @@ impl Filesystem {
                 &[]
             };
             let repacked = {
-                let mut alloc = || self.buffer_allocate_block(&mut buf, ino);
+                // A volume with no block left for a node is full, not
+                // corrupt: the punch fails with ENOSPC and writes nothing.
+                let mut alloc = || match self.buffer_allocate_block(&mut buf, ino) {
+                    Err(Error::Corrupt(msg)) if msg.contains("contiguous free run") => {
+                        Err(Error::NoSpaceLeftOnDevice)
+                    }
+                    other => other,
+                };
                 crate::extent_mut::plan_repack_tree(gen, &new_entries, bs_u32, reuse, &mut alloc)?
             };
             allocated_blocks = repacked.allocated_blocks.len() as u64;
