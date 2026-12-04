@@ -460,3 +460,176 @@ fn a_cut_inside_a_mkdir_into_an_uninit_inode_group_leaves_no_live_inode_free() {
         wrong.join("\n")
     );
 }
+
+/// A fresh 80 MiB volume of 2 KiB blocks as this crate's mkfs formats it:
+/// three groups, no flex_bg and no uninit flags, so a new inode outside
+/// group 0 lands in a group whose inode bitmap is already initialised.
+fn initialised_groups_volume(seed: u8) -> Arc<RecordingDev> {
+    const SIZE: u64 = 80 << 20;
+    let dev = RecordingDev::new(ImageDev::new("write-order", SIZE));
+    crate::mkfs::format_filesystem(dev.as_ref(), None, Some([seed; 16]), SIZE, 2048).unwrap();
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    assert!(fs.journal.is_none(), "the volume has no journal");
+    assert!(fs.groups.len() >= 3, "{} groups", fs.groups.len());
+    for (gi, group) in fs.allocation_groups().iter().enumerate() {
+        assert!(
+            !group.flags().contains(crate::bgd::BgdFlags::INODE_UNINIT),
+            "group {gi} is INODE_UNINIT"
+        );
+    }
+    drop(fs);
+    dev
+}
+
+/// The names in each of `dirs` that resolve on `fs`, with the inode each
+/// names, leaving out `.` and `..`.
+fn named_inodes(fs: &Filesystem, dirs: &[&str]) -> Vec<(String, u32)> {
+    let mut names = Vec::new();
+    for dir in dirs {
+        let Ok(ino) = fs.resolve(dir.as_bytes()) else {
+            continue;
+        };
+        for entry in fs.read_dir_ino(ino).unwrap() {
+            if entry.name == b"." || entry.name == b".." {
+                continue;
+            }
+            let name = String::from_utf8_lossy(&entry.name);
+            names.push((format!("{}/{name}", dir.trim_end_matches('/')), entry.inode));
+        }
+    }
+    names
+}
+
+/// Record `change` on `dev`, then replay each prefix of its writes. At
+/// every cut each name in `dirs` must point at an inode the bitmap shows as
+/// used and the table holds as live; and after a remount and `more`
+/// creates, no inode may carry two names.
+fn every_cut_names_only_allocated_inodes(
+    dev: &Arc<RecordingDev>,
+    dirs: &[&str],
+    change: impl FnOnce(&Filesystem) -> u32,
+    more: impl Fn(&Filesystem),
+) -> (Vec<String>, usize) {
+    let per_group = {
+        let fs = Filesystem::mount(dev.clone()).unwrap();
+        fs.sb.inodes_per_group
+    };
+    let pristine = dev.image.snapshot();
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    dev.recording.store(true, Ordering::SeqCst);
+    let ino = change(&fs);
+    dev.recording.store(false, Ordering::SeqCst);
+    assert!(ino > per_group, "the change took inode {ino}, in group 0");
+    drop(fs);
+    let writes = dev.writes.lock().unwrap().clone();
+
+    let mut wrong = Vec::new();
+    for cut in 0..=writes.len() {
+        let at = format!("cut after write {cut} of {}", writes.len());
+        let cut_dev = replay_prefix(&pristine, &writes[..cut]);
+        {
+            let fs = Filesystem::mount(cut_dev.clone()).unwrap();
+            for (name, ino) in named_inodes(&fs, dirs) {
+                if !fs.inode_bit_is_set(ino).unwrap() {
+                    wrong.push(format!(
+                        "{at}: {name} names inode {ino}, free in its bitmap"
+                    ));
+                }
+                match fs.read_inode_verified(ino) {
+                    Ok((inode, _))
+                        if inode.mode != 0 && inode.links_count > 0 && inode.dtime == 0 => {}
+                    Ok((inode, _)) => wrong.push(format!(
+                        "{at}: {name} names inode {ino}, not live in the table \
+                         (mode {:o}, links {}, dtime {})",
+                        inode.mode, inode.links_count, inode.dtime
+                    )),
+                    Err(e) => wrong.push(format!("{at}: {name} names inode {ino}: {e:?}")),
+                }
+            }
+        }
+        // Later creates, across remounts, must never hand out an inode a
+        // name already holds.
+        for _ in 0..2 {
+            let fs = Filesystem::mount(cut_dev.clone()).unwrap();
+            more(&fs);
+        }
+        let fs = Filesystem::mount(cut_dev.clone()).unwrap();
+        let mut seen: BTreeMap<u32, String> = BTreeMap::new();
+        for (name, ino) in named_inodes(&fs, dirs) {
+            if let Some(first) = seen.insert(ino, name.clone()) {
+                wrong.push(format!("{at}: {first} and {name} are both inode {ino}"));
+            }
+        }
+        drop(fs);
+        let errors = verify_errors(&cut_dev);
+        if !errors.is_empty() {
+            wrong.push(format!("{at}: verify: {errors:?}"));
+        }
+    }
+    (wrong, writes.len())
+}
+
+/// A new directory in an initialised group (#711). The inode bitmap and
+/// the new inode's table block used to go out after the parent's directory
+/// block, so a cut between them left `/new` naming an inode the bitmap
+/// showed as free, and the next directory created in that group took it.
+#[test]
+fn a_cut_inside_a_mkdir_into_an_initialised_group_names_only_allocated_inodes() {
+    let dev = initialised_groups_volume(0x63);
+    let (wrong, writes) = every_cut_names_only_allocated_inodes(
+        &dev,
+        &["/"],
+        |fs| fs.apply_mkdir("/new", 0o755).unwrap(),
+        |fs| {
+            for i in 0.. {
+                let name = format!("/e{i}");
+                if fs.resolve(name.as_bytes()).is_err() {
+                    for j in i..i + 8 {
+                        fs.apply_mkdir(&format!("/e{j}"), 0o755).unwrap();
+                    }
+                    break;
+                }
+            }
+        },
+    );
+    assert!(wrong.is_empty(), "{writes} writes:\n{}", wrong.join("\n"));
+}
+
+/// A new regular file in an initialised group outside group 0 (#711). A
+/// file goes beside its parent, so with group 0's inodes all taken the
+/// create in `/` takes an inode in group 1 while the entry goes in the root
+/// directory's block in group 0, which block-number order wrote first.
+#[test]
+fn a_cut_inside_a_create_into_an_initialised_group_names_only_allocated_inodes() {
+    let dev = initialised_groups_volume(0x64);
+    {
+        let fs = Filesystem::mount(dev.clone()).unwrap();
+        let fill = fs.groups[0].free_inodes_count;
+        let fill_dir = fs.apply_create("/fill-0", 0o644).unwrap();
+        assert!(fill_dir <= fs.sb.inodes_per_group, "filling group 0");
+        for i in 1..fill {
+            fs.apply_create(&format!("/fill-{i}"), 0o644).unwrap();
+        }
+    }
+    {
+        let fs = Filesystem::mount(dev.clone()).unwrap();
+        assert_eq!(fs.groups[0].free_inodes_count, 0, "group 0 is full");
+    }
+    let (wrong, writes) = every_cut_names_only_allocated_inodes(
+        &dev,
+        &["/"],
+        |fs| fs.apply_create("/f", 0o644).unwrap(),
+        |fs| {
+            for i in 0.. {
+                let name = format!("/g{i}");
+                if fs.resolve(name.as_bytes()).is_err() {
+                    for j in i..i + 4 {
+                        fs.apply_create(&format!("/g{j}"), 0o644).unwrap();
+                    }
+                    break;
+                }
+            }
+        },
+    );
+    assert!(wrong.is_empty(), "{writes} writes:\n{}", wrong.join("\n"));
+}

@@ -4432,7 +4432,7 @@ impl Filesystem {
         }
     }
 
-    /// Write a committed buffer straight to the device, in six flushed
+    /// Write a committed buffer straight to the device, in seven flushed
     /// stages, for a mount with no journal. The rule throughout: a block
     /// reaches the disk only after everything it points at or vouches for.
     ///
@@ -4448,7 +4448,9 @@ impl Filesystem {
     ///    block-number order a parent index node or the inode table could go
     ///    first, and a cut in between left a pointer to a block holding stale
     ///    bytes: the next read failed on the extent header and `e2fsck`
-    ///    cleared the node with the data it mapped (#695).
+    ///    cleared the node with the data it mapped (#695). Each changed
+    ///    inode bitmap goes here too, as it stands on disk plus
+    ///    only this commit's new inodes.
     /// 2. **The descriptor blocks that clear an uninit flag** (`descriptors`),
     ///    after the bitmaps they vouch for and before anything points into
     ///    their group. Before the bitmap, a cut left `BLOCK_UNINIT` down over
@@ -4457,13 +4459,19 @@ impl Filesystem {
     ///    left an inode naming a block in a group every reader still took
     ///    for empty: the next write took the block, and the file read
     ///    another file's bytes (#695).
-    /// 3. **Everything else** -- inode tables, the existing extent and
+    /// 3. **The new inodes**, each table block as it stands on disk with
+    ///    only the new inodes' bytes changed. Their bitmap bits are already
+    ///    set and what they point at is written; nothing names them yet.
+    ///    After the directory block that names them, a cut left a name on
+    ///    an inode the bitmap showed as free, and the next create gave it
+    ///    to a second name (#711).
+    /// 4. **Everything else** -- inode tables, the existing extent and
     ///    directory blocks that now point at the new ones, data overwritten
     ///    in place.
-    /// 4. **The block bitmaps, whole.** Only now does nothing on disk map
-    ///    the blocks they free; written earlier, a cut left blocks the old
-    ///    inode still mapped marked free (#695).
-    /// 5. **The superblock, last.** It carries the markers that say work is
+    /// 5. **The block and inode bitmaps, whole.** Only now does nothing on
+    ///    disk map the blocks or name the inodes they free; written earlier,
+    ///    a cut left blocks the old inode still mapped marked free (#695).
+    /// 6. **The superblock, last.** It carries the markers that say work is
     ///    finished -- `s_last_orphan` cleared, the free counts credited --
     ///    and block 0 came first. A crash after it and before the inode
     ///    table left an orphan still allocated, still holding its blocks,
@@ -4510,11 +4518,39 @@ impl Filesystem {
             .enumerate()
             .map(|(gi, g)| (g.block_bitmap, gi))
             .collect();
-        let (bitmaps, early): (Vec<_>, Vec<_>) = rest
-            .into_iter()
-            .partition(|(block, _)| bitmap_groups.contains_key(block));
+        // An inode bitmap the same: a directory block that names a new
+        // inode must not reach the disk before the bitmap says the inode is
+        // taken, or a cut between them left a name on an inode the next
+        // create handed out again (#711). The bits it clears go late, once
+        // no directory block names those inodes.
+        let inode_bitmap_groups: BTreeMap<u64, usize> = self
+            .groups
+            .iter()
+            .enumerate()
+            .map(|(gi, g)| (g.inode_bitmap, gi))
+            .collect();
+        let (bitmaps, early): (Vec<_>, Vec<_>) = rest.into_iter().partition(|(block, _)| {
+            bitmap_groups.contains_key(block) || inode_bitmap_groups.contains_key(block)
+        });
+        let mut new_inodes: Vec<u32> = Vec::new();
         for (block, staged) in &bitmaps {
-            let committed = self.committed_block_bitmap(bitmap_groups[block])?;
+            let committed = match (bitmap_groups.get(block), inode_bitmap_groups.get(block)) {
+                (Some(&gi), _) => self.committed_block_bitmap(gi)?,
+                (None, Some(&gi)) => {
+                    let ipg = self.sb.inodes_per_group;
+                    let committed = self.read_block(*block)?;
+                    for bit in 0..ipg as usize {
+                        let (byte, mask) = (bit / 8, 1u8 << (bit % 8));
+                        let was = committed.get(byte).is_some_and(|b| b & mask != 0);
+                        let now = staged.get(byte).is_some_and(|b| b & mask != 0);
+                        if now && !was {
+                            new_inodes.push(gi as u32 * ipg + bit as u32 + 1);
+                        }
+                    }
+                    committed
+                }
+                (None, None) => unreachable!("partitioned on both maps"),
+            };
             let taken: Vec<u8> = committed
                 .iter()
                 .zip(staged)
@@ -4524,9 +4560,29 @@ impl Filesystem {
                 new.push((*block, taken));
             }
         }
+        // The table blocks of the new inodes, as on disk with only those
+        // inodes' bytes changed: nothing on disk names them yet, and they
+        // point only at blocks already written. The rest of each block goes
+        // with everything else.
+        let mut tables: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+        let inode_size = self.sb.inode_size as usize;
+        for ino in new_inodes {
+            let (block, offset) = bgd::locate_inode(&self.sb, &self.groups, ino)?;
+            let Some((_, staged)) = early.iter().find(|(b, _)| *b == block) else {
+                continue;
+            };
+            let table = match tables.entry(block) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => e.insert(self.read_block(block)?),
+            };
+            let range = offset as usize..offset as usize + inode_size;
+            table[range.clone()].copy_from_slice(&staged[range]);
+        }
+        let new_inode_tables: Vec<(u64, Vec<u8>)> = tables.into_iter().collect();
         for stage in [
             new,
             vouching,
+            new_inode_tables,
             early,
             bitmaps,
             superblock.map(|b| (sb_block, b)).into_iter().collect(),
