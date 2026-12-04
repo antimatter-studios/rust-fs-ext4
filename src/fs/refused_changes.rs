@@ -871,3 +871,49 @@ fn a_zero_range_longer_than_the_free_space_reads_no_block_bitmap() {
     fs.apply_fallocate_punch_hole(ino, 0, 20_000 * BS).unwrap();
     fs.apply_fallocate_zero_range(ino, 0, 40_000 * BS).unwrap();
 }
+
+#[test]
+fn blocks_of_the_resize_inode_quota_files_and_orphan_file_are_system_blocks() {
+    // (inode field in the superblock, feature byte, its bit); the resize
+    // inode is inode 7 and has no field.
+    for (kind, field, feature, bit) in [
+        ("resize inode", 0usize, 0x5C, 0x10u8),
+        ("orphan file", 0x280, 0x5D, 0x10),
+        ("user quota", 0x240, 0x65, 0x01),
+        ("group quota", 0x244, 0x65, 0x01),
+        ("project quota", 0x26C, 0x65, 0x01),
+    ] {
+        let dev = volume();
+        let (owner, owned) = {
+            let fs = mount(&dev);
+            let owner = fs.apply_create("/owner", 0o600).unwrap();
+            fs.apply_pwrite("/owner", 0, &[1; BS as usize]).unwrap();
+            let (inode, _) = fs.read_inode_verified(owner).unwrap();
+            let owned = fs.map_inode_logical(&inode, 0).unwrap().unwrap();
+            let mut raw = fs.read_inode_raw(owner).unwrap();
+            if field == 0 {
+                // Its double-indirect pointer is all the inode maps.
+                raw[0x20..0x24].fill(0);
+                raw[0x28..0x64].fill(0);
+                raw[0x5C..0x60].copy_from_slice(&(owned as u32).to_le_bytes());
+                fs.finalize_inode_raw(7, inode.generation, &mut raw)
+                    .unwrap();
+                fs.write_inode_raw(7, &raw).unwrap();
+            }
+            (owner, owned)
+        };
+        file_over(&dev, owned);
+        mount(&dev)
+            .write_superblock_with(|sb| {
+                sb[feature] |= bit;
+                if field != 0 {
+                    sb[field..field + 4].copy_from_slice(&owner.to_le_bytes());
+                }
+            })
+            .unwrap();
+        refused(&dev, kind, |fs| {
+            assert!(fs.refuse_system_blocks(owned, 1).is_err(), "{kind}");
+            fs.apply_unlink("/f")
+        });
+    }
+}

@@ -3992,8 +3992,58 @@ impl Filesystem {
         Ok(len)
     }
 
-    /// The superblock and descriptor copies, the bitmaps, the inode tables
-    /// and the journal in use, as sorted, merged `[start, end)` runs. Reads nothing.
+    /// The blocks of the files the volume keeps for itself: the resize
+    /// inode's double-indirect block (what it maps are the reserved
+    /// descriptor blocks, protected with the descriptors), the quota files
+    /// and the orphan file. One that cannot be read adds nothing.
+    fn push_system_file_runs(&self, runs: &mut Vec<(u64, u64)>) {
+        let sb = &self.sb;
+        let field = |at: usize| {
+            sb.raw
+                .get(at..at + 4)
+                .map_or(0, |f| u32::from_le_bytes(f.try_into().unwrap()))
+        };
+        if sb.feature_compat & features::Compat::RESIZE_INODE.bits() != 0 {
+            if let Ok((inode, _)) = self.read_inode_verified(7) {
+                let block = u32::from_le_bytes(inode.block[52..56].try_into().unwrap());
+                if block != 0 && !inode.has_extents() {
+                    runs.push((u64::from(block), u64::from(block) + 1));
+                }
+            }
+        }
+        let mut files = Vec::new();
+        if sb.feature_ro_compat & features::RoCompat::QUOTA.bits() != 0 {
+            files.extend([0x240, 0x244, 0x26C]);
+        }
+        if sb.feature_compat & features::Compat::ORPHAN_FILE.bits() != 0 {
+            files.push(0x280);
+        }
+        for ino in files.into_iter().map(field).filter(|&ino| ino != 0) {
+            let Ok((inode, _)) = self.read_inode_verified(ino) else {
+                continue;
+            };
+            if inode.has_extents() {
+                if let Ok(held) = self.extent_tree_runs(ino, &inode) {
+                    runs.extend(held.iter().map(|&(start, len)| (start, start + len)));
+                }
+            } else if let Ok(held) = crate::indirect_mut::collect_for_free(
+                &inode.block,
+                sb.block_size(),
+                u32::try_from(inode.size.div_ceil(u64::from(sb.block_size()))).unwrap_or(0),
+                self.dev.as_ref(),
+            ) {
+                let data = held
+                    .data_runs
+                    .iter()
+                    .map(|r| (r.start, r.start + r.len as u64));
+                runs.extend(data.chain(held.indirect_blocks.iter().map(|&b| (b, b + 1))));
+            }
+        }
+    }
+
+    /// The superblock and descriptor copies, the bitmaps, the inode tables,
+    /// the journal in use and the volume's own files, as sorted, merged
+    /// `[start, end)` runs.
     fn system_runs(&self) -> &[(u64, u64)] {
         self.system_runs.get_or_init(|| {
             let sb = &self.sb;
@@ -4010,6 +4060,7 @@ impl Filesystem {
                 runs.push((group.inode_bitmap, group.inode_bitmap + 1));
                 runs.push((group.inode_table, group.inode_table + table_len));
             }
+            self.push_system_file_runs(&mut runs);
             if let Some(journal) = self.journal.as_ref().and_then(|j| j.lock().ok()) {
                 runs.extend(journal.blocks().iter().map(|&block| (block, block + 1)));
             }
