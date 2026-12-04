@@ -389,3 +389,73 @@ fn a_cut_inside_a_write_into_an_uninit_group_leaves_no_live_block_free() {
         wrong.join("\n")
     );
 }
+
+/// A new inode in a group still `INODE_UNINIT` on disk. Until the
+/// descriptor that clears the flag is on disk, readers take every inode of
+/// the group as unused, so a cut after the directory entry names the inode
+/// and before the descriptor leaves the name on an inode the next mkdir
+/// hands out again. A new directory is placed away from group 0, so with
+/// every other group `INODE_UNINIT` it lands in one of them.
+#[test]
+fn a_cut_inside_a_mkdir_into_an_uninit_inode_group_leaves_no_live_inode_free() {
+    const SIZE: u64 = 80 << 20;
+    let dev = RecordingDev::new(vec![0; SIZE as usize]);
+    crate::mkfs::format_filesystem(dev.as_ref(), None, Some([0x62; 16]), SIZE, 2048).unwrap();
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    assert!(fs.journal.is_none(), "the volume has no journal");
+    let per_group = fs.sb.inodes_per_group;
+    let groups: Vec<(usize, u64)> = (1..fs.groups.len())
+        .map(|gi| (gi, fs.groups[gi].inode_bitmap))
+        .collect();
+    drop(fs);
+    for (gi, bitmap) in groups {
+        dev.write_at(bitmap * 2048, &[0; 2048]).unwrap();
+        set_group_flags(&dev, gi, crate::bgd::BgdFlags::INODE_UNINIT.bits());
+    }
+
+    let pristine = dev.bytes.lock().unwrap().clone();
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    dev.recording.store(true, Ordering::SeqCst);
+    let ino = fs.apply_mkdir("/new", 0o755).unwrap();
+    dev.recording.store(false, Ordering::SeqCst);
+    assert!(ino > per_group, "the mkdir took inode {ino}, in group 0");
+    drop(fs);
+    let writes = dev.writes.lock().unwrap().clone();
+
+    let mut wrong = Vec::new();
+    for cut in 0..=writes.len() {
+        let mut image = pristine.clone();
+        for (offset, bytes) in &writes[..cut] {
+            let start = *offset as usize;
+            image[start..start + bytes.len()].copy_from_slice(bytes);
+        }
+        // An unrelated mkdir after the remount must not take a live inode:
+        // where the cut left `/new` named, `/other` is another inode.
+        let cut_dev = RecordingDev::new(image);
+        {
+            let fs = Filesystem::mount(cut_dev.clone()).unwrap();
+            let other = fs.apply_mkdir("/other", 0o755).unwrap();
+            if let Ok(named) = fs.resolve(b"/new") {
+                if named == other {
+                    wrong.push(format!(
+                        "cut after write {cut} of {}: /new and /other are both inode {other}",
+                        writes.len()
+                    ));
+                }
+            }
+        }
+        let errors = verify_errors(cut_dev.bytes.lock().unwrap().clone());
+        if !errors.is_empty() {
+            wrong.push(format!(
+                "cut after write {cut} of {}: verify: {errors:?}",
+                writes.len()
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} writes:\n{}",
+        writes.len(),
+        wrong.join("\n")
+    );
+}
