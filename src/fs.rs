@@ -4051,7 +4051,7 @@ impl Filesystem {
             } else if let Ok(held) = crate::indirect_mut::collect_for_free(
                 &inode.block,
                 sb.block_size(),
-                u32::try_from(inode.size.div_ceil(u64::from(sb.block_size()))).unwrap_or(0),
+                self.blocks_held_at_most(&inode),
                 self.dev.as_ref(),
             ) {
                 let data = held
@@ -4061,6 +4061,20 @@ impl Filesystem {
                 runs.extend(data.chain(held.indirect_blocks.iter().map(|&b| (b, b + 1))));
             }
         }
+    }
+
+    /// How many data blocks a block-mapped inode can hold: no more than its
+    /// size covers, `i_blocks` counts, or the volume has. A size alone lets
+    /// a damaged map send the walk through billions of pointers.
+    fn blocks_held_at_most(&self, inode: &Inode) -> u32 {
+        let bs = u64::from(self.sb.block_size());
+        let held = if inode.flags & crate::inode::InodeFlags::HUGE_FILE.bits() != 0 {
+            inode.blocks
+        } else {
+            inode.blocks / (bs / 512)
+        };
+        let most = inode.size.div_ceil(bs).min(held).min(self.sb.blocks_count);
+        u32::try_from(most).unwrap_or(u32::MAX)
     }
 
     /// The superblock and descriptor copies, the bitmaps, the inode tables,

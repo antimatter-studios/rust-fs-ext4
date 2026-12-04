@@ -1194,3 +1194,43 @@ fn a_recovery_cut_either_way_round_is_finished_without_a_journal_only() {
         assert_eq!(mount(&dev).sb.last_orphan, orphan, "{what}, journal");
     }
 }
+
+/// An orphan file mapped by block pointers, its triple-indirect block
+/// pointing at itself and its size 8 GiB, is walked no further than the blocks
+/// it says it holds: 8 GiB of pointers to itself were each read and listed.
+#[test]
+fn a_block_mapped_system_file_is_walked_no_further_than_its_blocks() {
+    let dev = volume();
+    let (file, at) = {
+        let fs = mount(&dev);
+        let file = fs.apply_create("/o", 0o600).unwrap();
+        fs.apply_pwrite("/o", 0, &[1; BS as usize]).unwrap();
+        let (inode, _) = fs.read_inode_verified(file).unwrap();
+        (file, fs.map_inode_logical(&inode, 0).unwrap().unwrap())
+    };
+    let pointers: Vec<u8> = (0..BS / 4)
+        .flat_map(|_| (at as u32).to_le_bytes())
+        .collect();
+    dev.write_at(at * BS, &pointers).unwrap();
+    edit_inode(&dev, file, |raw| {
+        let flags = u32::from_le_bytes(raw[0x20..0x24].try_into().unwrap()) & !0x80000;
+        raw[0x20..0x24].copy_from_slice(&flags.to_le_bytes());
+        raw[0x28..0x64].fill(0);
+        raw[0x28 + 56..0x28 + 60].copy_from_slice(&(at as u32).to_le_bytes());
+        raw[0x04..0x08].fill(0);
+        raw[0x6C..0x70].copy_from_slice(&2u32.to_le_bytes());
+    });
+    mount(&dev)
+        .write_superblock_with(|sb| {
+            sb[0x5D] |= 0x10;
+            sb[0x280..0x284].copy_from_slice(&file.to_le_bytes());
+        })
+        .unwrap();
+    let fs = mount(&dev);
+    let (hits, misses) = fs.cache.stats();
+    let mut runs = Vec::new();
+    fs.push_system_file_runs(&mut runs);
+    let (h, m) = fs.cache.stats();
+    let read = h + m - hits - misses;
+    assert!(read < 16, "{read} block reads");
+}
