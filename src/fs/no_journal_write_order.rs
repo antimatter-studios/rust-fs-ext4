@@ -567,3 +567,77 @@ fn a_cut_inside_an_index_split_leaves_the_old_or_the_new_file() {
     let free_after = Superblock::read(dev.as_ref()).unwrap().free_blocks_count;
     assert_eq!(free_before - free_after, 3);
 }
+
+/// `/f` holds 400 extents of `len` blocks each, `len + 1` blocks apart,
+/// so its tree is two leaves under the inode, and `/neighbor` one block.
+/// Every cut of `punch(first * BLOCK, count * BLOCK)` leaves both files as
+/// they were or as they are after it, and once it is done the tree is
+/// `after`, every node of the old tree it no longer uses is free, and
+/// `i_blocks` counts the new tree's nodes and the surviving data (#710).
+fn punch_across_two_leaves_survives_write_cuts(
+    len: u64,
+    first: u64,
+    count: u64,
+    after: (u16, u16),
+) {
+    let (dev, fs) = volume();
+    let ino = fs.apply_create("/f", 0o644).unwrap();
+    let neighbor = fs.apply_create("/neighbor", 0o644).unwrap();
+    fs.apply_pwrite_ino(neighbor, 0, &[0x79; BLOCK as usize])
+        .unwrap();
+    for piece in 0..400 {
+        let data: Vec<u8> = (0..len)
+            .flat_map(|i| block_bytes(piece * (len + 1) + i))
+            .collect();
+        fs.apply_pwrite_ino(ino, piece * (len + 1) * BLOCK, &data)
+            .unwrap();
+    }
+    assert_eq!(shape(&fs, ino), (1, 2), "the tree before the punch");
+    let old_nodes = extent_nodes(&fs, ino).unwrap();
+    let (wrong, writes) = every_cut(&dev, fs, &[ino, neighbor], |fs| {
+        fs.apply_fallocate_punch_hole(ino, first * BLOCK, count * BLOCK)
+            .unwrap();
+        assert_eq!(shape(fs, ino), after, "the tree after the punch");
+    });
+    assert!(wrong.is_empty(), "{writes} writes:\n{}", wrong.join("\n"));
+
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    let new_nodes = extent_nodes(&fs, ino).unwrap();
+    for block in old_nodes.iter().filter(|b| !new_nodes.contains(b)) {
+        assert!(
+            !node_is_allocated(&fs, *block).unwrap(),
+            "old node {block} is still allocated"
+        );
+    }
+    let (inode, _) = fs.read_inode_verified(ino).unwrap();
+    let (extents, _) =
+        crate::extent::collect_all_with_nodes(&inode.block, fs.dev.as_ref(), fs.sb.block_size())
+            .unwrap();
+    let data: u64 = extents.iter().map(|e| e.length as u64).sum();
+    assert_eq!(
+        inode.blocks,
+        (data + new_nodes.len() as u64) * (BLOCK / 512),
+        "i_blocks after the punch"
+    );
+    assert!(verify_errors(&dev.image, &[ino]).is_empty());
+}
+
+/// Punching the first extent repacks both leaves (#710).
+#[test]
+fn a_cut_inside_a_punch_across_two_leaves_leaves_the_old_or_the_new_file() {
+    punch_across_two_leaves_survives_write_cuts(1, 0, 1, (1, 2));
+}
+
+/// Punching the middle of one extent leaves a head and a tail in its place.
+#[test]
+fn a_cut_inside_a_punch_that_splits_an_extent_leaves_the_old_or_the_new_file() {
+    // Extent 10 covers blocks 40..43; punch its middle block.
+    punch_across_two_leaves_survives_write_cuts(3, 41, 1, (1, 2));
+}
+
+/// Punching every extent of the second leaf leaves one leaf.
+#[test]
+fn a_cut_inside_a_punch_that_empties_a_leaf_leaves_the_old_or_the_new_file() {
+    // The survivors are the first 300 extents, blocks 0..600.
+    punch_across_two_leaves_survives_write_cuts(1, 600, 200, (1, 1));
+}

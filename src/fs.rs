@@ -3071,6 +3071,9 @@ impl Filesystem {
     /// leaves a head and a tail where there was one record, so the layout
     /// can be one block short; that block is allocated, and a full volume
     /// fails the punch with the allocator's error rather than for size.
+    /// Without a journal every node of the new tree is a new block, and the
+    /// old nodes are freed after the inode switches to it (#710), so such a
+    /// punch needs as many free blocks as the new tree has nodes.
     ///
     /// Limits:
     /// - Indirect-block (ext2/3) inodes return EINVAL — punch is an
@@ -3205,28 +3208,42 @@ impl Filesystem {
             freed_blocks += self.buffer_free_runs(&mut buf, &punched_runs)?;
         }
         let mut allocated_blocks = 0;
+        let mut retired_blocks = 0;
         if frees_blocks {
             let gen = u32::from_le_bytes(inode.block[8..12].try_into().unwrap());
+            // WITHOUT A JOURNAL THE NEW TREE GOES TO NEW BLOCKS (#710). Laid
+            // out over the old nodes, one commit rewrote several leaves in
+            // place, and a cut between those writes left a tree that mapped
+            // neither the old file nor the new one. Here every node is new,
+            // written and flushed before the inode, the one in-place write
+            // that switches to them; the old nodes are retired and freed
+            // only after it, so a cut leaves the old tree or the new one, at
+            // worst with blocks leaked. A journal commits the buffer whole,
+            // so it keeps reusing the file's own blocks.
+            let reuse: &[u64] = if self.journal.is_some() {
+                &tree_nodes
+            } else {
+                &[]
+            };
             let repacked = {
                 let mut alloc = || self.buffer_allocate_block(&mut buf, ino);
-                crate::extent_mut::plan_repack_tree(
-                    gen,
-                    &new_entries,
-                    bs_u32,
-                    &tree_nodes,
-                    &mut alloc,
-                )?
+                crate::extent_mut::plan_repack_tree(gen, &new_entries, bs_u32, reuse, &mut alloc)?
             };
             allocated_blocks = repacked.allocated_blocks.len() as u64;
             for (block, mut bytes) in repacked.block_writes {
                 self.stamp_extent_tail(ino, inode.generation, &mut bytes)?;
                 buf.put(block, bytes);
             }
-            for &node in &tree_nodes {
-                if repacked.used_nodes.contains(&node) {
-                    continue;
+            if self.journal.is_some() {
+                for &node in &tree_nodes {
+                    if repacked.used_nodes.contains(&node) {
+                        continue;
+                    }
+                    freed_blocks += self.buffer_free_block_run_and_bgd(&mut buf, node, 1)?;
                 }
-                freed_blocks += self.buffer_free_block_run_and_bgd(&mut buf, node, 1)?;
+            } else {
+                retired_blocks = tree_nodes.len() as u64;
+                buf.retire_extent_nodes(tree_nodes.clone());
             }
             Self::patch_inode_block_area(&mut raw, &repacked.new_root)?;
         }
@@ -3239,7 +3256,7 @@ impl Filesystem {
         let sectors_per_block = bs / 512;
         let new_i_blocks = inode
             .blocks
-            .saturating_sub(freed_blocks * sectors_per_block)
+            .saturating_sub((freed_blocks + retired_blocks) * sectors_per_block)
             + allocated_blocks * sectors_per_block;
         Self::patch_inode_size_and_blocks(&mut raw, inode.size, new_i_blocks)?;
         let now = self.runtime.now_unix_seconds();
