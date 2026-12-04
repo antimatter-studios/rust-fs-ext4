@@ -15,8 +15,8 @@
 # can touch one. fs-linux-test-harness holds the real session to its own promises.
 #
 # A SURVIVOR IS WHAT THE LIMITS LOOK FOR, and each returns as soon as its condition
-# holds, so they cost time only when a case fails. A stand-in outlives every limit
-# by minutes: it cannot pass by finishing. Every process a case starts is ended
+# holds, so they cost time only when a case fails. The stand-in job runs until
+# signalled, so a lost signal leaves a survivor. Every process a case starts is ended
 # on the way out, whichever way the case ends, and only after its command line
 # shows it is one of this guard's.
 set -uo pipefail
@@ -24,6 +24,7 @@ set -uo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 START_LIMIT=60
+export STANDIN_GATE_SECONDS="$START_LIMIT"
 STOP_LIMIT=30
 
 fails=0
@@ -63,7 +64,7 @@ ours() { ps -ww -p "$1" -o command= 2>/dev/null | grep -qF "$work"; }
 # once what it started has gone, so it gets the chance.
 reap() {
     local name pid
-    for name in cargo job session; do
+    for name in teardown cargo job session; do
         [[ -n "$tree" && -s "$tree/state/$name.pid" ]] || continue
         pid="$(cat "$tree/state/$name.pid")"
         if ours "$pid"; then kill -s KILL "$pid" 2>/dev/null; fi
@@ -103,18 +104,26 @@ case "${STANDIN_CARGO:-}" in
         ;;
 esac
 job "${STANDIN_JOB:-}" &
-echo "$!" > "$STANDIN_STATE/job.pid"
 wait
 CARGO
 cat > "$work/bin/job" <<'JOB'
-#!/bin/sh
-# Stands in for what a test leaves running.
-[ "${1:-}" != ignores ] || trap '' HUP INT TERM
-n=0
-while [ "$n" -lt 300 ]; do
-    sleep 1
-    n=$((n + 1))
-done
+#!/usr/bin/env python3
+# Publish readiness after setting the job's signal dispositions. The job
+# stays alive until killed and needs no children or periodic wakeups.
+import os
+from pathlib import Path
+import signal
+import sys
+
+if sys.argv[1] == "ignores":
+    for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(number, signal.SIG_IGN)
+state = Path(os.environ["STANDIN_STATE"])
+pid = state / "job.starting"
+pid.write_text(f"{os.getpid()}\n")
+pid.rename(state / "job.pid")
+while True:
+    signal.pause()
 JOB
 cat > "$work/vm.sh" <<'SESSION'
 #!/usr/bin/env bash
@@ -127,7 +136,9 @@ shift
 echo "$$" > "$STANDIN_STATE/session.pid"
 child=""
 signalled=0
-trap 'signalled=143; [[ -z "$child" ]] || kill -s TERM -- "-$child" 2>/dev/null || true' TERM
+trap 'signalled=143
+      : > "$STANDIN_STATE/session-signalled"
+      [[ -z "$child" ]] || kill -s TERM -- "-$child" 2>/dev/null || true' TERM
 set -m
 "$@" &
 child=$!
@@ -138,8 +149,20 @@ while :; do
     kill -0 "$child" 2>/dev/null || break
 done
 [[ ! -d "$TMPDIR" ]] || : > "$STANDIN_STATE/scratch-seen-in-teardown"
-: > "$STANDIN_STATE/teardown-started"
-sh -c 'sleep 3; : > "$STANDIN_STATE/teardown-finished"'
+child=""
+bash -c '
+    echo "$$" > "$STANDIN_STATE/teardown.pid"
+    : > "$STANDIN_STATE/teardown-started"
+    if [[ -n "${STANDIN_HOLD_TEARDOWN:-}" ]]; then
+        read -r -t "$STANDIN_GATE_SECONDS" -u 9 || exit 87
+    fi
+    [[ -d "$TMPDIR" ]] || exit 88
+    : > "$STANDIN_STATE/teardown-finished"
+' "$0" &
+teardown=$!
+while kill -0 "$teardown" 2>/dev/null; do
+    wait "$teardown"
+done
 [[ "$signalled" == 0 ]] || status="$signalled"
 exit "$status"
 SESSION
@@ -161,6 +184,9 @@ new_tree() {
     tree="$work/$1"
     wrapper=""
     mkdir -p "$tree/repo/scripts" "$tree/state"
+    # Keep both ends open so neither the fixture nor the test blocks on open.
+    mkfifo "$tree/state/release" || exit 1
+    exec 9<> "$tree/state/release"
     cp "$REPO/scripts/test.sh" "$tree/repo/scripts/test.sh"
     session_shape="$2"
     if [[ "$session_shape" != none ]]; then
@@ -192,7 +218,12 @@ stop() {
     fi
     pid="$(cat "$state/job.pid")"
     scratch="$(cat "$state/scratch")"
-    kill -s "$signal" "$wrapper"
+    kill -s "$signal" "$wrapper" || note "$label: could not send $signal"
+    if [[ -n "${hold_teardown:-}" ]]; then
+        await_file "$state/teardown-started" empty-is-fine ||
+            note "$label: the session did not reach teardown"
+        echo release >&9
+    fi
     if ! await_gone "$wrapper"; then
         note "$label: the wrapper is still running $STOP_LIMIT seconds after $signal"
         running "$pid" && note "$label: and so is the command's job"
@@ -220,8 +251,8 @@ start
 stop "a session that runs the command as it is, TERM" TERM 143
 
 new_tree group own-group
-start
-if stop "a session with a process group of its own, TERM" TERM 143; then
+start STANDIN_HOLD_TEARDOWN=1
+if hold_teardown=1 stop "a session with a process group of its own, TERM" TERM 143; then
     [[ -e "$tree/state/scratch-seen-in-teardown" ]] ||
         note "the scratch directory was removed before the session's teardown"
     [[ -e "$tree/state/teardown-finished" ]] ||
@@ -247,9 +278,12 @@ stop "a command that ignores TERM" TERM 143
 
 # --- A signal during teardown does not cut the teardown short. --------------
 new_tree teardown own-group
-start STANDIN_CARGO=finishes
+start STANDIN_CARGO=finishes STANDIN_HOLD_TEARDOWN=1
 if await_file "$tree/state/teardown-started" empty-is-fine; then
-    kill -s TERM "$wrapper"
+    kill -s TERM "$wrapper" || note "TERM during teardown: could not send TERM"
+    await_file "$tree/state/session-signalled" empty-is-fine ||
+        note "TERM during teardown: the session did not receive TERM"
+    echo release >&9
     await_gone "$wrapper" || note "TERM during teardown: the wrapper is still running"
     [[ -e "$tree/state/teardown-finished" ]] || note "TERM during teardown: the teardown was cut short"
 else
@@ -265,9 +299,9 @@ new_tree startup none
 real_mktemp="$(command -v mktemp)"
 mkdir -p "$tree/slow"
 cat > "$tree/slow/mktemp" <<SLOW
-#!/bin/sh
+#!/usr/bin/env bash
 : > "$tree/state/starting"
-sleep 1
+read -r -t "$STANDIN_GATE_SECONDS" -u 9 || exit 87
 exec "$real_mktemp" "\$@"
 SLOW
 chmod +x "$tree/slow/mktemp"
@@ -276,7 +310,8 @@ PATH="$tree/slow:$PATH"
 start
 PATH="$saved_path"
 if await_file "$tree/state/starting" empty-is-fine; then
-    kill -s TERM "$wrapper"
+    kill -s TERM "$wrapper" || note "TERM during startup: could not send TERM"
+    echo release >&9
     await_gone "$wrapper" || note "TERM during startup: the wrapper is still running $STOP_LIMIT seconds later"
 else
     note "the wrapper never reached its scratch directory's mktemp"
@@ -307,6 +342,9 @@ for shape in none exec own-group; do
     wait "$wrapper"
     status=$?
     [[ "$status" -eq 7 ]] || note "$shape: the command's status 7 came back as $status"
+    if [[ "$shape" == own-group && ! -e "$tree/state/teardown-finished" ]]; then
+        note "$shape: the session did not finish its ordinary teardown"
+    fi
     args="$(cat "$tree/state/args" 2>/dev/null)"
     [[ "$args" == "test --features cli --locked" ]] || note "$shape: the command was given: $args"
     [[ "$(cat "$tree/state/stdin" 2>/dev/null)" == "from the caller" ]] ||

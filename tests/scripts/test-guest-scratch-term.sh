@@ -13,8 +13,8 @@
 # Every call goes in a trace, and each case is judged on the whole trace.
 #
 # A SURVIVOR IS WHAT THE LIMITS LOOK FOR, and each returns as soon as its condition
-# holds, so they cost time only when a case fails. A stand-in outlives every limit
-# by minutes: it cannot pass by finishing. Every process a case starts is ended
+# holds, so they cost time only when a case fails. The stand-in job runs until
+# signalled, so a lost signal leaves a survivor. Every process a case starts is ended
 # on the way out, whichever way the case ends, and only after its command line
 # shows it is one of this guard's.
 set -uo pipefail
@@ -23,6 +23,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 runner="$REPO/scripts/guest-scratch.sh"
 
 START_LIMIT=60
+export STANDIN_GATE_SECONDS="$START_LIMIT"
 STOP_LIMIT=60
 
 fails=0
@@ -64,7 +65,7 @@ ours() { ps -ww -p "$1" -o command= 2>/dev/null | grep -qF "$work"; }
 # gone, so it gets the chance.
 reap() {
     local name pid
-    for name in command job; do
+    for name in tidy command job; do
         [[ -n "$state" && -s "$state/$name.pid" ]] || continue
         pid="$(cat "$state/$name.pid")"
         if ours "$pid"; then kill -s KILL "$pid" 2>/dev/null; fi
@@ -88,17 +89,19 @@ trap 'exit 143' TERM
 
 mkdir -p "$work/bin"
 cat > "$work/bin/mktemp" <<'MKTEMP'
-#!/bin/sh
+#!/usr/bin/env bash
 # Stands in for mktemp: the one call the script makes, in this case's sandbox.
 [ "$#" = 2 ] && [ "$1" = -d ] && [ "$2" = /var/tmp/fs-ext4-tests.XXXXXX ] || exit 85
 : > "$STANDIN_STATE/making-scratch"
-[ -z "${STANDIN_MKTEMP_DELAY:-}" ] || sleep "$STANDIN_MKTEMP_DELAY"
+if [[ "${STANDIN_HOLD:-}" == mktemp ]]; then
+    read -r -t "$STANDIN_GATE_SECONDS" -u 9 || exit 87
+fi
 directory="$("$STANDIN_REAL_MKTEMP" -d "$STANDIN_STATE/local.XXXXXX")" || exit 86
 printf '%s\n' "$directory" > "$STANDIN_STATE/scratch"
 printf '%s\n' "$directory"
 MKTEMP
 cat > "$work/bin/mount" <<'MOUNT'
-#!/bin/sh
+#!/usr/bin/env bash
 # Stands in for mount: the one call the script makes.
 if [ "$#" != 3 ] || [ "$1" != --bind ] || [ "$2" != "$(cat "$STANDIN_STATE/scratch")" ] ||
     [ "$3" != "$STANDIN_REPO/tmp" ]; then
@@ -106,7 +109,9 @@ if [ "$#" != 3 ] || [ "$1" != --bind ] || [ "$2" != "$(cat "$STANDIN_STATE/scrat
     exit 82
 fi
 : > "$STANDIN_STATE/mounting"
-[ -z "${STANDIN_MOUNT_DELAY:-}" ] || sleep "$STANDIN_MOUNT_DELAY"
+if [[ "${STANDIN_HOLD:-}" == mount ]]; then
+    read -r -t "$STANDIN_GATE_SECONDS" -u 9 || exit 87
+fi
 if [ "${STANDIN_MOUNT_STATUS:-0}" != 0 ]; then
     echo mount-failed >> "$STANDIN_STATE/trace"
     exit "$STANDIN_MOUNT_STATUS"
@@ -114,7 +119,7 @@ fi
 echo mount >> "$STANDIN_STATE/trace"
 MOUNT
 cat > "$work/bin/umount" <<'UMOUNT'
-#!/bin/sh
+#!/usr/bin/env bash
 # Stands in for umount: it refuses what is not mounted, and what is still in use.
 if [ "$#" != 1 ] || [ "$1" != "$STANDIN_REPO/tmp" ]; then
     echo "umount called with: $*" >> "$STANDIN_STATE/trace"
@@ -136,7 +141,9 @@ for name in command job; do
     esac
 done
 : > "$STANDIN_STATE/unmounting"
-[ -z "${STANDIN_UMOUNT_DELAY:-}" ] || sleep "$STANDIN_UMOUNT_DELAY"
+if [[ "${STANDIN_HOLD:-}" == umount ]]; then
+    read -r -t "$STANDIN_GATE_SECONDS" -u 9 || exit 87
+fi
 if [ "${STANDIN_UMOUNT_STATUS:-0}" != 0 ]; then
     echo unmount-failed >> "$STANDIN_STATE/trace"
     exit "$STANDIN_UMOUNT_STATUS"
@@ -144,7 +151,7 @@ fi
 echo unmount >> "$STANDIN_STATE/trace"
 UMOUNT
 cat > "$work/bin/standin" <<'STANDIN'
-#!/bin/sh
+#!/usr/bin/env bash
 # Stands in for the command: says what it was given, and starts a job of its own.
 echo "$$" > "$STANDIN_STATE/command.pid"
 {
@@ -166,25 +173,41 @@ case "${STANDIN_COMMAND:-}" in
     tidies-up)
         # As a command with its own scratch does: TERM waits for what it is
         # doing, and a signal to its whole process group would cut that short.
-        trap ':' TERM
-        : > "$STANDIN_STATE/tidying"
-        sh -c 'sleep 3; echo tidied >> "$STANDIN_STATE/trace"'
+        trap ': > "$STANDIN_STATE/tidy-signalled"' TERM
+        bash -c '
+            echo "$$" > "$STANDIN_STATE/tidy.pid"
+            : > "$STANDIN_STATE/tidying"
+            read -r -t "$STANDIN_GATE_SECONDS" -u 9 || exit 87
+            echo tidied >> "$STANDIN_STATE/trace"
+        ' "$0" &
+        tidy=$!
+        while kill -0 "$tidy" 2>/dev/null; do
+            wait "$tidy"
+        done
         exit 5
         ;;
 esac
 job "${STANDIN_JOB:-}" &
-echo "$!" > "$STANDIN_STATE/job.pid"
 wait
 STANDIN
 cat > "$work/bin/job" <<'JOB'
-#!/bin/sh
-# Stands in for what a test leaves running.
-[ "${1:-}" != ignores ] || trap '' HUP INT TERM
-n=0
-while [ "$n" -lt 300 ]; do
-    sleep 1
-    n=$((n + 1))
-done
+#!/usr/bin/env python3
+# Publish readiness after setting the job's signal dispositions. The job
+# stays alive until killed and needs no children or periodic wakeups.
+import os
+from pathlib import Path
+import signal
+import sys
+
+if sys.argv[1] == "ignores":
+    for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(number, signal.SIG_IGN)
+state = Path(os.environ["STANDIN_STATE"])
+pid = state / "job.starting"
+pid.write_text(f"{os.getpid()}\n")
+pid.rename(state / "job.pid")
+while True:
+    signal.pause()
 JOB
 cat > "$work/bin/default-signals" <<'DEFAULTS'
 #!/usr/bin/env python3
@@ -204,6 +227,9 @@ new_case() {
     running_script=""
     mkdir -p "$state" "$repo"
     : > "$state/trace"
+    # Keep both ends open so neither the fixture nor the test blocks on open.
+    mkfifo "$state/release" || exit 1
+    exec 9<> "$state/release"
 }
 
 # start [VAR=value...]: the script, in the background, from this case's repository,
@@ -237,7 +263,17 @@ judge() {
         wait "$running_script" 2>/dev/null
         return 1
     fi
-    kill -s "$signal" "$running_script"
+    kill -s "$signal" "$running_script" || note "$label: could not send $signal"
+    case "$marker" in
+        tidying)
+            await_file "$state/tidy-signalled" || note "$label: the command did not receive TERM"
+            echo release >&9
+            ;;
+        making-scratch | mounting | unmounting)
+            # The foreground operation stays in progress until TERM is pending.
+            echo release >&9
+            ;;
+    esac
     if ! await_gone "$running_script"; then
         note "$label: the script is still running $STOP_LIMIT seconds after $signal"
         reap
@@ -309,22 +345,22 @@ grep -q 'could not unmount' "$state/out" ||
 
 # --- A signal before the command starts means it never starts. --------------
 new_case during-scratch
-start STANDIN_MKTEMP_DELAY=2
+start STANDIN_HOLD=mktemp
 judge "TERM while scratch is being made" making-scratch TERM 143 ""
 
 new_case during-mount
-start STANDIN_MOUNT_DELAY=2
+start STANDIN_HOLD=mount
 judge "TERM while mounting" mounting TERM 143 "$(printf 'mount\nunmount')"
 
 # A mount that failed is not ours to undo, whatever else has happened.
 new_case during-failed-mount
-start STANDIN_MOUNT_DELAY=2 STANDIN_MOUNT_STATUS=77
+start STANDIN_HOLD=mount STANDIN_MOUNT_STATUS=77
 judge "TERM while a mount fails" mounting TERM 143 mount-failed
 
 # --- A signal while unmounting does not stop the cleaning up. ---------------
 new_case during-unmount
 printf 'from the caller\n' > "$state/input"
-input="$state/input" start STANDIN_COMMAND=finishes STANDIN_STATUS=7 STANDIN_UMOUNT_DELAY=2
+input="$state/input" start STANDIN_COMMAND=finishes STANDIN_STATUS=7 STANDIN_HOLD=umount
 judge "TERM while unmounting" unmounting TERM 143 \
     "$(printf 'mount\ncommand with spaces| two|\nunmount')"
 
