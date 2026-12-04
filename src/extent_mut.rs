@@ -22,6 +22,7 @@
 //! deferred. Hitting it returns [`Error::Corrupt`] with a clear message so
 //! callers can fall back to copy-on-write or error out cleanly.
 
+use crate::block_io::BlockDevice;
 use crate::error::{Error, Result};
 use crate::extent::{
     Extent, ExtentHeader, ExtentIdx, EXT4_EXT_MAGIC, EXT4_EXT_MAX_DEPTH, EXT4_EXT_NODE_SIZE,
@@ -620,6 +621,251 @@ pub fn plan_repack_tree(
         used_nodes,
         allocated_blocks,
     })
+}
+
+/// A punch's tree with only the changed path copied (#718).
+pub struct PathCopiedTree {
+    /// The 60 bytes for the inode's `i_block`.
+    pub new_root: Vec<u8>,
+    /// The new nodes, each on a block `alloc` handed out, and what to write
+    /// into them. The tail checksum is the caller's.
+    pub block_writes: Vec<(u64, Vec<u8>)>,
+    /// The old nodes the new tree no longer reaches: every node on a
+    /// changed path. The caller frees them once the inode has switched.
+    pub retired_nodes: Vec<u64>,
+    /// Blocks `alloc` handed out, one per entry of `block_writes`.
+    pub allocated_blocks: Vec<u64>,
+}
+
+/// A node a punch rewrote, before it has a block.
+enum RewrittenNode {
+    Leaf(Vec<Extent>),
+    Index(u16, Vec<(u32, RewrittenChild)>),
+}
+
+enum RewrittenChild {
+    /// A subtree the punch does not touch keeps its block.
+    Kept(u64),
+    New(RewrittenNode),
+}
+
+/// What a punch made of one subtree. `None` from the walk means a leaf
+/// would hold more entries than fit, and the caller lays the tree out
+/// again instead.
+enum PunchedSubtree {
+    Unchanged,
+    Removed,
+    /// The subtree's new first logical block, and its new top node.
+    Changed(u32, RewrittenNode),
+}
+
+/// Rewrite the subtree under `node` for a punch of `[first, end)`. The
+/// index entries name each child's first logical block, so a child whose
+/// span misses the range is kept without being read.
+#[allow(clippy::too_many_arguments)]
+fn punch_subtree(
+    node: &[u8],
+    header: &ExtentHeader,
+    cap: usize,
+    dev: &dyn BlockDevice,
+    block_size: u32,
+    (first, end): (u64, u64),
+    survivors: &dyn Fn(&Extent) -> Option<Vec<Extent>>,
+    retired: &mut Vec<u64>,
+) -> Result<Option<PunchedSubtree>> {
+    if header.is_leaf() {
+        let entries = parse_leaf_entries(node, header)?;
+        let mut changed = false;
+        let mut kept = Vec::with_capacity(entries.len());
+        for e in &entries {
+            match survivors(e) {
+                Some(rest) => {
+                    changed = true;
+                    kept.extend(rest);
+                }
+                None => kept.push(*e),
+            }
+        }
+        return Ok(Some(if !changed {
+            PunchedSubtree::Unchanged
+        } else if kept.is_empty() {
+            PunchedSubtree::Removed
+        } else if kept.len() > cap {
+            return Ok(None);
+        } else {
+            PunchedSubtree::Changed(kept[0].logical_block, RewrittenNode::Leaf(kept))
+        }));
+    }
+    let indices = parse_index_entries(node, header)?;
+    let child_cap = node_max_entries(block_size as usize) as usize;
+    let mut changed = false;
+    let mut kept = Vec::with_capacity(indices.len());
+    for (i, idx) in indices.iter().enumerate() {
+        let span_end = indices
+            .get(i + 1)
+            .map_or(u64::MAX, |next| next.logical_block as u64);
+        if span_end <= first || idx.logical_block as u64 >= end {
+            kept.push((idx.logical_block, RewrittenChild::Kept(idx.leaf_block)));
+            continue;
+        }
+        let mut child = vec![0u8; block_size as usize];
+        let offset =
+            idx.leaf_block
+                .checked_mul(block_size as u64)
+                .ok_or(Error::CorruptExtentTree(
+                    "punch: child block offset overflow",
+                ))?;
+        dev.read_at(offset, &mut child)?;
+        let child_header = ExtentHeader::parse(&child)?;
+        if child_header.depth + 1 != header.depth {
+            return Err(Error::CorruptExtentTree("punch: child depth mismatch"));
+        }
+        let Some(punched) = punch_subtree(
+            &child,
+            &child_header,
+            child_cap,
+            dev,
+            block_size,
+            (first, end),
+            survivors,
+            retired,
+        )?
+        else {
+            return Ok(None);
+        };
+        match punched {
+            PunchedSubtree::Unchanged => {
+                kept.push((idx.logical_block, RewrittenChild::Kept(idx.leaf_block)));
+            }
+            PunchedSubtree::Removed => {
+                changed = true;
+                retired.push(idx.leaf_block);
+            }
+            PunchedSubtree::Changed(logical, node) => {
+                changed = true;
+                retired.push(idx.leaf_block);
+                kept.push((logical, RewrittenChild::New(node)));
+            }
+        }
+    }
+    Ok(Some(if !changed {
+        PunchedSubtree::Unchanged
+    } else if kept.is_empty() {
+        PunchedSubtree::Removed
+    } else {
+        PunchedSubtree::Changed(kept[0].0, RewrittenNode::Index(header.depth, kept))
+    }))
+}
+
+/// Give each new node below an index a block, children first, and return
+/// the index entries naming them.
+fn place_children(
+    generation: u32,
+    block_size: usize,
+    children: Vec<(u32, RewrittenChild)>,
+    alloc: &mut dyn FnMut() -> Result<u64>,
+    plan: &mut PathCopiedTree,
+) -> Result<Vec<(u32, u64)>> {
+    let mut out = Vec::with_capacity(children.len());
+    for (logical, child) in children {
+        let block = match child {
+            RewrittenChild::Kept(block) => block,
+            RewrittenChild::New(node) => place_node(generation, block_size, node, alloc, plan)?,
+        };
+        out.push((logical, block));
+    }
+    Ok(out)
+}
+
+fn place_node(
+    generation: u32,
+    block_size: usize,
+    node: RewrittenNode,
+    alloc: &mut dyn FnMut() -> Result<u64>,
+    plan: &mut PathCopiedTree,
+) -> Result<u64> {
+    let bytes = match node {
+        RewrittenNode::Leaf(extents) => build_full_leaf_block(generation, &extents, block_size),
+        RewrittenNode::Index(depth, children) => {
+            let indices = place_children(generation, block_size, children, alloc, plan)?;
+            build_full_index_block(generation, depth, &indices, block_size)
+        }
+    };
+    let block = alloc()?;
+    plan.allocated_blocks.push(block);
+    plan.block_writes.push((block, bytes));
+    Ok(block)
+}
+
+/// Plan a punch of `[first, end)` that copies only the nodes it changes
+/// (#718): every leaf whose extents it trims or removes, and every index
+/// above one, up to the inode. A subtree the range misses keeps its blocks,
+/// so a one-block punch needs as many new blocks as the tree is deep, not
+/// one for every node. The inode's root is the one node rewritten in place,
+/// which is what lets a volume without a journal switch from the old tree to
+/// the new one in a single write.
+///
+/// `survivors(e)` is `None` for an extent the punch leaves alone, and
+/// otherwise what is left of it: nothing, a head, a tail, or both.
+///
+/// Returns `None` when this does not apply and the caller lays the tree out
+/// again: a tree that lives wholly in the inode, which a punch rewrites
+/// without any block, and a leaf that would overflow because the punch split
+/// one of its extents in two.
+pub fn plan_punch_copy_path(
+    root: &[u8],
+    dev: &dyn BlockDevice,
+    block_size: u32,
+    range: (u64, u64),
+    survivors: &dyn Fn(&Extent) -> Option<Vec<Extent>>,
+    alloc: &mut dyn FnMut() -> Result<u64>,
+) -> Result<Option<PathCopiedTree>> {
+    let header = ExtentHeader::parse(root)?;
+    if header.is_leaf() {
+        return Ok(None);
+    }
+    if header.depth > EXT4_EXT_MAX_DEPTH {
+        return Err(Error::CorruptExtentTree(
+            "extent tree depth exceeds spec maximum",
+        ));
+    }
+    let mut plan = PathCopiedTree {
+        new_root: root[..60].to_vec(),
+        block_writes: Vec::new(),
+        retired_nodes: Vec::new(),
+        allocated_blocks: Vec::new(),
+    };
+    let Some(punched) = punch_subtree(
+        root,
+        &header,
+        4,
+        dev,
+        block_size,
+        range,
+        survivors,
+        &mut plan.retired_nodes,
+    )?
+    else {
+        return Ok(None);
+    };
+    match punched {
+        PunchedSubtree::Unchanged => {}
+        PunchedSubtree::Removed => plan.new_root = build_inline_leaf_root(header.generation, &[]),
+        PunchedSubtree::Changed(_, RewrittenNode::Index(depth, children)) => {
+            let indices = place_children(
+                header.generation,
+                block_size as usize,
+                children,
+                alloc,
+                &mut plan,
+            )?;
+            plan.new_root = build_inline_index_root(header.generation, depth, &indices);
+        }
+        PunchedSubtree::Changed(_, RewrittenNode::Leaf(_)) => {
+            unreachable!("an index root rewrites as an index")
+        }
+    }
+    Ok(Some(plan))
 }
 
 /// Reject any insert whose logical range overlaps an existing leaf entry.

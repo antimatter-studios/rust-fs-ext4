@@ -3071,11 +3071,14 @@ impl Filesystem {
     /// leaves a head and a tail where there was one record, so the layout
     /// can be one block short; that block is allocated, and a full volume
     /// fails the punch with the allocator's error rather than for size.
-    /// Without a journal every node of the new tree is a new block, and the
-    /// old nodes are freed after the inode switches to it (#710), so such a
-    /// punch needs as many free blocks as the new tree has nodes, and on a
-    /// volume without them it fails with `NoSpaceLeftOnDevice` (ENOSPC),
-    /// writing nothing.
+    /// Without a journal the nodes a punch changes go to new blocks, and the
+    /// old ones are freed after the inode switches to them (#710). Only the
+    /// leaves the range touches and the indexes above them are copied; the
+    /// rest of the tree keeps its blocks, so a one-block punch needs as many
+    /// free blocks as the tree is deep (#718). A tree in the inode, or a leaf
+    /// a split extent would overflow, is laid out again on new blocks as a
+    /// whole. On a volume without the blocks a punch needs it fails with
+    /// `NoSpaceLeftOnDevice` (ENOSPC), writing nothing.
     ///
     /// Limits:
     /// - Indirect-block (ext2/3) inodes return EINVAL — punch is an
@@ -3152,43 +3155,15 @@ impl Filesystem {
         // between, frees nothing: the tree is left exactly as it is.
         let frees_blocks = punch_first < punch_last_excl;
         for e in extents.iter().filter(|_| frees_blocks) {
-            let el = e.logical_block as u64;
-            let er = el + e.length as u64;
-
-            if er <= punch_first || el >= punch_last_excl {
-                // Fully outside the punch range — keep verbatim.
-                new_entries.push(*e);
-                continue;
-            }
-            if el >= punch_first && er <= punch_last_excl {
-                // Fully inside punch — free entirely.
-                punched_runs.push((e.physical_block, e.length as u64));
-                continue;
-            }
-            // Partial overlap. Compute the freed sub-range; emit head /
-            // tail retains around it.
-            let free_lo = el.max(punch_first);
-            let free_hi = er.min(punch_last_excl);
-            let free_offset_in_e = free_lo - el;
-            let free_len = (free_hi - free_lo) as u32;
-            let free_phys = e.physical_block + free_offset_in_e;
-            punched_runs.push((free_phys, free_len as u64));
-
-            if el < punch_first {
-                new_entries.push(crate::extent::Extent {
-                    logical_block: el as u32,
-                    length: (punch_first - el) as u16,
-                    physical_block: e.physical_block,
-                    uninitialized: e.uninitialized,
-                });
-            }
-            if er > punch_last_excl {
-                new_entries.push(crate::extent::Extent {
-                    logical_block: punch_last_excl as u32,
-                    length: (er - punch_last_excl) as u16,
-                    physical_block: e.physical_block + (punch_last_excl - el),
-                    uninitialized: e.uninitialized,
-                });
+            match punch_survivors(e, punch_first, punch_last_excl) {
+                None => new_entries.push(*e),
+                Some(rest) => {
+                    let el = e.logical_block as u64;
+                    let er = el + e.length as u64;
+                    let (free_lo, free_hi) = (el.max(punch_first), er.min(punch_last_excl));
+                    punched_runs.push((e.physical_block + (free_lo - el), free_hi - free_lo));
+                    new_entries.extend(rest);
+                }
             }
         }
 
@@ -3229,16 +3204,51 @@ impl Filesystem {
             } else {
                 &[]
             };
-            let repacked = {
-                // A volume with no block left for a node is full, not
-                // corrupt: the punch fails with ENOSPC and writes nothing.
-                let mut alloc = || match self.buffer_allocate_block(&mut buf, ino) {
-                    Err(Error::Corrupt(msg)) if msg.contains("contiguous free run") => {
-                        Err(Error::NoSpaceLeftOnDevice)
-                    }
-                    other => other,
-                };
-                crate::extent_mut::plan_repack_tree(gen, &new_entries, bs_u32, reuse, &mut alloc)?
+            // A volume with no block left for a node is full, not corrupt:
+            // the punch fails with ENOSPC and writes nothing.
+            let mut alloc = || match self.buffer_allocate_block(&mut buf, ino) {
+                Err(Error::Corrupt(msg)) if msg.contains("contiguous free run") => {
+                    Err(Error::NoSpaceLeftOnDevice)
+                }
+                other => other,
+            };
+            // WITHOUT A JOURNAL ONLY THE CHANGED PATH IS COPIED (#718). The
+            // leaves the range touches and the indexes above them go to new
+            // blocks; every other subtree keeps its own, so a one-block
+            // punch needs as many free blocks as the tree is deep. Freeing
+            // space on a full volume is what a punch is for. A tree in the
+            // inode, or a leaf a split extent would overflow, is laid out
+            // again as below.
+            let copied = if self.journal.is_none() {
+                crate::extent_mut::plan_punch_copy_path(
+                    &inode.block,
+                    self.dev.as_ref(),
+                    bs_u32,
+                    (punch_first, punch_last_excl),
+                    &|e| punch_survivors(e, punch_first, punch_last_excl),
+                    &mut alloc,
+                )?
+            } else {
+                None
+            };
+            let repacked = match copied {
+                Some(copied) => crate::extent_mut::RepackedTree {
+                    new_root: copied.new_root,
+                    block_writes: copied.block_writes,
+                    used_nodes: tree_nodes
+                        .iter()
+                        .copied()
+                        .filter(|n| !copied.retired_nodes.contains(n))
+                        .collect(),
+                    allocated_blocks: copied.allocated_blocks,
+                },
+                None => crate::extent_mut::plan_repack_tree(
+                    gen,
+                    &new_entries,
+                    bs_u32,
+                    reuse,
+                    &mut alloc,
+                )?,
             };
             allocated_blocks = repacked.allocated_blocks.len() as u64;
             for (block, mut bytes) in repacked.block_writes {
@@ -3253,8 +3263,15 @@ impl Filesystem {
                     freed_blocks += self.buffer_free_block_run_and_bgd(&mut buf, node, 1)?;
                 }
             } else {
-                retired_blocks = tree_nodes.len() as u64;
-                buf.retire_extent_nodes(tree_nodes.clone());
+                let used: std::collections::HashSet<u64> =
+                    repacked.used_nodes.iter().copied().collect();
+                let retired: Vec<u64> = tree_nodes
+                    .iter()
+                    .copied()
+                    .filter(|n| !used.contains(n))
+                    .collect();
+                retired_blocks = retired.len() as u64;
+                buf.retire_extent_nodes(retired);
             }
             Self::patch_inode_block_area(&mut raw, &repacked.new_root)?;
         }
@@ -13235,4 +13252,37 @@ mod dir_block_role_tests {
             let _ = std::fs::remove_file(&image);
         }
     }
+}
+
+/// What a punch of `[first, end)` leaves of `e`: `None` when the range
+/// misses it, and otherwise its head before the range and its tail after
+/// it, either or both of which may be absent.
+fn punch_survivors(
+    e: &crate::extent::Extent,
+    first: u64,
+    end: u64,
+) -> Option<Vec<crate::extent::Extent>> {
+    let el = e.logical_block as u64;
+    let er = el + e.length as u64;
+    if er <= first || el >= end {
+        return None;
+    }
+    let mut rest = Vec::new();
+    if el < first {
+        rest.push(crate::extent::Extent {
+            logical_block: el as u32,
+            length: (first - el) as u16,
+            physical_block: e.physical_block,
+            uninitialized: e.uninitialized,
+        });
+    }
+    if er > end {
+        rest.push(crate::extent::Extent {
+            logical_block: end as u32,
+            length: (er - end) as u16,
+            physical_block: e.physical_block + (end - el),
+            uninitialized: e.uninitialized,
+        });
+    }
+    Some(rest)
 }

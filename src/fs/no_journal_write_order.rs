@@ -646,8 +646,17 @@ fn a_cut_inside_a_punch_that_splits_an_extent_leaves_the_old_or_the_new_file() {
 /// Punching every extent of the second leaf leaves one leaf.
 #[test]
 fn a_cut_inside_a_punch_that_empties_a_leaf_leaves_the_old_or_the_new_file() {
+    // The full leaf split in half at the 341st extent, so the survivors
+    // are the first leaf's 170 extents, blocks 0..340.
+    punch_across_two_leaves_survives_write_cuts(1, 340, 460, (1, 1));
+}
+
+/// Punching the tail of the file but not all of the second leaf copies
+/// that leaf alone: the tree keeps both (#718).
+#[test]
+fn a_cut_inside_a_punch_that_trims_a_leaf_leaves_the_old_or_the_new_file() {
     // The survivors are the first 300 extents, blocks 0..600.
-    punch_across_two_leaves_survives_write_cuts(1, 600, 200, (1, 1));
+    punch_across_two_leaves_survives_write_cuts(1, 600, 200, (1, 2));
 }
 
 /// Without a journal the new tree needs new blocks. On a volume that has
