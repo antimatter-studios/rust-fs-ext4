@@ -1719,6 +1719,15 @@ impl Filesystem {
         }
         // Free the inode bitmap slot + BGD free_inodes++.
         self.buffer_free_inode_slot(buf, orphan_ino)?;
+        // A freed directory no longer contributes to its group's on-disk
+        // used directory count (#705). Recount from the inode bitmap because
+        // an interrupted write without a journal can leave the inode mode
+        // intact after the count has been updated. A retry could otherwise
+        // subtract the same directory twice.
+        if parsed.mode & 0xF000 == 0x4000 {
+            let ipg = self.sb.inodes_per_group;
+            self.buffer_recount_used_dirs(buf, ((orphan_ino - 1) / ipg) as usize)?;
+        }
 
         // Zero the inode body (preserve generation). i_blocks is moot
         // once zeroed; the freed extents are in the counters above.
@@ -1732,6 +1741,66 @@ impl Filesystem {
         self.finalize_inode_raw(orphan_ino, old_gen, &mut raw)?;
         self.buffer_write_inode(buf, orphan_ino, &raw)?;
         Ok(Some((parsed.file_acl, self.dtime_now(), true)))
+    }
+
+    /// Set group `gi`'s `bg_used_dirs_count` to the directories its inode
+    /// bitmap, as staged in `buf`, holds (#705).
+    ///
+    /// The same however much of an earlier attempt reached the disk, where
+    /// a delta is not: it reads the bitmap this commit leaves and the modes
+    /// of the inodes it marks in use, as e2fsck's pass 5 counts them. One
+    /// group's inode table is read, and only for an orphan that is a
+    /// directory.
+    fn buffer_recount_used_dirs(&self, buf: &mut BlockBuffer, gi: usize) -> Result<()> {
+        let group = self
+            .groups
+            .get(gi)
+            .ok_or(Error::Corrupt("group out of range"))?;
+        let ipg = self.sb.inodes_per_group;
+        let bs = u64::from(self.sb.block_size());
+        let inode_size = u64::from(self.sb.inode_size);
+        let bitmap = buf.get_mut(self, group.inode_bitmap)?.clone();
+        let mut dirs = 0u32;
+        let mut table: Option<(u64, Vec<u8>)> = None;
+        for bit in 0..ipg {
+            let Some(byte) = bitmap.get((bit / 8) as usize) else {
+                break;
+            };
+            if byte & (1 << (bit % 8)) == 0 {
+                continue;
+            }
+            let at = u64::from(bit) * inode_size;
+            let block = group.inode_table + at / bs;
+            if table.as_ref().is_none_or(|(b, _)| *b != block) {
+                let bytes = match buf.dirty.get(&block) {
+                    Some(b) => b.clone(),
+                    None => self.read_block(block)?,
+                };
+                table = Some((block, bytes));
+            }
+            let bytes = &table.as_ref().unwrap().1;
+            let off = (at % bs) as usize;
+            let mode = bytes
+                .get(off..off + 2)
+                .ok_or(Error::Corrupt("inode slice exceeds block data"))?;
+            if u16::from_le_bytes([mode[0], mode[1]]) & 0xF000 == 0x4000 {
+                dirs += 1;
+            }
+        }
+        let (desc_block, off) = self.sb.descriptor_location(gi as u64);
+        let current = {
+            let block = buf.get_mut(self, desc_block)?;
+            let raw = block
+                .get(off..off + self.sb.desc_size as usize)
+                .ok_or(Error::Corrupt("group descriptor exceeds its block"))?;
+            BlockGroupDescriptor::parse(raw, self.sb.desc_size)?.used_dirs_count
+        };
+        let delta = i32::try_from(i64::from(dirs) - i64::from(current))
+            .map_err(|_| Error::Corrupt("group used directory count out of range"))?;
+        if delta != 0 {
+            self.buffer_patch_bgd_counters(buf, gi, 0, 0, delta)?;
+        }
+        Ok(())
     }
 
     /// Set the external xattr block `block_nr`'s `h_refcount` to the number
@@ -10150,6 +10219,154 @@ mod tests {
         assert!(total.unwrap_or(0) > 2, "recovery must span several writes");
     }
 
+    /// `/d`, a directory holding a file, removed while still open: its name
+    /// gone from the root, the root's link for its `..` dropped, and itself
+    /// at the head of the orphan chain with no links, as rmdir leaves a
+    /// directory a process still has open. Returns its inode number.
+    fn plant_orphaned_directory(dev: &std::sync::Arc<ImageDev>) -> u32 {
+        let ino = mount(dev).apply_mkdir("/d", 0o755).expect("mkdir");
+        let fs = mount(dev);
+        let mut buf = BlockBuffer::new(fs.sb.block_size());
+        let (root, _) = fs.read_inode_verified(2).expect("root");
+        fs.buffer_remove_dir_entry(&mut buf, 2, &root, b"d")
+            .expect("remove the name");
+        let (root_now, mut raw) = fs.buffered_inode_verified(&buf, 2).expect("root");
+        fs.patch_inode_nlink(2, &mut raw, &root_now, -1)
+            .expect("drop the root's link");
+        fs.buffer_write_inode(&mut buf, 2, &raw)
+            .expect("write root");
+        fs.commit_block_buffer(buf).expect("commit");
+        plant_orphan(&fs, ino, 0, None);
+        ino
+    }
+
+    /// Every group whose `bg_used_dirs_count` differs from the directories
+    /// its inode bitmap holds, as e2fsck's pass 5 counts them.
+    fn used_dirs_mismatches(fs: &Filesystem) -> Vec<String> {
+        let ipg = fs.sb.inodes_per_group;
+        let mut wrong = Vec::new();
+        for (gi, group) in fs.groups.iter().enumerate() {
+            let mut dirs = 0u32;
+            if !group.flags().contains(bgd::BgdFlags::INODE_UNINIT) {
+                let bitmap = fs.read_block(group.inode_bitmap).expect("inode bitmap");
+                for bit in 0..ipg {
+                    if bitmap[(bit / 8) as usize] & (1 << (bit % 8)) == 0 {
+                        continue;
+                    }
+                    let raw = fs.read_inode_raw(gi as u32 * ipg + bit + 1).expect("inode");
+                    let mode = u16::from_le_bytes(raw[0..2].try_into().unwrap());
+                    if mode & 0xF000 == 0x4000 {
+                        dirs += 1;
+                    }
+                }
+            }
+            if group.used_dirs_count != dirs {
+                wrong.push(format!(
+                    "group {gi}: bg_used_dirs_count {}, {dirs} directories allocated",
+                    group.used_dirs_count
+                ));
+            }
+        }
+        wrong
+    }
+
+    /// Recover the orphaned directory on `snapshot` once per cut, after
+    /// every write the recovery makes, and return what each retry left
+    /// wrong: the orphan still on the chain or allocated, a group's used
+    /// directory count that is not its directories, or an fsck finding.
+    /// `judge` sees each retried image too.
+    fn recover_orphaned_directory_at_every_cut(
+        snapshot: &std::sync::Arc<ImageDev>,
+        planted: u32,
+        mut judge: impl FnMut(usize, &std::sync::Arc<ImageDev>),
+    ) -> (Vec<String>, usize) {
+        let mut total = None;
+        let mut failures = Vec::new();
+        for cut in 0.. {
+            let image = snapshot.snapshot();
+            let crash = std::sync::Arc::new(CrashDev {
+                inner: image.clone(),
+                budget: cut,
+                writes: std::sync::atomic::AtomicUsize::new(0),
+            });
+            drop(Filesystem::mount(crash.clone()).expect("mount through the cut"));
+            let written = crash.writes.load(std::sync::atomic::Ordering::SeqCst);
+            total.get_or_insert(written);
+
+            // The retry, then a mount that observes it.
+            drop(mount(&image));
+            let fs = mount(&image);
+            if !fs.orphan_list().expect("orphan_list").is_empty() {
+                failures.push(format!("cut {cut}: the orphan is still on the chain"));
+            }
+            if fs.inode_bit_is_set(planted).expect("inode bitmap") {
+                failures.push(format!("cut {cut}: the orphan is still allocated"));
+            }
+            for w in used_dirs_mismatches(&fs) {
+                failures.push(format!("cut {cut}: {w}"));
+            }
+            let report = crate::fsck::audit(&fs, u32::MAX, u32::MAX).expect("audit");
+            if !report.anomalies.is_empty() {
+                failures.push(format!("cut {cut}: {:?}", report.anomalies));
+            }
+            drop(fs);
+            judge(cut, &image);
+            if cut >= written {
+                break;
+            }
+        }
+        (failures, total.unwrap_or(0))
+    }
+
+    /// A journal-less volume, and this crate's ext3 flavour with a journal,
+    /// each holding an orphaned directory.
+    fn volumes_with_an_orphaned_directory() -> Vec<(&'static str, std::sync::Arc<ImageDev>, u32)> {
+        let plain = formatted();
+        assert!(mount(&plain).journal.is_none(), "fixture: unjournaled");
+        let planted = plant_orphaned_directory(&plain);
+
+        const JVOL: u64 = 64 * 1024 * 1024;
+        let journaled = ImageDev::new("fs", JVOL);
+        crate::mkfs::format_filesystem_with_flavor(
+            journaled.as_ref(),
+            Some("jorphan"),
+            None,
+            JVOL,
+            BS,
+            crate::features::FsFlavor::Ext3,
+        )
+        .expect("format");
+        assert!(mount(&journaled).journal.is_some(), "fixture: journaled");
+        let jplanted = plant_orphaned_directory(&journaled);
+        vec![
+            ("without a journal", plain.snapshot(), planted),
+            ("with a journal", journaled.snapshot(), jplanted),
+        ]
+    }
+
+    /// Recovering an orphaned directory, cut after every write and retried,
+    /// leaves each group's `bg_used_dirs_count` equal to the directories it
+    /// holds, with a journal and without (#705).
+    ///
+    /// Recovery freed the inode slot with a used-directories delta of 0, so
+    /// the count stayed one too high: e2fsck's "directories count wrong for
+    /// group". A plain `-1` is no answer without a journal: the bitmaps and
+    /// descriptors are committed before the inode table (#703), so a cut
+    /// between them leaves a retry that finds the inode still a directory
+    /// and would lower the count a second time. Every cut is retried here
+    /// to catch that.
+    #[test]
+    fn recovery_of_an_orphaned_directory_leaves_the_used_directory_count_right_after_every_cut() {
+        let mut failures = Vec::new();
+        for (name, snapshot, planted) in volumes_with_an_orphaned_directory() {
+            let (wrong, total) =
+                recover_orphaned_directory_at_every_cut(&snapshot, planted, |_, _| {});
+            assert!(total > 1, "{name}: recovery must span several writes");
+            failures.extend(wrong.into_iter().map(|w| format!("{name}, {w}")));
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
     /// Journaled orphan recovery, cut after every write, leaves an image
     /// whose next mount finishes the job (#125).
     ///
@@ -12139,6 +12356,24 @@ mod tests {
     /// Tests that run an oracle tool (they run in the harness VM): mkfs.ext4, e2fsck.
     mod needs_host {
         use super::*;
+
+        /// #705, judged by e2fsck: recovering an orphaned directory, cut
+        /// after every write and retried, with a journal and without, leaves
+        /// no "directories count wrong for group" or any other finding.
+        #[test]
+        fn recovering_an_orphaned_directory_after_every_cut_leaves_e2fsck_clean() {
+            for (name, snapshot, planted) in volumes_with_an_orphaned_directory() {
+                let (wrong, _) =
+                    recover_orphaned_directory_at_every_cut(&snapshot, planted, |cut, image| {
+                        fs_ext4_test_support::oracle("e2fsck")
+                            .arg("-fn")
+                            .arg(image.path())
+                            .judged()
+                            .clean(&format!("{name}: an orphaned directory, cut {cut}"));
+                    });
+                assert!(wrong.is_empty(), "{name}: {}", wrong.join("\n"));
+            }
+        }
 
         /// #384, judged by e2fsck: recovering an orphaned fast symlink that
         /// holds an xattr block frees the inode and the xattr block and
