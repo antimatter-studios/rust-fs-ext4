@@ -63,6 +63,15 @@ fn mount(dev: &Arc<Image>) -> Filesystem {
     Filesystem::mount(dev.clone()).unwrap()
 }
 
+/// Makes a 16 MiB volume on a device of that many bytes.
+type Make = fn(u64) -> Arc<Image>;
+
+/// Run a test on a volume without a journal, then on one with.
+fn on_both(test: fn(Make)) {
+    test(|device| formatted(16 << 20, device));
+    test(|device| with_journal(formatted(16 << 20, device)));
+}
+
 /// `change` is refused, and the image afterwards is the image before.
 fn refused<T>(dev: &Arc<Image>, what: &str, change: impl FnOnce(&Filesystem) -> Result<T>) {
     let before = dev.bytes();
@@ -107,20 +116,31 @@ fn file_over(dev: &Arc<Image>, block: u64) -> u32 {
 /// The places a file's blocks can never be: each kind of system block.
 fn system_blocks(dev: &Arc<Image>) -> Vec<(&'static str, u64)> {
     let fs = mount(dev);
-    vec![
+    let mut blocks = vec![
         ("superblock", 0),
         ("descriptors", 1),
         ("block bitmap", fs.groups[0].block_bitmap),
         ("inode bitmap", fs.groups[0].inode_bitmap),
         ("inode table", fs.groups[0].inode_table),
-    ]
+    ];
+    if let Some(journal) = &fs.journal {
+        let journal = journal.lock().unwrap();
+        let held = journal.blocks();
+        blocks.push(("journal's first block", held[0]));
+        blocks.push(("journal's last two blocks", held[held.len() - 2]));
+    }
+    blocks
 }
 
 #[test]
 fn freeing_a_file_over_system_blocks_changes_nothing() {
-    let blocks = system_blocks(&volume());
+    on_both(freeing_a_file_over_system_blocks_changes_nothing_on);
+}
+
+fn freeing_a_file_over_system_blocks_changes_nothing_on(make: Make) {
+    let blocks = system_blocks(&make(16 << 20));
     for (kind, block) in blocks {
-        let dev = volume();
+        let dev = make(16 << 20);
         let ino = file_over(&dev, block);
         refused(&dev, &format!("{kind}: unlink"), |fs| fs.apply_unlink("/f"));
         refused(&dev, &format!("{kind}: truncate"), |fs| {
@@ -140,10 +160,14 @@ fn freeing_a_file_over_system_blocks_changes_nothing() {
 
 #[test]
 fn writing_into_a_file_over_system_blocks_changes_nothing() {
-    let mut blocks = system_blocks(&formatted(16 << 20, 17 << 20));
+    on_both(writing_into_a_file_over_system_blocks_changes_nothing_on);
+}
+
+fn writing_into_a_file_over_system_blocks_changes_nothing_on(make: Make) {
+    let mut blocks = system_blocks(&make(17 << 20));
     blocks.push(("past the volume", (16 << 20) / BS));
     for (kind, block) in blocks {
-        let dev = formatted(16 << 20, 17 << 20);
+        let dev = make(17 << 20);
         let ino = file_over(&dev, block);
         refused(&dev, &format!("{kind}: pwrite"), |fs| {
             fs.apply_pwrite("/f", 10, b"damage")
@@ -179,7 +203,11 @@ fn clear_bitmap(dev: &Arc<Image>, inodes: bool, from: usize, restamp: bool) {
 
 #[test]
 fn a_system_block_the_bitmap_calls_free_is_not_allocated() {
-    let dev = volume();
+    on_both(a_system_block_the_bitmap_calls_free_is_not_allocated_on);
+}
+
+fn a_system_block_the_bitmap_calls_free_is_not_allocated_on(make: Make) {
+    let dev = make(16 << 20);
     {
         let fs = mount(&dev);
         fs.apply_create("/f", 0o644).unwrap();
@@ -200,7 +228,11 @@ fn a_system_block_the_bitmap_calls_free_is_not_allocated() {
 
 #[test]
 fn a_bitmap_that_fails_its_checksum_is_not_changed() {
-    let dev = volume();
+    on_both(a_bitmap_that_fails_its_checksum_is_not_changed_on);
+}
+
+fn a_bitmap_that_fails_its_checksum_is_not_changed_on(make: Make) {
+    let dev = make(16 << 20);
     let data = {
         let fs = mount(&dev);
         let ino = fs.apply_create("/f", 0o644).unwrap();
@@ -215,7 +247,7 @@ fn a_bitmap_that_fails_its_checksum_is_not_changed() {
     });
     refused(&dev, "unlink", |fs| fs.apply_unlink("/f"));
 
-    let dev = volume();
+    let dev = make(16 << 20);
     mount(&dev).apply_create("/f", 0o644).unwrap();
     clear_bitmap(&dev, true, 10, false);
     refused(&dev, "a new file's inode", |fs| {
@@ -225,7 +257,11 @@ fn a_bitmap_that_fails_its_checksum_is_not_changed() {
 
 #[test]
 fn an_inode_in_use_that_the_bitmap_calls_free_is_not_given_out() {
-    let dev = volume();
+    on_both(an_inode_in_use_that_the_bitmap_calls_free_is_not_given_out_on);
+}
+
+fn an_inode_in_use_that_the_bitmap_calls_free_is_not_given_out_on(make: Make) {
+    let dev = make(16 << 20);
     mount(&dev).apply_create("/f", 0o644).unwrap();
     clear_bitmap(&dev, true, 10, true);
     refused(&dev, "create", |fs| fs.apply_create("/h", 0o644));
@@ -235,10 +271,19 @@ fn an_inode_in_use_that_the_bitmap_calls_free_is_not_given_out() {
 
 #[test]
 fn a_name_for_a_reserved_or_free_inode_changes_nothing() {
-    // Inode 8, the journal's, as a regular file with data; then the same
-    // file with its inode-bitmap bit clear.
-    for (kind, to) in [("reserved", 8u32), ("free", 0)] {
-        let dev = volume();
+    on_both(a_name_for_a_reserved_or_free_inode_changes_nothing_on);
+}
+
+fn a_name_for_a_reserved_or_free_inode_changes_nothing_on(make: Make) {
+    // A reserved inode (8, the journal's, or 3 where there is a journal) as
+    // a regular file with data; then the same file with its inode-bitmap bit
+    // clear.
+    let reserved = match mount(&make(16 << 20)).journal {
+        Some(_) => 3u32,
+        None => 8,
+    };
+    for (kind, to) in [("reserved", reserved), ("free", 0)] {
+        let dev = make(16 << 20);
         let ino = {
             let fs = mount(&dev);
             let ino = fs.apply_create("/f", 0o644).unwrap();
@@ -317,7 +362,11 @@ fn deep_file(dev: &Arc<Image>) -> (u32, u64) {
 
 #[test]
 fn an_extent_node_that_fails_its_checksum_is_not_followed() {
-    let dev = volume();
+    on_both(an_extent_node_that_fails_its_checksum_is_not_followed_on);
+}
+
+fn an_extent_node_that_fails_its_checksum_is_not_followed_on(make: Make) {
+    let dev = make(16 << 20);
     let (ino, node) = deep_file(&dev);
     // The first extent's block becomes another file's.
     let other = {
@@ -343,8 +392,12 @@ fn an_extent_node_that_fails_its_checksum_is_not_followed() {
 
 #[test]
 fn a_zero_range_that_is_refused_keeps_the_data() {
+    on_both(a_zero_range_that_is_refused_keeps_the_data_on);
+}
+
+fn a_zero_range_that_is_refused_keeps_the_data_on(make: Make) {
     // One 2-block file, and every free run one block long.
-    let dev = volume();
+    let dev = make(16 << 20);
     let ino = {
         let fs = mount(&dev);
         let ino = fs.apply_create("/f", 0o644).unwrap();
