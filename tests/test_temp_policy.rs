@@ -77,21 +77,48 @@ const MARKER: &str = "scratch directory: ";
 /// it is.
 #[test]
 fn a_test_process_writes_into_its_scratch_directory() {
-    let dir = fs_ext4_test_support::temp_dir();
+    let dir = fs_ext4_test_support::process_temp_dir();
     std::fs::write(dir.join("left-behind.img"), b"image").expect("write into scratch");
+    println!("{MARKER}{}", dir.display());
+}
+
+/// The child the per-test tests below start: leave an image in this
+/// test's own scratch directory, and say where it is.
+const TEST_CHILD: &str = "a_test_writes_into_its_own_scratch_directory";
+
+#[test]
+fn a_test_writes_into_its_own_scratch_directory() {
+    let dir = fs_ext4_test_support::temp_dir();
+    assert_eq!(
+        dir.parent(),
+        Some(fs_ext4_test_support::process_temp_dir()),
+        "a test's scratch directory lies inside its process's"
+    );
+    std::fs::write(dir.join("left-behind.img"), b"image").expect("write into scratch");
+    let on_its_own_thread = std::thread::spawn(fs_ext4_test_support::temp_dir)
+        .join()
+        .expect("a thread the test started");
+    assert_eq!(
+        on_its_own_thread,
+        fs_ext4_test_support::process_temp_dir(),
+        "a thread the test starts is no test, and writes where the process does"
+    );
     println!("{MARKER}{}", dir.display());
 }
 
 /// Run this binary again, selecting only [`CHILD`], with `env` applied,
 /// and return the scratch directory it reported once it has exited.
 fn scratch_of_a_child(env: &[(&str, Option<&OsStr>)]) -> std::path::PathBuf {
+    scratch_of(CHILD, env)
+}
+
+/// Run this binary again, selecting only `test`, with `env` applied, and
+/// return the scratch directory it reported once it has exited.
+fn scratch_of(test: &str, env: &[(&str, Option<&OsStr>)]) -> std::path::PathBuf {
     let this_test_binary = std::env::current_exe().expect("own binary");
     let mut child = std::process::Command::new(this_test_binary);
     child.args([
-        &format!(
-            "{}::{CHILD}",
-            module_path!().strip_prefix("main::").unwrap()
-        ),
+        &format!("{}::{test}", module_path!().strip_prefix("main::").unwrap()),
         "--exact",
         "--nocapture",
         "--test-threads=1",
@@ -174,5 +201,57 @@ fn a_directory_the_caller_named_is_not_removed() {
         kept,
         "a caller-supplied scratch directory was emptied: {}",
         exact.display()
+    );
+}
+
+/// A test's own directory goes when the test ends, with what the test
+/// left in it, while the process's directory the caller named stays: a
+/// suite of a thousand tests holds the images of the tests running, not
+/// of every test it has run.
+#[test]
+fn a_test_scratch_directory_is_removed_when_the_test_ends() {
+    let exact = fs_ext4_test_support::temp_dir().join(format!(
+        "fs-ext4-per-test-policy-test.{}",
+        std::process::id()
+    ));
+    let dir = scratch_of(
+        TEST_CHILD,
+        &[
+            ("FS_EXT4_TEST_TMPDIR", Some(exact.as_os_str())),
+            ("RFE_KEEP_IMAGES", None),
+        ],
+    );
+    let gone = !dir.exists();
+    let process_kept = exact.is_dir();
+    let _ = std::fs::remove_dir_all(&exact);
+    assert_eq!(dir.parent(), Some(exact.as_path()));
+    assert!(
+        gone,
+        "the test ended and left its scratch directory behind: {}",
+        dir.display()
+    );
+    assert!(process_kept, "the caller's directory went with the test's");
+}
+
+/// `RFE_KEEP_IMAGES` keeps a test's directory and what is in it.
+#[test]
+fn rfe_keep_images_keeps_a_test_scratch_directory() {
+    let exact = fs_ext4_test_support::temp_dir().join(format!(
+        "fs-ext4-per-test-keep-policy-test.{}",
+        std::process::id()
+    ));
+    let dir = scratch_of(
+        TEST_CHILD,
+        &[
+            ("FS_EXT4_TEST_TMPDIR", Some(exact.as_os_str())),
+            ("RFE_KEEP_IMAGES", Some(OsStr::new("1"))),
+        ],
+    );
+    let kept = dir.join("left-behind.img").is_file();
+    let _ = std::fs::remove_dir_all(&exact);
+    assert!(
+        kept,
+        "RFE_KEEP_IMAGES was set and the test's image went: {}",
+        dir.display()
     );
 }

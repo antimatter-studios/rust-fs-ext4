@@ -78,10 +78,20 @@ stop_command() {
     gone_within 5 "-$child" || echo "guest-scratch.sh: process group $child is still running" >&2
 }
 
-scratch="$(mktemp -d /var/tmp/fs-ext4-tests.XXXXXX)"
-[ -z "$stop_status" ] || exit "$stop_status"
+# FS_EXT4_GUEST_SCRATCH_TMPFS=SIZE puts the scratch in the guest's memory instead
+# of on its disk, as a tmpfs of at most SIZE (mount's size=, such as 640M). The
+# guest-fast tier asks for it: its tests write gigabytes of images that live for
+# one test each, and on the disk every byte of them went out to the host's disk.
+# A full tmpfs fails the test that wrote with ENOSPC, it never takes memory the
+# guest needs, so SIZE bounds what the scratch can cost.
 mkdir -p "$repo/tmp"
-mount --bind "$scratch" "$repo/tmp"
+if [ -n "${FS_EXT4_GUEST_SCRATCH_TMPFS:-}" ]; then
+    mount -t tmpfs -o "size=$FS_EXT4_GUEST_SCRATCH_TMPFS,mode=0755" fs-ext4-tests "$repo/tmp"
+else
+    scratch="$(mktemp -d /var/tmp/fs-ext4-tests.XXXXXX)"
+    [ -z "$stop_status" ] || exit "$stop_status"
+    mount --bind "$scratch" "$repo/tmp"
+fi
 mounted=1
 [ -z "$stop_status" ] || exit "$stop_status"
 
