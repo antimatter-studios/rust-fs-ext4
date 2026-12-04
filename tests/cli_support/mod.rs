@@ -47,10 +47,9 @@ pub fn tool(name: &str) -> Command {
 pub fn names_dir() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
-        let dir = PathBuf::from(fs_ext4_test_support::temp_path!(
-            "cli-names-{}",
-            std::process::id()
-        ));
+        // Shared by every test in the process, so not in one test's scratch.
+        let dir = fs_ext4_test_support::process_temp_dir()
+            .join(format!("cli-names-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create the names directory");
         let mut names = dotted_names();

@@ -694,7 +694,13 @@ directory instead, and is refused if it is outside the repository.
 
 For the in-guest suite, `scripts/guest-scratch.sh` binds a fresh directory
 on the guest's disk over `./tmp` and unmounts it when the tests finish or a
-signal stops them.
+signal stops them. The guest-fast tier mounts a tmpfs there instead
+(`FS_EXT4_GUEST_SCRATCH_TMPFS`, 768 MiB), so its images never reach a disk;
+guest-saves, whose tests wait for real saves, stays on the disk. That fits
+because each test has a scratch directory of its own inside the process's
+(`fs_ext4_test_support::temp_dir`), removed when the test ends, so scratch
+holds the images of the tests running rather than of every test run so far.
+`process_temp_dir` is for what every test in a process shares.
 Both host platforms therefore exercise the same Linux file operations,
 including hard-link publication, nanosecond timestamps and FIFO refusal,
 without depending on the host share's semantics. Native host-oracle tiers
