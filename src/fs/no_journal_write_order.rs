@@ -854,3 +854,193 @@ fn a_cut_inside_a_create_or_an_unlink_never_leaves_a_descriptor_ahead_of_its_ino
         wrong.join("\n")
     );
 }
+
+/// An 80 MiB ext4 volume without a journal, of `block_size` blocks, with
+/// or without metadata_csum, holding `/d/a` and `/d/b`, two files of a
+/// block each, and an empty directory `/d/s`.
+fn volume_with_names(block_size: u32, csum: bool, seed: u8) -> Arc<RecordingDev> {
+    const SIZE: u64 = 80 << 20;
+    let dev = RecordingDev::new(ImageDev::new("write-order", SIZE));
+    crate::mkfs::format_filesystem(dev.as_ref(), None, Some([seed; 16]), SIZE, block_size).unwrap();
+    if !csum {
+        // The checksums mkfs wrote stay where they are, unread.
+        let mut sb = Superblock::read(dev.as_ref()).unwrap().raw;
+        let ro = u32::from_le_bytes(sb[0x64..0x68].try_into().unwrap());
+        let ro = ro & !features::RoCompat::METADATA_CSUM.bits();
+        sb[0x64..0x68].copy_from_slice(&ro.to_le_bytes());
+        dev.write_at(crate::superblock::SUPERBLOCK_OFFSET, &sb)
+            .unwrap();
+    }
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    assert!(fs.journal.is_none(), "the volume has no journal");
+    assert_eq!(fs.csum.enabled, csum, "metadata_csum");
+    fs.apply_mkdir("/d", 0o755).unwrap();
+    for (name, byte) in [("/d/a", 0x41), ("/d/b", 0x42)] {
+        let ino = fs.apply_create(name, 0o644).unwrap();
+        fs.apply_pwrite_ino(ino, 0, &vec![byte; block_size as usize])
+            .unwrap();
+    }
+    fs.apply_mkdir("/d/s", 0o755).unwrap();
+    drop(fs);
+    dev
+}
+
+/// Record `change` on `dev`, which frees an inode, then replay each prefix
+/// of its writes. At every cut each name under `/` and `/d` must point at
+/// an inode the table holds as live; and after remounts and more creates in
+/// `/d`, no inode may carry two names (#717).
+fn every_cut_names_only_live_inodes(
+    dev: &Arc<RecordingDev>,
+    change: impl FnOnce(&Filesystem),
+) -> (Vec<String>, usize) {
+    const DIRS: [&str; 3] = ["/", "/d", "/d/s"];
+    let pristine = dev.image.snapshot();
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    dev.recording.store(true, Ordering::SeqCst);
+    change(&fs);
+    dev.recording.store(false, Ordering::SeqCst);
+    drop(fs);
+    let writes = dev.writes.lock().unwrap().clone();
+    dev.writes.lock().unwrap().clear();
+
+    let mut wrong = Vec::new();
+    for cut in 0..=writes.len() {
+        let at = format!("cut after write {cut} of {}", writes.len());
+        let cut_dev = RecordingDev::new(replay_prefix(&pristine, &writes[..cut]));
+        {
+            let fs = Filesystem::mount(cut_dev.clone()).unwrap();
+            for dir in DIRS {
+                if let Ok(ino) = fs.resolve(dir.as_bytes()) {
+                    if let Err(e) = fs.read_dir_ino(ino) {
+                        wrong.push(format!("{at}: {dir} names inode {ino}, unreadable: {e:?}"));
+                    }
+                }
+            }
+            if !wrong.is_empty() && wrong.last().unwrap().starts_with(&at) {
+                continue;
+            }
+            for (name, ino) in named_inodes(&fs, &DIRS) {
+                match fs.read_inode_verified(ino) {
+                    Ok((inode, _))
+                        if inode.mode != 0 && inode.links_count > 0 && inode.dtime == 0 => {}
+                    Ok((inode, _)) => wrong.push(format!(
+                        "{at}: {name} names inode {ino}, cleared in the table \
+                         (mode {:o}, links {}, dtime {})",
+                        inode.mode, inode.links_count, inode.dtime
+                    )),
+                    Err(e) => wrong.push(format!("{at}: {name} names inode {ino}: {e:?}")),
+                }
+            }
+        }
+        // Later creates beside the names, across remounts, must never hand
+        // out an inode a name already holds.
+        for round in 0..2 {
+            let fs = Filesystem::mount(cut_dev.clone()).unwrap();
+            for i in 0..4 {
+                let name = format!("/d/n{round}-{i}");
+                if let Err(e) = fs.apply_create(&name, 0o644) {
+                    wrong.push(format!("{at}: create {name}: {e:?}"));
+                }
+            }
+        }
+        let fs = Filesystem::mount(cut_dev.clone()).unwrap();
+        let mut seen: BTreeMap<u32, String> = BTreeMap::new();
+        for (name, ino) in named_inodes(&fs, &DIRS) {
+            if let Some(first) = seen.insert(ino, name.clone()) {
+                wrong.push(format!("{at}: {first} and {name} are both inode {ino}"));
+            }
+        }
+    }
+    (wrong, writes.len())
+}
+
+/// Each of unlink, rmdir and rename-over, cut after every write, on each
+/// kind of volume. Returns what went wrong, labelled.
+fn freed_inode_cuts(block_size: u32, csum: bool) -> Vec<String> {
+    type Change = fn(&Filesystem);
+    let changes: [(&str, Change); 3] = [
+        ("unlink /d/a", |fs| fs.apply_unlink("/d/a").unwrap()),
+        ("rmdir /d/s", |fs| fs.apply_rmdir("/d/s").unwrap()),
+        ("rename /d/b over /d/a", |fs| {
+            fs.apply_rename("/d/b", "/d/a", true).unwrap()
+        }),
+    ];
+    let mut wrong = Vec::new();
+    for (i, (what, change)) in changes.into_iter().enumerate() {
+        let dev = volume_with_names(block_size, csum, 0x70 + i as u8);
+        let (found, writes) = every_cut_names_only_live_inodes(&dev, change);
+        let kind = if csum {
+            "metadata_csum"
+        } else {
+            "no metadata_csum"
+        };
+        wrong.extend(
+            found
+                .into_iter()
+                .map(|w| format!("{what}, {block_size}-byte blocks, {kind}, {writes} writes: {w}")),
+        );
+    }
+    wrong
+}
+
+/// Unlink, rmdir and rename-over free an inode. Its cleared table slot used
+/// to go out with the directory block that drops its name, in block order,
+/// so a cut between them left the name on a cleared inode (#717).
+#[test]
+fn a_cut_inside_an_unlink_rmdir_or_rename_over_never_names_a_cleared_inode_2k_csum() {
+    let wrong = freed_inode_cuts(2048, true);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_cut_inside_an_unlink_rmdir_or_rename_over_never_names_a_cleared_inode_2k_no_csum() {
+    let wrong = freed_inode_cuts(2048, false);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_cut_inside_an_unlink_rmdir_or_rename_over_never_names_a_cleared_inode_4k_csum() {
+    let wrong = freed_inode_cuts(4096, true);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_cut_inside_an_unlink_rmdir_or_rename_over_never_names_a_cleared_inode_4k_no_csum() {
+    let wrong = freed_inode_cuts(4096, false);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The removed directory's inode shares its table block with `/d`'s, whose
+/// link count the rmdir lowers. That block goes out twice: first with only
+/// `/d`'s slot changed, before the directory block, then as staged, after.
+#[test]
+fn an_rmdir_writes_a_table_block_holding_a_freed_and_a_changed_inode_twice() {
+    let dev = volume_with_names(2048, true, 0x7a);
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    let dir = fs.resolve(b"/d").unwrap();
+    let ino = fs.resolve(b"/d/s").unwrap();
+    let (table, _) = bgd::locate_inode(&fs.sb, &fs.groups, ino).unwrap();
+    let (dir_table, _) = bgd::locate_inode(&fs.sb, &fs.groups, dir).unwrap();
+    assert_eq!(table, dir_table, "/d and /d/s share a table block");
+    let bs = u64::from(fs.sb.block_size());
+    let (dir_inode, _) = fs.read_inode_verified(dir).unwrap();
+    let dir_block = crate::extent::map_logical(&dir_inode.block, fs.dev.as_ref(), bs as u32, 0)
+        .unwrap()
+        .unwrap();
+    dev.recording.store(true, Ordering::SeqCst);
+    fs.apply_rmdir("/d/s").unwrap();
+    dev.recording.store(false, Ordering::SeqCst);
+    let writes = dev.writes.lock().unwrap().clone();
+    let at = |block: u64| -> Vec<usize> {
+        (0..writes.len())
+            .filter(|&i| writes[i].offset == block * bs)
+            .collect()
+    };
+    let (tables, dirs) = (at(table), at(dir_block));
+    assert_eq!(tables.len(), 2, "table block writes at {tables:?}");
+    assert_eq!(dirs.len(), 1, "directory block writes at {dirs:?}");
+    assert!(
+        tables[0] < dirs[0] && dirs[0] < tables[1],
+        "table block at {tables:?}, directory block at {dirs:?}"
+    );
+}

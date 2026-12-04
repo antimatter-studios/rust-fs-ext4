@@ -4544,10 +4544,10 @@ impl Filesystem {
         // taken, or a cut between them left a name on an inode the next
         // create handed out again (#711). The bits it clears go late, once
         // no directory block names those inodes, so a cut never frees an
-        // inode a name still holds. A freed inode's table slot still goes
-        // with the directory blocks, in block order: the worst a cut leaves
-        // is a leaked inode, or a name on a cleared inode the bitmap still
-        // holds, which e2fsck clears -- never an inode with two names.
+        // inode a name still holds. A freed inode's table slot goes after
+        // the directory blocks too (#717), and before the bitmap that frees
+        // it: the worst a cut leaves is a leaked inode, never a name on a
+        // cleared inode or an inode with two names.
         let inode_bitmap_groups: BTreeMap<u64, usize> = self
             .groups
             .iter()
@@ -4565,6 +4565,7 @@ impl Filesystem {
         // in, frees not yet -- and as staged only after the whole bitmaps.
         let mut credited: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut new_inodes: Vec<u32> = Vec::new();
+        let mut freed_inodes: Vec<u32> = Vec::new();
         for (block, staged) in &bitmaps {
             let (gi, kind, committed) =
                 match (bitmap_groups.get(block), inode_bitmap_groups.get(block)) {
@@ -4578,6 +4579,8 @@ impl Filesystem {
                             let now = staged.get(byte).is_some_and(|b| b & mask != 0);
                             if now && !was {
                                 new_inodes.push(gi as u32 * ipg + bit as u32 + 1);
+                            } else if was && !now {
+                                freed_inodes.push(gi as u32 * ipg + bit as u32 + 1);
                             }
                         }
                         (gi, Bitmap::Inode, committed)
@@ -4625,11 +4628,41 @@ impl Filesystem {
             table[range.clone()].copy_from_slice(&staged[range]);
         }
         let new_inode_tables: Vec<(u64, Vec<u8>)> = tables.into_iter().collect();
+        // A freed inode's cleared slot must not reach the disk while a
+        // directory block on disk still names it, or a cut between them
+        // leaves the name on a cleared inode (#717). Its table block goes
+        // as staged after the directory blocks. If the block also holds
+        // inodes this commit creates or changes, it goes in the early stage
+        // too, with the freed slots as they are on disk.
+        let mut freed_slots: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+        for ino in freed_inodes {
+            let (block, offset) = bgd::locate_inode(&self.sb, &self.groups, ino)?;
+            freed_slots.entry(block).or_default().push(offset as usize);
+        }
+        let mut freed_inode_tables: Vec<(u64, Vec<u8>)> = Vec::new();
+        for (block, offsets) in freed_slots {
+            let Some(at) = early.iter().position(|(b, _)| *b == block) else {
+                continue;
+            };
+            let on_disk = self.read_block(block)?;
+            let mut held = early[at].1.clone();
+            for offset in offsets {
+                let range = offset..offset + inode_size;
+                held[range.clone()].copy_from_slice(&on_disk[range]);
+            }
+            let staged = if held == on_disk {
+                early.remove(at).1
+            } else {
+                std::mem::replace(&mut early[at].1, held)
+            };
+            freed_inode_tables.push((block, staged));
+        }
         for stage in [
             new,
             vouching,
             new_inode_tables,
             early,
+            freed_inode_tables,
             bitmaps,
             credited,
             superblock.map(|b| (sb_block, b)).into_iter().collect(),
