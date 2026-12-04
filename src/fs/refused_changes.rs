@@ -835,3 +835,39 @@ fn a_volume_cut_mid_change_without_a_journal_asks_for_a_check() {
     }
     assert!(asked > 0, "no cut left a bitmap and its checksum apart");
 }
+
+#[test]
+fn a_zero_range_longer_than_the_free_space_reads_no_block_bitmap() {
+    struct Reads(Arc<Image>, Mutex<Vec<u64>>);
+    impl BlockDevice for Reads {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+            self.1.lock().unwrap().push(offset);
+            self.0.read_at(offset, buf)
+        }
+        fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+            self.0.write_at(offset, buf)
+        }
+        fn size_bytes(&self) -> u64 {
+            self.0.size_bytes()
+        }
+        fn is_writable(&self) -> bool {
+            true
+        }
+    }
+    let dev = formatted(192 << 20, 192 << 20);
+    let ino = mount(&dev).apply_create("/f", 0o644).unwrap();
+    let reads = Arc::new(Reads(dev.clone(), Mutex::default()));
+    let before = dev.bytes();
+    let fs = Filesystem::mount(reads.clone()).unwrap();
+    let answer = fs.apply_fallocate_zero_range(ino, 0, 1 << 40);
+    assert!(matches!(answer, Err(Error::NoSpaceLeftOnDevice)));
+    let bitmap = fs.groups[0].block_bitmap * BS;
+    assert!(!reads.1.lock().unwrap().contains(&bitmap));
+    drop(fs);
+    assert!(dev.bytes() == before);
+    let fs = mount(&dev);
+    // Free space is counted as it is now, not as it was at the mount.
+    fs.apply_fallocate_zero_range(ino, 0, 20_000 * BS).unwrap();
+    fs.apply_fallocate_punch_hole(ino, 0, 20_000 * BS).unwrap();
+    fs.apply_fallocate_zero_range(ino, 0, 40_000 * BS).unwrap();
+}

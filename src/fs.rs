@@ -3735,6 +3735,19 @@ impl Filesystem {
         range: std::ops::Range<u64>,
         entries: &mut Vec<crate::extent::Extent>,
     ) -> Result<u64> {
+        // Counted before anything is allocated: filling a whole large volume
+        // only to run out takes minutes.
+        let held: u64 = extents
+            .iter()
+            .map(|e| {
+                let first = u64::from(e.logical_block);
+                let end = (first + u64::from(e.length)).min(range.end);
+                end.saturating_sub(first.max(range.start))
+            })
+            .sum();
+        if (range.end - range.start).saturating_sub(held) > self.buffered_free_blocks(buf)? {
+            return Err(Error::NoSpaceLeftOnDevice);
+        }
         let group = (ino - 1) / self.sb.inodes_per_group;
         let mut allocated = 0;
         let mut at = range.start;
@@ -3783,6 +3796,28 @@ impl Filesystem {
         }
         entries.sort_by_key(|e| e.logical_block);
         Ok(allocated)
+    }
+
+    /// The free blocks the group descriptors count, with `buf`'s changes.
+    fn buffered_free_blocks(&self, buf: &BlockBuffer) -> Result<u64> {
+        let mut free = 0;
+        let mut table: Option<(u64, Vec<u8>)> = None;
+        for gi in 0..self.groups.len() as u64 {
+            let (block, off) = self.sb.descriptor_location(gi);
+            let bytes = match &mut table {
+                Some((at, bytes)) if *at == block => bytes,
+                other => {
+                    let read = self.buffered_block(buf, block)?;
+                    &mut other.insert((block, read)).1
+                }
+            };
+            let half = |at: usize| u64::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
+            free += half(off + 0x0C);
+            if self.sb.desc_size >= 0x40 {
+                free += half(off + 0x2C) << 16;
+            }
+        }
+        Ok(free)
     }
 
     /// Change the permission bits on `path`. Only the low 12 bits of `mode`
