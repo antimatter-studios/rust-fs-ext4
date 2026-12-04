@@ -767,3 +767,96 @@ fn a_cut_inside_a_punch_of_a_depth_two_tree_leaves_the_old_or_the_new_file() {
         assert!(!node_is_allocated(&fs, *block).unwrap(), "old node {block}");
     }
 }
+
+/// A depth-2 tree on 1 KiB blocks, about 88 nodes: two leaves under the
+/// left index, 83 under the right, and a full rightmost leaf. Each extent
+/// is one block, one block apart, so a punch of the first block removes
+/// one entry of one leaf.
+fn depth_two_file(tag: &str) -> (Arc<RecordingDev>, Filesystem, u32) {
+    const SMALL_BLOCK: u64 = 1024;
+    let size: u64 = 8 * 1024 * 1024;
+    let dev = RecordingDev::new(ImageDev::new(tag, size));
+    crate::mkfs::format_filesystem_with_flavor(
+        dev.as_ref(),
+        None,
+        Some([0x64; 16]),
+        size,
+        SMALL_BLOCK as u32,
+        FsFlavor::Ext4,
+    )
+    .unwrap();
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    assert!(fs.journal.is_none(), "the volume has no journal");
+    let ino = fs.apply_create("/f", 0o644).unwrap();
+    let pieces = (2 + 83) * 42 + 84;
+    for piece in 0..pieces {
+        let byte = (piece % 251) as u8 + 1;
+        fs.apply_pwrite_ino(ino, 2 * piece * SMALL_BLOCK, &[byte; SMALL_BLOCK as usize])
+            .unwrap();
+    }
+    assert_eq!(shape(&fs, ino), (2, 2), "the tree before the punch");
+    (dev, fs, ino)
+}
+
+/// A one-block punch changes one leaf, so it copies only that leaf and
+/// the index above it: on a volume with as many free blocks as the tree is
+/// deep it succeeds, and the rest of the tree keeps its blocks (#718).
+#[test]
+fn a_punch_on_a_volume_with_depth_free_blocks_copies_only_the_changed_path() {
+    const SMALL_BLOCK: u64 = 1024;
+    let (dev, fs, ino) = depth_two_file("punch-changed-path");
+    let depth = shape(&fs, ino).0 as u64;
+    // Fill the volume one block at a time until only `depth` are free.
+    let filler = fs.apply_create("/filler", 0o644).unwrap();
+    let free = |dev: &Arc<RecordingDev>| Superblock::read(dev.as_ref()).unwrap().free_blocks_count;
+    let mut at = 0;
+    while free(&dev) > depth {
+        fs.apply_pwrite_ino(filler, at * SMALL_BLOCK, &[0x33; SMALL_BLOCK as usize])
+            .unwrap();
+        at += 1;
+    }
+    assert_eq!(free(&dev), depth, "free blocks before the punch");
+    let old_nodes = extent_nodes(&fs, ino).unwrap();
+    let old_data = crate::file_io::read_all(&fs, &fs.read_inode_verified(ino).unwrap().0).unwrap();
+
+    fs.apply_fallocate_punch_hole(ino, 0, SMALL_BLOCK).unwrap();
+
+    let new_nodes = extent_nodes(&fs, ino).unwrap();
+    let copied: Vec<_> = new_nodes
+        .iter()
+        .filter(|n| !old_nodes.contains(n))
+        .collect();
+    assert_eq!(copied.len() as u64, depth, "new nodes {copied:?}");
+    assert_eq!(new_nodes.len(), old_nodes.len(), "the tree keeps its shape");
+    let mut expected = old_data;
+    expected[..SMALL_BLOCK as usize].fill(0);
+    let data = crate::file_io::read_all(&fs, &fs.read_inode_verified(ino).unwrap().0).unwrap();
+    assert!(data == expected, "the file after the punch");
+    drop(fs);
+    // The punched block and the two retired nodes are free again.
+    assert_eq!(free(&dev), 1 + depth, "free blocks after the punch");
+    assert!(verify_errors(&dev.image, &[ino]).is_empty());
+}
+
+/// Every cut of a one-block punch in a depth-2 tree leaves the old file or
+/// the new one, with only the changed path copied (#718).
+#[test]
+fn a_cut_inside_a_changed_path_punch_leaves_the_old_or_the_new_file() {
+    const SMALL_BLOCK: u64 = 1024;
+    let (dev, fs, ino) = depth_two_file("punch-changed-path-cuts");
+    // The last extent sits in the rightmost leaf, under the right index.
+    let last = 2 * ((2 + 83) * 42 + 84 - 1);
+    let old_nodes = extent_nodes(&fs, ino).unwrap();
+    let (wrong, writes) = every_cut(&dev, fs, &[ino], |fs| {
+        fs.apply_fallocate_punch_hole(ino, last * SMALL_BLOCK, SMALL_BLOCK)
+            .unwrap();
+    });
+    assert!(wrong.is_empty(), "{writes} writes:\n{}", wrong.join("\n"));
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    let new_nodes = extent_nodes(&fs, ino).unwrap();
+    let copied = new_nodes.iter().filter(|n| !old_nodes.contains(n)).count();
+    assert_eq!(copied, 2, "only the leaf and its index are copied");
+    for block in old_nodes.iter().filter(|b| !new_nodes.contains(b)) {
+        assert!(!node_is_allocated(&fs, *block).unwrap(), "old node {block}");
+    }
+}
