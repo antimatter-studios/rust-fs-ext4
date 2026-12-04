@@ -633,3 +633,224 @@ fn a_cut_inside_a_create_into_an_initialised_group_names_only_allocated_inodes()
     );
     assert!(wrong.is_empty(), "{writes} writes:\n{}", wrong.join("\n"));
 }
+
+/// What a group's bitmap says, as its descriptor records it: the free
+/// count and the bitmap's checksum (zero without metadata_csum).
+type BitmapSummary = (u32, u32);
+
+/// Where a descriptor records one of its group's bitmaps.
+struct BitmapFields {
+    what: &'static str,
+    /// The flag that says the bitmap on disk is not to be read.
+    uninit: u16,
+    free_lo: usize,
+    free_hi: usize,
+    csum_lo: usize,
+    csum_hi: usize,
+}
+
+const BLOCK_FIELDS: BitmapFields = BitmapFields {
+    what: "block",
+    uninit: crate::bgd::BgdFlags::BLOCK_UNINIT.bits(),
+    free_lo: crate::bgd::OFF_FREE_BLOCKS_LO,
+    free_hi: crate::bgd::OFF_FREE_BLOCKS_HI,
+    csum_lo: 0x18,
+    csum_hi: 0x38,
+};
+
+const INODE_FIELDS: BitmapFields = BitmapFields {
+    what: "inode",
+    uninit: crate::bgd::BgdFlags::INODE_UNINIT.bits(),
+    free_lo: crate::bgd::OFF_FREE_INODES_LO,
+    free_hi: crate::bgd::OFF_FREE_INODES_HI,
+    csum_lo: 0x1A,
+    csum_hi: 0x3A,
+};
+
+/// Replay each prefix of `writes` onto `pristine` and, at every cut, hold
+/// each group's descriptor against its block and inode bitmaps on disk. A
+/// descriptor may lag its bitmap -- the two are separate blocks, and one of
+/// them lands first -- but must never describe a bitmap that has not
+/// reached the disk: a descriptor that counts freed blocks or inodes before
+/// the bitmap that frees them has a free count the bitmap does not hold and
+/// a bitmap checksum that does not match, and a kernel mount marks the
+/// group corrupt (#712).
+fn descriptors_ahead_of_bitmaps(pristine: &Arc<ImageDev>, writes: &[RecordedWrite]) -> Vec<String> {
+    let fs = Filesystem::mount(pristine.clone()).unwrap();
+    let bs = fs.sb.block_size() as usize;
+    let ds = fs.sb.desc_size as usize;
+    let csum = fs.csum.enabled.then_some(fs.csum.seed);
+    // Per group and bitmap: the descriptor, the bitmap block, its coverage.
+    let mut checks: Vec<(usize, &BitmapFields, u64, usize, u64, usize)> = Vec::new();
+    for (gi, g) in fs.groups.iter().enumerate() {
+        let (desc_block, off) = fs.sb.descriptor_location(gi as u64);
+        for (fields, bitmap, per_group) in [
+            (&BLOCK_FIELDS, g.block_bitmap, fs.sb.blocks_per_group),
+            (&INODE_FIELDS, g.inode_bitmap, fs.sb.inodes_per_group),
+        ] {
+            let coverage = (per_group as usize).div_ceil(8);
+            checks.push((gi, fields, desc_block, off, bitmap, coverage));
+        }
+    }
+    drop(fs);
+    let u16_at = |b: &[u8], at: usize| u32::from(u16::from_le_bytes([b[at], b[at + 1]]));
+    let wide = ds >= 64;
+    // Without a wide descriptor only the checksum's low half is kept.
+    let sum_mask = if wide { u32::MAX } else { 0xFFFF };
+    let mut seen: Vec<Vec<BitmapSummary>> = vec![Vec::new(); checks.len()];
+    let mut wrong = Vec::new();
+    let image = pristine.snapshot();
+    for cut in 0..=writes.len() {
+        if cut > 0 {
+            writes[cut - 1].replay(&image);
+        }
+        for (i, &(gi, fields, desc_block, off, bitmap_block, coverage)) in checks.iter().enumerate()
+        {
+            let bitmap = image.read(bitmap_block * bs as u64, coverage);
+            let free = bitmap.iter().map(|b| b.count_zeros()).sum::<u32>();
+            let sum = csum.map_or(0, |s| crate::checksum::linux_crc32c(s, &bitmap) & sum_mask);
+            let on_disk = (free, sum);
+            if !seen[i].contains(&on_disk) {
+                seen[i].push(on_disk);
+            }
+            let descriptor = image.read(desc_block * bs as u64 + off as u64, ds);
+            let d = descriptor.as_slice();
+            if u16_at(d, 0x12) & u32::from(fields.uninit) != 0 {
+                continue;
+            }
+            let hi = |at: usize| if wide { u16_at(d, at) << 16 } else { 0 };
+            let described = (
+                u16_at(d, fields.free_lo) | hi(fields.free_hi),
+                csum.map_or(0, |_| u16_at(d, fields.csum_lo) | hi(fields.csum_hi)),
+            );
+            if !seen[i].contains(&described) {
+                wrong.push(format!(
+                    "cut after write {cut} of {}: group {gi}'s descriptor says {} {what}s \
+                     free (bitmap checksum {:#x}), the {what} bitmap on disk {} ({:#x})",
+                    writes.len(),
+                    described.0,
+                    described.1,
+                    on_disk.0,
+                    on_disk.1,
+                    what = fields.what,
+                ));
+            }
+        }
+    }
+    wrong
+}
+
+/// Run `change` on `fs`, recording its writes, and return what
+/// [`descriptors_ahead_of_bitmaps`] finds at every cut, and the writes.
+fn descriptor_cuts(
+    dev: &Arc<RecordingDev>,
+    fs: Filesystem,
+    change: impl FnOnce(&Filesystem),
+) -> (Vec<String>, usize) {
+    let pristine = dev.image.snapshot();
+    dev.recording.store(true, Ordering::SeqCst);
+    change(&fs);
+    dev.recording.store(false, Ordering::SeqCst);
+    drop(fs);
+    let writes = dev.writes.lock().unwrap().clone();
+    (
+        descriptors_ahead_of_bitmaps(&pristine, &writes),
+        writes.len(),
+    )
+}
+
+/// A punch that frees blocks and allocates a new leaf: the descriptor that
+/// credits the freed blocks must not reach the disk before the bitmap that
+/// frees them.
+#[test]
+fn a_cut_inside_a_punch_never_leaves_a_descriptor_ahead_of_its_bitmap() {
+    let (dev, fs) = volume();
+    let ino = fs.apply_create("/f", 0o644).unwrap();
+    for at in [0, 20, 40, 60] {
+        fs.apply_pwrite_ino(ino, at * BLOCK, &vec![0x47; 10 * BLOCK as usize])
+            .unwrap();
+    }
+    let (wrong, writes) = descriptor_cuts(&dev, fs, |fs| {
+        fs.apply_fallocate_punch_hole(ino, 3 * BLOCK, 3 * BLOCK)
+            .unwrap();
+        assert_eq!(shape(fs, ino), (1, 1), "the tree after the punch");
+    });
+    assert!(wrong.is_empty(), "{writes} writes:\n{}", wrong.join("\n"));
+}
+
+/// A punch that frees blocks in full group 0 and takes its new leaf from
+/// group 1, still `BLOCK_UNINIT` on disk. The descriptor block that clears
+/// group 1's flag goes out early, and it also holds group 0's descriptor,
+/// which must not yet count the blocks the punch frees.
+#[test]
+fn a_cut_inside_a_punch_that_clears_block_uninit_never_leaves_a_descriptor_ahead() {
+    const SIZE: u64 = 80 << 20;
+    const BS: u64 = 2048;
+    let dev = RecordingDev::new(ImageDev::new("write-order", SIZE));
+    crate::mkfs::format_filesystem(dev.as_ref(), None, Some([0x63; 16]), SIZE, BS as u32).unwrap();
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    assert!(fs.journal.is_none(), "the volume has no journal");
+    assert!(fs.groups.len() >= 2, "{} groups", fs.groups.len());
+    let ino = fs.apply_create("/f", 0o644).unwrap();
+    for at in [0, 20, 40, 60] {
+        fs.apply_pwrite_ino(ino, at * BS, &vec![0x47; 10 * BS as usize])
+            .unwrap();
+    }
+    let filler = fs.apply_create("/filler", 0o644).unwrap();
+    drop(fs);
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    let room = u64::from(fs.groups[0].free_blocks_count);
+    fs.apply_pwrite_ino(filler, 0, &vec![0x33; (room * BS) as usize])
+        .unwrap();
+    drop(fs);
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    assert_eq!(fs.groups[0].free_blocks_count, 0, "group 0 is full");
+    let bitmap = fs.groups[1].block_bitmap;
+    let same_block = fs.sb.descriptor_location(0).0 == fs.sb.descriptor_location(1).0;
+    assert!(same_block, "groups 0 and 1 share a descriptor block");
+    drop(fs);
+    dev.write_at(bitmap * BS, &[0; BS as usize]).unwrap();
+    set_group_flags(&dev, 1, crate::bgd::BgdFlags::BLOCK_UNINIT.bits());
+
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    let (wrong, writes) = descriptor_cuts(&dev, fs, |fs| {
+        fs.apply_fallocate_punch_hole(ino, 3 * BS, 3 * BS).unwrap();
+        assert_eq!(shape(fs, ino), (1, 1), "the tree after the punch");
+        assert!(
+            !fs.allocation_groups()[1]
+                .flags()
+                .contains(crate::bgd::BgdFlags::BLOCK_UNINIT),
+            "the punch took its leaf from group 1"
+        );
+    });
+    assert!(wrong.is_empty(), "{writes} writes:\n{}", wrong.join("\n"));
+}
+
+/// A create and then an unlink in a group whose inode bitmap is already
+/// initialised: at no cut may the descriptor's free inode count or inode
+/// bitmap checksum describe an inode bitmap that is not on disk. The
+/// unlink's freed inode was credited before the bitmap freed it.
+#[test]
+fn a_cut_inside_a_create_or_an_unlink_never_leaves_a_descriptor_ahead_of_its_inode_bitmap() {
+    let dev = initialised_groups_volume(0x64);
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    let (wrong, writes) = descriptor_cuts(&dev, fs, |fs| {
+        fs.apply_create("/new", 0o644).unwrap();
+    });
+    assert!(
+        wrong.is_empty(),
+        "create, {writes} writes:\n{}",
+        wrong.join("\n")
+    );
+
+    dev.writes.lock().unwrap().clear();
+    let fs = Filesystem::mount(dev.clone()).unwrap();
+    let (wrong, writes) = descriptor_cuts(&dev, fs, |fs| {
+        fs.apply_unlink("/new").unwrap();
+    });
+    assert!(
+        wrong.is_empty(),
+        "unlink, {writes} writes:\n{}",
+        wrong.join("\n")
+    );
+}

@@ -108,6 +108,13 @@ fn patch_counter_u32(buf: &mut [u8], lo_off: usize, hi_off: Option<usize>, delta
     }
 }
 
+/// Which of a group's two bitmaps.
+#[derive(Clone, Copy)]
+enum Bitmap {
+    Block,
+    Inode,
+}
+
 /// Apply counter deltas to the descriptor at `off` inside `block`: free
 /// blocks, free inodes and used directories, each a u16 low half plus, when
 /// `desc_size >= 64`, a u16 high half at the offsets `bgd::parse` reads.
@@ -4432,7 +4439,7 @@ impl Filesystem {
         }
     }
 
-    /// Write a committed buffer straight to the device, in seven flushed
+    /// Write a committed buffer straight to the device, in eight flushed
     /// stages, for a mount with no journal. The rule throughout: a block
     /// reaches the disk only after everything it points at or vouches for.
     ///
@@ -4471,7 +4478,18 @@ impl Filesystem {
     /// 5. **The block and inode bitmaps, whole.** Only now does nothing on
     ///    disk map the blocks or name the inodes they free; written earlier,
     ///    a cut left blocks the old inode still mapped marked free (#695).
-    /// 6. **The superblock, last.** It carries the markers that say work is
+    ///    Until here every descriptor written in stages 2 to 4 describes its
+    ///    group's bitmaps as stage 1 left them: the allocations counted, the
+    ///    frees not.
+    /// 6. **The descriptors that count the frees**, once the bitmaps that
+    ///    free them are on disk. Written earlier, a cut left a descriptor
+    ///    whose free count and bitmap checksum the bitmap on disk did not
+    ///    hold, and a kernel mount marked the group corrupt (#712). A cut
+    ///    between stage 5 and this one still leaves a descriptor behind its
+    ///    bitmap: two blocks without a journal cannot land together. Behind
+    ///    and never ahead, it only leaks the freed blocks or inodes until
+    ///    `e2fsck -p` counts them.
+    /// 7. **The superblock, last.** It carries the markers that say work is
     ///    finished -- `s_last_orphan` cleared, the free counts credited --
     ///    and block 0 came first. A crash after it and before the inode
     ///    table left an orphan still allocated, still holding its blocks,
@@ -4495,7 +4513,7 @@ impl Filesystem {
         let bs = self.sb.block_size() as u64;
         let sb_block = crate::superblock::SUPERBLOCK_OFFSET / bs;
         let superblock = dirty.remove(&sb_block);
-        let (vouching, rest): (Vec<_>, Vec<_>) = dirty
+        let (mut vouching, rest): (Vec<_>, Vec<_>) = dirty
             .into_iter()
             .partition(|(block, _)| descriptors.contains(block));
         // What a descriptor that clears an uninit flag vouches for: the
@@ -4533,33 +4551,54 @@ impl Filesystem {
             .enumerate()
             .map(|(gi, g)| (g.inode_bitmap, gi))
             .collect();
-        let (bitmaps, early): (Vec<_>, Vec<_>) = rest.into_iter().partition(|(block, _)| {
+        let (bitmaps, mut early): (Vec<_>, Vec<_>) = rest.into_iter().partition(|(block, _)| {
             bitmap_groups.contains_key(block) || inode_bitmap_groups.contains_key(block)
         });
+        // The descriptors as staged count the blocks and inodes this commit
+        // frees, and carry the checksums of the whole bitmaps. Until those
+        // bitmaps are on disk they describe bitmaps that are not, and a
+        // kernel mount marks the group corrupt (#712). So a descriptor block
+        // goes out first describing the bitmaps of stage 1 -- allocations
+        // in, frees not yet -- and as staged only after the whole bitmaps.
+        let mut credited: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut new_inodes: Vec<u32> = Vec::new();
         for (block, staged) in &bitmaps {
-            let committed = match (bitmap_groups.get(block), inode_bitmap_groups.get(block)) {
-                (Some(&gi), _) => self.committed_block_bitmap(gi)?,
-                (None, Some(&gi)) => {
-                    let ipg = self.sb.inodes_per_group;
-                    let committed = self.read_block(*block)?;
-                    for bit in 0..ipg as usize {
-                        let (byte, mask) = (bit / 8, 1u8 << (bit % 8));
-                        let was = committed.get(byte).is_some_and(|b| b & mask != 0);
-                        let now = staged.get(byte).is_some_and(|b| b & mask != 0);
-                        if now && !was {
-                            new_inodes.push(gi as u32 * ipg + bit as u32 + 1);
+            let (gi, kind, committed) =
+                match (bitmap_groups.get(block), inode_bitmap_groups.get(block)) {
+                    (Some(&gi), _) => (gi, Bitmap::Block, self.committed_block_bitmap(gi)?),
+                    (None, Some(&gi)) => {
+                        let ipg = self.sb.inodes_per_group;
+                        let committed = self.read_block(*block)?;
+                        for bit in 0..ipg as usize {
+                            let (byte, mask) = (bit / 8, 1u8 << (bit % 8));
+                            let was = committed.get(byte).is_some_and(|b| b & mask != 0);
+                            let now = staged.get(byte).is_some_and(|b| b & mask != 0);
+                            if now && !was {
+                                new_inodes.push(gi as u32 * ipg + bit as u32 + 1);
+                            }
                         }
+                        (gi, Bitmap::Inode, committed)
                     }
-                    committed
-                }
-                (None, None) => unreachable!("partitioned on both maps"),
-            };
+                    (None, None) => unreachable!("partitioned on both maps"),
+                };
             let taken: Vec<u8> = committed
                 .iter()
                 .zip(staged)
                 .map(|(on_disk, staged)| on_disk | staged)
                 .collect();
+            if taken != *staged {
+                let (desc_block, off) = self.sb.descriptor_location(gi as u64);
+                if let Some((_, bytes)) = vouching
+                    .iter_mut()
+                    .chain(early.iter_mut())
+                    .find(|(b, _)| *b == desc_block)
+                {
+                    if !credited.iter().any(|(b, _)| *b == desc_block) {
+                        credited.push((desc_block, bytes.clone()));
+                    }
+                    self.describe_unfreed_bitmap(bytes, off, gi, kind, &taken, staged);
+                }
+            }
             if taken != committed {
                 new.push((*block, taken));
             }
@@ -4589,6 +4628,7 @@ impl Filesystem {
             new_inode_tables,
             early,
             bitmaps,
+            credited,
             superblock.map(|b| (sb_block, b)).into_iter().collect(),
         ] {
             if stage.is_empty() {
@@ -4600,6 +4640,47 @@ impl Filesystem {
             self.dev.flush()?;
         }
         Ok(())
+    }
+
+    /// Make group `gi`'s descriptor at `off` in `desc_block` describe its
+    /// `kind` bitmap as `on_disk` instead of `staged`, which frees more: its
+    /// free count less what `staged` frees, and the checksum of `on_disk`.
+    /// Everything else in the descriptor stays as staged.
+    fn describe_unfreed_bitmap(
+        &self,
+        desc_block: &mut [u8],
+        off: usize,
+        gi: usize,
+        kind: Bitmap,
+        on_disk: &[u8],
+        staged: &[u8],
+    ) {
+        let (per_group, lo_off, hi_off) = match kind {
+            Bitmap::Block => (self.sb.blocks_per_group, 0x18, 0x38),
+            Bitmap::Inode => (self.sb.inodes_per_group, 0x1A, 0x3A),
+        };
+        let coverage = (per_group as usize).div_ceil(8);
+        let end = coverage.min(on_disk.len()).min(staged.len());
+        let unfreed: u32 = on_disk[..end]
+            .iter()
+            .zip(&staged[..end])
+            .map(|(d, s)| (d & !s).count_ones())
+            .sum();
+        let (blocks, inodes) = match kind {
+            Bitmap::Block => (-(unfreed as i32), 0),
+            Bitmap::Inode => (0, -(unfreed as i32)),
+        };
+        patch_bgd_counter_fields(desc_block, off, self.sb.desc_size, blocks, inodes, 0);
+        if self.csum.enabled {
+            let csum = crate::checksum::linux_crc32c(self.csum.seed, &on_disk[..end]);
+            desc_block[off + lo_off..off + lo_off + 2]
+                .copy_from_slice(&((csum & 0xFFFF) as u16).to_le_bytes());
+            if self.sb.desc_size >= 0x40 {
+                desc_block[off + hi_off..off + hi_off + 2]
+                    .copy_from_slice(&((csum >> 16) as u16).to_le_bytes());
+            }
+        }
+        self.restamp_group_desc_csum(desc_block, off, gi);
     }
 
     /// Change the owner of `path` to (`uid`, `gid`). Both values are full
