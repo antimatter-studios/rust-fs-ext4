@@ -9,7 +9,7 @@
 //! `BadChecksum { what: "extent block" }`, and `e2fsck` cleared the node
 //! with the data it mapped.
 //!
-//! The test builds a file on a formatted in-memory volume (this crate's
+//! The test builds a file on a formatted scratch image (this crate's
 //! mkfs writes no journal), records every device write of one more
 //! `pwrite` into a hole, and replays each prefix of those writes onto a
 //! copy of the volume as it stood before. Every copy must mount, read the
@@ -18,21 +18,34 @@
 use super::concurrent_writers::formatted;
 use super::*;
 use crate::features::FsFlavor;
+use crate::test_image::ImageDev;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// A device in memory that records, while `recording` is set, every write
-/// it is asked for, in order.
+/// One device write and its payload, in submission order.
+#[derive(Clone)]
+struct RecordedWrite {
+    offset: u64,
+    bytes: Vec<u8>,
+}
+
+impl RecordedWrite {
+    fn replay(&self, image: &ImageDev) {
+        image.write(self.offset, &self.bytes);
+    }
+}
+
+/// A scratch image that records successful writes while recording is enabled.
 struct RecordingDev {
-    bytes: Mutex<Vec<u8>>,
+    image: Arc<ImageDev>,
     recording: AtomicBool,
-    writes: Mutex<Vec<(u64, Vec<u8>)>>,
+    writes: Mutex<Vec<RecordedWrite>>,
 }
 
 impl RecordingDev {
-    fn new(bytes: Vec<u8>) -> Arc<Self> {
+    fn new(image: Arc<ImageDev>) -> Arc<Self> {
         Arc::new(Self {
-            bytes: Mutex::new(bytes),
+            image,
             recording: AtomicBool::new(false),
             writes: Mutex::new(Vec::new()),
         })
@@ -41,37 +54,44 @@ impl RecordingDev {
 
 impl BlockDevice for RecordingDev {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        let end = start + buf.len();
-        if end > b.len() {
-            return Err(Error::Corrupt("RecordingDev: read past end"));
-        }
-        buf.copy_from_slice(&b[start..end]);
-        Ok(())
+        self.image.as_ref().read_at(offset, buf)
     }
+
     fn size_bytes(&self) -> u64 {
-        self.bytes.lock().unwrap().len() as u64
+        self.image.size_bytes()
     }
+
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
         if self.recording.load(Ordering::SeqCst) {
-            self.writes.lock().unwrap().push((offset, buf.to_vec()));
+            let mut writes = self.writes.lock().unwrap();
+            self.image.as_ref().write_at(offset, buf)?;
+            writes.push(RecordedWrite {
+                offset,
+                bytes: buf.to_vec(),
+            });
+            Ok(())
+        } else {
+            self.image.as_ref().write_at(offset, buf)
         }
-        let mut b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        let end = start + buf.len();
-        if end > b.len() {
-            return Err(Error::Corrupt("RecordingDev: write past end"));
-        }
-        b[start..end].copy_from_slice(buf);
-        Ok(())
     }
+
     fn flush(&self) -> Result<()> {
-        Ok(())
+        self.image.flush()
     }
+
     fn is_writable(&self) -> bool {
-        true
+        self.image.is_writable()
     }
+}
+
+/// An independent image for a cut, so writes after remount cannot affect
+/// the next prefix.
+fn replay_prefix(pristine: &ImageDev, writes: &[RecordedWrite]) -> Arc<ImageDev> {
+    let image = pristine.snapshot();
+    for write in writes {
+        write.replay(&image);
+    }
+    image
 }
 
 const BLOCK: u64 = 4096;
@@ -83,8 +103,8 @@ fn block_bytes(i: u64) -> Vec<u8> {
 
 /// The file's whole contents, read on a fresh mount of `image`, or why
 /// they could not be read.
-fn read_file(image: Vec<u8>, ino: u32) -> std::result::Result<Vec<u8>, String> {
-    let fs = Filesystem::mount(RecordingDev::new(image)).map_err(|e| format!("mount: {e:?}"))?;
+fn read_file(image: &Arc<ImageDev>, ino: u32) -> std::result::Result<Vec<u8>, String> {
+    let fs = Filesystem::mount(image.clone()).map_err(|e| format!("mount: {e:?}"))?;
     let (inode, _) = fs
         .read_inode_verified(ino)
         .map_err(|e| format!("inode: {e:?}"))?;
@@ -92,8 +112,8 @@ fn read_file(image: Vec<u8>, ino: u32) -> std::result::Result<Vec<u8>, String> {
 }
 
 /// What the in-tree verifier finds wrong with `image`.
-fn verify_errors(image: Vec<u8>) -> Vec<String> {
-    let fs = match Filesystem::mount(RecordingDev::new(image)) {
+fn verify_errors(image: &Arc<ImageDev>) -> Vec<String> {
+    let fs = match Filesystem::mount(image.clone()) {
         Ok(fs) => fs,
         Err(e) => return vec![format!("mount: {e:?}")],
     };
@@ -105,10 +125,7 @@ fn verify_errors(image: Vec<u8>) -> Vec<String> {
 
 /// A formatted volume without a journal on a recording device, mounted.
 fn volume() -> (Arc<RecordingDev>, Filesystem) {
-    let dev = formatted(FsFlavor::Ext4, true);
-    let mut image = vec![0; dev.size_bytes() as usize];
-    dev.read_at(0, &mut image).unwrap();
-    let dev = RecordingDev::new(image);
+    let dev = RecordingDev::new(formatted(FsFlavor::Ext4, true));
     let fs = Filesystem::mount(dev.clone()).unwrap();
     assert!(fs.journal.is_none(), "the volume has no journal");
     (dev, fs)
@@ -132,14 +149,10 @@ fn every_cut(
     files: &[u32],
     change: impl FnOnce(&Filesystem),
 ) -> (Vec<String>, usize) {
-    let image = || dev.bytes.lock().unwrap().clone();
-    let read_all = |image: &Vec<u8>| -> Vec<std::result::Result<Vec<u8>, String>> {
-        files
-            .iter()
-            .map(|&ino| read_file(image.clone(), ino))
-            .collect()
+    let read_all = |image: &Arc<ImageDev>| -> Vec<std::result::Result<Vec<u8>, String>> {
+        files.iter().map(|&ino| read_file(image, ino)).collect()
     };
-    let pristine = image();
+    let pristine = dev.image.snapshot();
     let old: Vec<Vec<u8>> = read_all(&pristine)
         .into_iter()
         .map(|r| r.unwrap())
@@ -149,7 +162,10 @@ fn every_cut(
     change(&fs);
     dev.recording.store(false, Ordering::SeqCst);
     drop(fs);
-    let new: Vec<Vec<u8>> = read_all(&image()).into_iter().map(|r| r.unwrap()).collect();
+    let new: Vec<Vec<u8>> = read_all(&dev.image)
+        .into_iter()
+        .map(|r| r.unwrap())
+        .collect();
     assert_ne!(old, new, "the change changed nothing");
     let writes = dev.writes.lock().unwrap().clone();
     assert!(
@@ -160,11 +176,7 @@ fn every_cut(
 
     let mut wrong = Vec::new();
     for cut in 0..=writes.len() {
-        let mut image = pristine.clone();
-        for (offset, bytes) in &writes[..cut] {
-            let start = *offset as usize;
-            image[start..start + bytes.len()].copy_from_slice(bytes);
-        }
+        let image = replay_prefix(&pristine, &writes[..cut]);
         for (i, read) in read_all(&image).into_iter().enumerate() {
             match read {
                 Ok(data) if data == old[i] || data == new[i] => {}
@@ -180,7 +192,7 @@ fn every_cut(
                 )),
             }
         }
-        let errors = verify_errors(image);
+        let errors = verify_errors(&image);
         if !errors.is_empty() {
             wrong.push(format!(
                 "cut after write {cut} of {}: verify: {errors:?}",
@@ -296,7 +308,7 @@ fn set_group_flags(dev: &Arc<RecordingDev>, gi: usize, set: u16) {
 fn volume_before_an_uninit_group() -> (Arc<RecordingDev>, u32) {
     const SIZE: u64 = 80 << 20;
     const BS: u64 = 2048;
-    let dev = RecordingDev::new(vec![0; SIZE as usize]);
+    let dev = RecordingDev::new(ImageDev::new("write-order", SIZE));
     crate::mkfs::format_filesystem(dev.as_ref(), None, Some([0x61; 16]), SIZE, BS as u32).unwrap();
     let fs = Filesystem::mount(dev.clone()).unwrap();
     assert!(fs.journal.is_none(), "the volume has no journal");
@@ -332,12 +344,12 @@ fn volume_before_an_uninit_group() -> (Arc<RecordingDev>, u32) {
 #[test]
 fn a_cut_inside_a_write_into_an_uninit_group_leaves_no_live_block_free() {
     let (dev, ino) = volume_before_an_uninit_group();
-    let pristine = dev.bytes.lock().unwrap().clone();
+    let pristine = dev.image.snapshot();
     let fs = Filesystem::mount(dev.clone()).unwrap();
     assert!(fs.allocation_groups()[1]
         .flags()
         .contains(crate::bgd::BgdFlags::BLOCK_UNINIT));
-    let old = read_file(pristine.clone(), ino).unwrap();
+    let old = read_file(&pristine, ino).unwrap();
     dev.recording.store(true, Ordering::SeqCst);
     fs.apply_pwrite_ino(ino, 4 * 2048, &[0xa5; 2048]).unwrap();
     dev.recording.store(false, Ordering::SeqCst);
@@ -348,25 +360,19 @@ fn a_cut_inside_a_write_into_an_uninit_group_leaves_no_live_block_free() {
         "the write allocated in group 1"
     );
     drop(fs);
-    let new = read_file(dev.bytes.lock().unwrap().clone(), ino).unwrap();
+    let new = read_file(&dev.image, ino).unwrap();
     let writes = dev.writes.lock().unwrap().clone();
 
     let mut wrong = Vec::new();
     for cut in 0..=writes.len() {
-        let mut image = pristine.clone();
-        for (offset, bytes) in &writes[..cut] {
-            let start = *offset as usize;
-            image[start..start + bytes.len()].copy_from_slice(bytes);
-        }
         // An unrelated write after the remount must not take a live block.
-        let cut_dev = RecordingDev::new(image);
+        let cut_dev = replay_prefix(&pristine, &writes[..cut]);
         {
             let fs = Filesystem::mount(cut_dev.clone()).unwrap();
             let other = fs.apply_create("/other", 0o644).unwrap();
             fs.apply_pwrite_ino(other, 0, &[0x5a; 8 * 2048]).unwrap();
         }
-        let image = cut_dev.bytes.lock().unwrap().clone();
-        match read_file(image.clone(), ino) {
+        match read_file(&cut_dev, ino) {
             Ok(data) if data == old || data == new => {}
             Ok(_) => wrong.push(format!(
                 "cut after write {cut} of {}: /f is neither old nor new",
@@ -374,7 +380,7 @@ fn a_cut_inside_a_write_into_an_uninit_group_leaves_no_live_block_free() {
             )),
             Err(e) => wrong.push(format!("cut after write {cut} of {}: {e}", writes.len())),
         }
-        let errors = verify_errors(image);
+        let errors = verify_errors(&cut_dev);
         if !errors.is_empty() {
             wrong.push(format!(
                 "cut after write {cut} of {}: verify: {errors:?}",
@@ -399,7 +405,7 @@ fn a_cut_inside_a_write_into_an_uninit_group_leaves_no_live_block_free() {
 #[test]
 fn a_cut_inside_a_mkdir_into_an_uninit_inode_group_leaves_no_live_inode_free() {
     const SIZE: u64 = 80 << 20;
-    let dev = RecordingDev::new(vec![0; SIZE as usize]);
+    let dev = RecordingDev::new(ImageDev::new("write-order", SIZE));
     crate::mkfs::format_filesystem(dev.as_ref(), None, Some([0x62; 16]), SIZE, 2048).unwrap();
     let fs = Filesystem::mount(dev.clone()).unwrap();
     assert!(fs.journal.is_none(), "the volume has no journal");
@@ -413,7 +419,7 @@ fn a_cut_inside_a_mkdir_into_an_uninit_inode_group_leaves_no_live_inode_free() {
         set_group_flags(&dev, gi, crate::bgd::BgdFlags::INODE_UNINIT.bits());
     }
 
-    let pristine = dev.bytes.lock().unwrap().clone();
+    let pristine = dev.image.snapshot();
     let fs = Filesystem::mount(dev.clone()).unwrap();
     dev.recording.store(true, Ordering::SeqCst);
     let ino = fs.apply_mkdir("/new", 0o755).unwrap();
@@ -424,14 +430,9 @@ fn a_cut_inside_a_mkdir_into_an_uninit_inode_group_leaves_no_live_inode_free() {
 
     let mut wrong = Vec::new();
     for cut in 0..=writes.len() {
-        let mut image = pristine.clone();
-        for (offset, bytes) in &writes[..cut] {
-            let start = *offset as usize;
-            image[start..start + bytes.len()].copy_from_slice(bytes);
-        }
         // An unrelated mkdir after the remount must not take a live inode:
         // where the cut left `/new` named, `/other` is another inode.
-        let cut_dev = RecordingDev::new(image);
+        let cut_dev = replay_prefix(&pristine, &writes[..cut]);
         {
             let fs = Filesystem::mount(cut_dev.clone()).unwrap();
             let other = fs.apply_mkdir("/other", 0o755).unwrap();
@@ -444,7 +445,7 @@ fn a_cut_inside_a_mkdir_into_an_uninit_inode_group_leaves_no_live_inode_free() {
                 }
             }
         }
-        let errors = verify_errors(cut_dev.bytes.lock().unwrap().clone());
+        let errors = verify_errors(&cut_dev);
         if !errors.is_empty() {
             wrong.push(format!(
                 "cut after write {cut} of {}: verify: {errors:?}",
