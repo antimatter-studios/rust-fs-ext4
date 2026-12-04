@@ -4602,7 +4602,7 @@ impl Filesystem {
                     if !credited.iter().any(|(b, _)| *b == desc_block) {
                         credited.push((desc_block, bytes.clone()));
                     }
-                    self.describe_unfreed_bitmap(bytes, off, gi, kind, &taken, staged);
+                    self.describe_unfreed_bitmap(bytes, off, gi, kind, &taken, staged)?;
                 }
             }
             if taken != committed {
@@ -4678,9 +4678,37 @@ impl Filesystem {
         Ok(())
     }
 
+    /// How many of the inodes `staged` frees from group `gi`'s inode bitmap
+    /// `on_disk` are directories in the inode table on disk. An rmdir lowers
+    /// the used-directories count by them, and until the bitmap that frees
+    /// them is on disk the count must still hold them (#719).
+    fn unfreed_directories(&self, gi: usize, on_disk: &[u8], staged: &[u8]) -> Result<u32> {
+        let ipg = self.sb.inodes_per_group as usize;
+        let inode_size = self.sb.inode_size as usize;
+        let mut table: Option<(u64, Vec<u8>)> = None;
+        let mut dirs = 0;
+        for bit in 0..ipg.min(on_disk.len() * 8) {
+            let (byte, mask) = (bit / 8, 1u8 << (bit % 8));
+            if on_disk[byte] & mask == 0 || staged[byte] & mask != 0 {
+                continue;
+            }
+            let ino = gi as u32 * self.sb.inodes_per_group + bit as u32 + 1;
+            let (block, offset) = bgd::locate_inode(&self.sb, &self.groups, ino)?;
+            if table.as_ref().is_none_or(|(b, _)| *b != block) {
+                table = Some((block, self.read_block(block)?));
+            }
+            let raw = &table.as_ref().expect("read above").1[offset as usize..][..inode_size];
+            if u16::from_le_bytes([raw[0], raw[1]]) & 0xF000 == 0x4000 {
+                dirs += 1;
+            }
+        }
+        Ok(dirs)
+    }
+
     /// Make group `gi`'s descriptor at `off` in `desc_block` describe its
     /// `kind` bitmap as `on_disk` instead of `staged`, which frees more: its
-    /// free count less what `staged` frees, and the checksum of `on_disk`.
+    /// free count less what `staged` frees, its used-directories count with
+    /// the directories among those inodes, and the checksum of `on_disk`.
     /// Everything else in the descriptor stays as staged.
     fn describe_unfreed_bitmap(
         &self,
@@ -4690,7 +4718,7 @@ impl Filesystem {
         kind: Bitmap,
         on_disk: &[u8],
         staged: &[u8],
-    ) {
+    ) -> Result<()> {
         let (per_group, lo_off, hi_off) = match kind {
             Bitmap::Block => (self.sb.blocks_per_group, 0x18, 0x38),
             Bitmap::Inode => (self.sb.inodes_per_group, 0x1A, 0x3A),
@@ -4702,11 +4730,15 @@ impl Filesystem {
             .zip(&staged[..end])
             .map(|(d, s)| (d & !s).count_ones())
             .sum();
-        let (blocks, inodes) = match kind {
-            Bitmap::Block => (-(unfreed as i32), 0),
-            Bitmap::Inode => (0, -(unfreed as i32)),
+        let (blocks, inodes, dirs) = match kind {
+            Bitmap::Block => (-(unfreed as i32), 0, 0),
+            Bitmap::Inode => (
+                0,
+                -(unfreed as i32),
+                self.unfreed_directories(gi, &on_disk[..end], &staged[..end])? as i32,
+            ),
         };
-        patch_bgd_counter_fields(desc_block, off, self.sb.desc_size, blocks, inodes, 0);
+        patch_bgd_counter_fields(desc_block, off, self.sb.desc_size, blocks, inodes, dirs);
         if self.csum.enabled {
             let csum = crate::checksum::linux_crc32c(self.csum.seed, &on_disk[..end]);
             desc_block[off + lo_off..off + lo_off + 2]
@@ -4717,6 +4749,7 @@ impl Filesystem {
             }
         }
         self.restamp_group_desc_csum(desc_block, off, gi);
+        Ok(())
     }
 
     /// Change the owner of `path` to (`uid`, `gid`). Both values are full
