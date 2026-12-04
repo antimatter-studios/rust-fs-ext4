@@ -8685,63 +8685,21 @@ mod tests {
     // These tests build both shapes on a formatted in-memory volume and
     // pin the two outcomes against each other.
 
-    struct MemDev {
-        bytes: std::sync::Mutex<Vec<u8>>,
-        size: u64,
-    }
-
-    impl MemDev {
-        fn new(size: u64) -> std::sync::Arc<Self> {
-            std::sync::Arc::new(Self {
-                bytes: std::sync::Mutex::new(vec![0u8; size as usize]),
-                size,
-            })
-        }
-    }
-
-    impl crate::block_io::BlockDevice for MemDev {
-        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-            let b = self.bytes.lock().unwrap();
-            let start = offset as usize;
-            let end = start + buf.len();
-            if end > b.len() {
-                return Err(Error::Corrupt("MemDev: read past end"));
-            }
-            buf.copy_from_slice(&b[start..end]);
-            Ok(())
-        }
-        fn size_bytes(&self) -> u64 {
-            self.size
-        }
-        fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
-            let mut b = self.bytes.lock().unwrap();
-            let start = offset as usize;
-            let end = start + buf.len();
-            if end > b.len() {
-                return Err(Error::Corrupt("MemDev: write past end"));
-            }
-            b[start..end].copy_from_slice(buf);
-            Ok(())
-        }
-        fn flush(&self) -> Result<()> {
-            Ok(())
-        }
-        fn is_writable(&self) -> bool {
-            true
-        }
-    }
+    // The volume these tests format and mount: a sparse scratch image on
+    // disk, never a whole image in memory.
+    use crate::test_image::ImageDev;
 
     const BS: u32 = 4096;
     const VOL: u64 = 32 * 1024 * 1024;
 
-    fn formatted() -> std::sync::Arc<MemDev> {
-        let dev = MemDev::new(VOL);
+    fn formatted() -> std::sync::Arc<ImageDev> {
+        let dev = ImageDev::new("fs", VOL);
         crate::mkfs::format_filesystem(dev.as_ref(), Some("orphan"), None, VOL, BS)
             .expect("format");
         dev
     }
 
-    fn mount(dev: &std::sync::Arc<MemDev>) -> Filesystem {
+    fn mount(dev: &std::sync::Arc<ImageDev>) -> Filesystem {
         Filesystem::mount(dev.clone()).expect("mount")
     }
 
@@ -8917,7 +8875,7 @@ mod tests {
     /// A formatted volume whose group 0 is flagged BLOCK_UNINIT. Only the
     /// planners are run on it: a plan synthesises the group's bitmap from its
     /// metadata, which is what the flag says to do.
-    fn formatted_with_group_zero_block_uninit() -> std::sync::Arc<MemDev> {
+    fn formatted_with_group_zero_block_uninit() -> std::sync::Arc<ImageDev> {
         let dev = formatted();
         let fs = mount(&dev);
         let (bgt_block, off) = fs.sb.descriptor_location(0);
@@ -8941,7 +8899,7 @@ mod tests {
         assert!(fs.allocation_groups()[0]
             .flags()
             .contains(crate::bgd::BgdFlags::BLOCK_UNINIT));
-        let before = dev.bytes.lock().unwrap().clone();
+        let before = dev.snapshot();
 
         let mut buf = BlockBuffer::new(BS);
         let first = fs.plan_buffered_block_allocation(&buf, 4, 0).unwrap();
@@ -8961,10 +8919,7 @@ mod tests {
         assert!(fs.allocation_groups()[0]
             .flags()
             .contains(crate::bgd::BgdFlags::BLOCK_UNINIT));
-        assert!(
-            *dev.bytes.lock().unwrap() == before,
-            "planning wrote to the device"
-        );
+        assert!(before.same_as(&dev), "planning wrote to the device");
         drop(buf);
         let again = fs
             .plan_buffered_block_allocation(&BlockBuffer::new(BS), 4, 0)
@@ -8993,7 +8948,7 @@ mod tests {
 
     /// Set `flag` in group `gi`'s on-disk descriptor, restamping its
     /// checksum, behind the back of any mount.
-    fn set_group_flag(dev: &std::sync::Arc<MemDev>, gi: u64, flag: crate::bgd::BgdFlags) {
+    fn set_group_flag(dev: &std::sync::Arc<ImageDev>, gi: u64, flag: crate::bgd::BgdFlags) {
         let fs = mount(dev);
         let bs = u64::from(fs.sb.block_size());
         let (bgt_block, off) = fs.sb.descriptor_location(gi);
@@ -9039,7 +8994,7 @@ mod tests {
         // 2 KiB blocks put 16,384 in a group, so 128 MiB is four groups:
         // more than one to wake.
         const MULTI: u64 = 128 * 1024 * 1024;
-        let dev = MemDev::new(MULTI);
+        let dev = ImageDev::new("fs", MULTI);
         crate::mkfs::format_filesystem(dev.as_ref(), Some("cache"), None, MULTI, 2048)
             .expect("format");
         for gi in [1, 2, 3] {
@@ -9084,7 +9039,7 @@ mod tests {
             .plan_buffered_block_allocation(&BlockBuffer::new(BS), 2, 0)
             .unwrap();
         assert_eq!(plan.count, 2);
-        let before = dev.bytes.lock().unwrap().clone();
+        let before = dev.snapshot();
         let mut buf = BlockBuffer::new(BS);
         let got = fs.buffer_dir_block_alloc(&mut buf, &plan);
         assert!(
@@ -9096,10 +9051,7 @@ mod tests {
             "the refused plan staged {} blocks",
             buf.dirty.len()
         );
-        assert!(
-            *dev.bytes.lock().unwrap() == before,
-            "the refused plan wrote to the device"
-        );
+        assert!(before.same_as(&dev), "the refused plan wrote to the device");
     }
 
     /// #381: set_flags must not let a caller set INDEX_FL on a linear
@@ -9157,8 +9109,8 @@ mod tests {
         use super::*;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        fn journalled() -> std::sync::Arc<MemDev> {
-            let dev = MemDev::new(VOL);
+        fn journalled() -> std::sync::Arc<ImageDev> {
+            let dev = ImageDev::new("fs", VOL);
             crate::mkfs::format_filesystem_with_flavor(
                 dev.as_ref(),
                 Some("checked"),
@@ -9171,11 +9123,11 @@ mod tests {
             dev
         }
 
-        fn on_disk(dev: &MemDev) -> Superblock {
+        fn on_disk(dev: &ImageDev) -> Superblock {
             Superblock::read(dev).expect("superblock")
         }
 
-        fn needs_recovery(dev: &MemDev) -> bool {
+        fn needs_recovery(dev: &ImageDev) -> bool {
             on_disk(dev).feature_incompat & features::Incompat::RECOVER.bits() != 0
         }
 
@@ -9210,9 +9162,9 @@ mod tests {
             );
         }
 
-        /// A MemDev whose every write and flush after `fail_at` fails.
+        /// An ImageDev whose every write and flush after `fail_at` fails.
         struct Failing {
-            inner: std::sync::Arc<MemDev>,
+            inner: std::sync::Arc<ImageDev>,
             events: AtomicUsize,
             fail_at: AtomicUsize,
         }
@@ -9457,9 +9409,9 @@ mod tests {
 
     /// `s_state` straight off the device, as another handle -- or `e2fsck`
     /// -- would read it.
-    fn on_disk_state(dev: &std::sync::Arc<MemDev>) -> u16 {
-        let bytes = dev.bytes.lock().unwrap();
-        u16::from_le_bytes([bytes[1024 + 0x3A], bytes[1024 + 0x3B]])
+    fn on_disk_state(dev: &std::sync::Arc<ImageDev>) -> u16 {
+        let bytes = dev.read(1024 + 0x3A, 2);
+        u16::from_le_bytes([bytes[0], bytes[1]])
     }
 
     /// A read-write mount that writes marks the volume not clean while it
@@ -9502,11 +9454,11 @@ mod tests {
     #[test]
     fn a_mount_that_does_not_write_leaves_the_superblock_alone() {
         let dev = formatted();
-        let before = dev.bytes.lock().unwrap()[1024..2048].to_vec();
+        let before = dev.read(1024, 1024);
         let fs = mount(&dev);
         fs.read_inode_verified(2).expect("read the root");
         drop(fs);
-        assert!(dev.bytes.lock().unwrap()[1024..2048] == before[..]);
+        assert!(dev.read(1024, 1024) == before);
     }
 
     /// A volume that was already not clean -- a crash before this mount --
@@ -9558,12 +9510,12 @@ mod tests {
         if on_disk_state(&dev) & EXT4_VALID_FS == 0 {
             wrong.push("a refused rename marked the volume not clean".into());
         }
-        let before = dev.bytes.lock().unwrap().clone();
+        let before = dev.snapshot();
         let got = fs.apply_rename("/f", "/f", false);
         if got.is_err() {
             wrong.push(format!("an existing path onto itself: {got:?}"));
         }
-        if *dev.bytes.lock().unwrap() != before {
+        if !before.same_as(&dev) {
             wrong.push("renaming an existing path onto itself wrote".into());
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -9605,7 +9557,7 @@ mod tests {
     /// A device that drops every write after the first `budget`, as power
     /// loss would, and reports success for them.
     struct CrashDev {
-        inner: std::sync::Arc<MemDev>,
+        inner: std::sync::Arc<ImageDev>,
         budget: usize,
         writes: std::sync::atomic::AtomicUsize,
     }
@@ -9673,12 +9625,11 @@ mod tests {
             fs.commit_block_buffer(buf).expect("commit");
             plant_orphan(&fs, planted, 0, None);
         }
-        let snapshot = dev.bytes.lock().unwrap().clone();
+        let snapshot = dev.snapshot();
 
         let mut total = None;
         for cut in 0.. {
-            let image = MemDev::new(VOL);
-            *image.bytes.lock().unwrap() = snapshot.clone();
+            let image = snapshot.snapshot();
             let crash = std::sync::Arc::new(CrashDev {
                 inner: image.clone(),
                 budget: cut,
@@ -9771,7 +9722,7 @@ mod tests {
     #[test]
     fn journaled_orphan_recovery_survives_a_cut_after_every_write() {
         const JVOL: u64 = 64 * 1024 * 1024;
-        let dev = MemDev::new(JVOL);
+        let dev = ImageDev::new("fs", JVOL);
         crate::mkfs::format_filesystem_with_flavor(
             dev.as_ref(),
             Some("jorphan"),
@@ -9796,12 +9747,11 @@ mod tests {
             plant_orphan(&fs, ino, 0, None);
             ino
         };
-        let snapshot = dev.bytes.lock().unwrap().clone();
+        let snapshot = dev.snapshot();
 
         let mut total = None;
         for cut in 0.. {
-            let image = MemDev::new(JVOL);
-            *image.bytes.lock().unwrap() = snapshot.clone();
+            let image = snapshot.snapshot();
             let crash = std::sync::Arc::new(CrashDev {
                 inner: image.clone(),
                 budget: cut,
@@ -9868,7 +9818,7 @@ mod tests {
         // Two groups: 32768 blocks per group at 4 KiB, and a second
         // group this driver's mkfs only makes at a 4 KiB block size.
         const TWO_GROUPS: u64 = 160 * 1024 * 1024;
-        let dev = MemDev::new(TWO_GROUPS);
+        let dev = ImageDev::new("fs", TWO_GROUPS);
         crate::mkfs::format_filesystem(dev.as_ref(), Some("orphans"), None, TWO_GROUPS, BS)
             .expect("format");
         let members = {
@@ -9920,12 +9870,11 @@ mod tests {
                 .expect("head");
             fs.commit_block_buffer(buf).expect("commit");
         }
-        let snapshot = dev.bytes.lock().unwrap().clone();
+        let snapshot = dev.snapshot();
 
         let mut total = None;
         for cut in 0.. {
-            let image = MemDev::new(TWO_GROUPS);
-            *image.bytes.lock().unwrap() = snapshot.clone();
+            let image = snapshot.snapshot();
             let crash = std::sync::Arc::new(CrashDev {
                 inner: image.clone(),
                 budget: cut,
@@ -10032,9 +9981,9 @@ mod tests {
     // Features that may be read and may not be written
     // ---------------------------------------------------------------
 
-    /// A device that reads and writes like `MemDev` but reports itself
+    /// A device that reads and writes like `ImageDev` but reports itself
     /// read-only, so a mount takes the read-only path.
-    struct RoDev(std::sync::Arc<MemDev>);
+    struct RoDev(std::sync::Arc<ImageDev>);
 
     impl crate::block_io::BlockDevice for RoDev {
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
@@ -10056,7 +10005,7 @@ mod tests {
 
     /// Set an INCOMPAT bit on a formatted volume, fixing the superblock
     /// checksum so the result still mounts.
-    fn set_incompat_bit(dev: &std::sync::Arc<MemDev>, bit: u32) {
+    fn set_incompat_bit(dev: &std::sync::Arc<ImageDev>, bit: u32) {
         let mut sb = vec![0u8; 1024];
         dev.read_at(crate::superblock::SUPERBLOCK_OFFSET, &mut sb)
             .expect("read sb");
@@ -10092,18 +10041,16 @@ mod tests {
         fs.write_inode_raw(dir, &raw).unwrap();
     }
 
-    /// The image outside the primary superblock, which a mount's first write
-    /// marks not clean and its drop marks clean again.
-    fn outside_superblock(dev: &std::sync::Arc<MemDev>) -> Vec<u8> {
-        let mut bytes = dev.bytes.lock().unwrap().clone();
-        bytes[1024..2048].fill(0);
-        bytes
+    /// Whether two images agree outside the primary superblock, which a
+    /// mount's first write marks not clean and its drop marks clean again.
+    fn same_outside_superblock(a: &ImageDev, b: &ImageDev) -> bool {
+        a.differences(b, 1024).iter().all(|&unit| unit == 1024)
     }
 
     /// The inline-directory fixture of the #382 and #428 tests: `/a` and
     /// `/b` block directories, `/b/y` a file; `/a/sub` inline holding `f`,
     /// a second link to `/f2`; `/a/empty` inline and empty.
-    fn inline_dir_volume() -> std::sync::Arc<MemDev> {
+    fn inline_dir_volume() -> std::sync::Arc<ImageDev> {
         let dev = formatted();
         set_incompat_bit(&dev, crate::features::Incompat::INLINE_DATA.bits());
         let fs = mount(&dev);
@@ -10330,7 +10277,7 @@ mod tests {
     #[test]
     fn a_non_empty_inline_directory_is_not_removed() {
         let dev = inline_dir_volume();
-        let before = outside_superblock(&dev);
+        let before = dev.snapshot();
         let fs = mount(&dev);
         assert!(matches!(
             fs.apply_rmdir("/a/sub"),
@@ -10341,7 +10288,7 @@ mod tests {
             Err(Error::DirectoryNotEmpty)
         ));
         drop(fs);
-        assert!(outside_superblock(&dev) == before, "a refusal wrote");
+        assert!(same_outside_superblock(&dev, &before), "a refusal wrote");
         let fs = mount(&dev);
         assert_eq!(names_in(&fs, "/a/sub"), (vec!["f".into()], true));
     }
@@ -10359,9 +10306,8 @@ mod tests {
             fs.apply_setxattr("/x.txt", "user.second", b"2")
                 .expect("set");
         }
-        let image = fs_ext4_test_support::temp_path!("fs_ext4_lx_whole_{}.img", std::process::id());
-        std::fs::write(&image, &*dev.bytes.lock().unwrap()).expect("write image");
-        let c_image = std::ffi::CString::new(image.clone()).unwrap();
+        let image = dev.snapshot();
+        let c_image = std::ffi::CString::new(image.path_str()).unwrap();
         let c_path = std::ffi::CString::new("/x.txt").unwrap();
         unsafe {
             let handle = crate::capi::fs_ext4_mount(c_image.as_ptr());
@@ -10399,7 +10345,7 @@ mod tests {
             );
             crate::capi::fs_ext4_umount(handle);
         }
-        let _ = std::fs::remove_file(&image);
+        drop(image);
     }
 
     /// fsck repair is a write, and refuses what every other write refuses
@@ -10495,7 +10441,7 @@ mod tests {
     /// A device that turns writable after the mount, as the FSKit write FD
     /// does for a lazy mount.
     struct LaterWritable {
-        inner: std::sync::Arc<MemDev>,
+        inner: std::sync::Arc<ImageDev>,
         writable: std::sync::atomic::AtomicBool,
     }
 
@@ -10630,8 +10576,8 @@ mod tests {
     ///
     /// Returns the device and the payload the transaction will write to
     /// `REPLAY_TARGET_BLOCK`, which is what the caller checks for.
-    fn ext3_with_a_dirty_journal() -> (std::sync::Arc<MemDev>, Vec<u8>) {
-        let dev = MemDev::new(VOL);
+    fn ext3_with_a_dirty_journal() -> (std::sync::Arc<ImageDev>, Vec<u8>) {
+        let dev = ImageDev::new("fs", VOL);
         crate::mkfs::format_filesystem_with_flavor(
             dev.as_ref(),
             Some("replay"),
@@ -10714,7 +10660,7 @@ mod tests {
     ///
     /// Returns a bool rather than the block so a failure prints one line
     /// instead of two 4096-byte vectors.
-    fn destination_holds_the_payload(dev: &std::sync::Arc<MemDev>, payload: &[u8]) -> bool {
+    fn destination_holds_the_payload(dev: &std::sync::Arc<ImageDev>, payload: &[u8]) -> bool {
         let mut buf = vec![0u8; BS as usize];
         crate::block_io::BlockDevice::read_at(
             dev.as_ref(),
@@ -10985,7 +10931,7 @@ mod tests {
 
     const DECOY: [u8; 64] = [0xEE; 64];
 
-    fn ea_inode_volume() -> (std::sync::Arc<MemDev>, Vec<u8>) {
+    fn ea_inode_volume() -> (std::sync::Arc<ImageDev>, Vec<u8>) {
         let dev = formatted();
         let real: Vec<u8> = (0..64u8)
             .map(|i| i.wrapping_mul(7).wrapping_add(3))
@@ -11094,10 +11040,8 @@ mod tests {
 
         // And through the door the bug was reported at: the C entry point
         // must report the size, then write the name, instead of -1.
-        let image =
-            fs_ext4_test_support::temp_path!("fs_ext4_listxattr_{}.img", std::process::id());
-        std::fs::write(&image, &*dev.bytes.lock().unwrap()).expect("write image");
-        let c_image = std::ffi::CString::new(image.clone()).unwrap();
+        let image = dev.snapshot();
+        let c_image = std::ffi::CString::new(image.path_str()).unwrap();
         let c_path = std::ffi::CString::new("/subject.txt").unwrap();
         unsafe {
             let handle = crate::capi::fs_ext4_mount(c_image.as_ptr());
@@ -11120,7 +11064,7 @@ mod tests {
             );
             crate::capi::fs_ext4_umount(handle);
         }
-        let _ = std::fs::remove_file(&image);
+        drop(image);
     }
 
     /// The buffer-level parser cannot follow the pointer — it has no
@@ -11317,7 +11261,8 @@ mod tests {
             (leaf, inode.size)
         };
         // Break the leaf's checksum: the tail's last byte.
-        dev.bytes.lock().unwrap()[(leaf * BS as u64 + BS as u64 - 1) as usize] ^= 1;
+        let at = leaf * BS as u64 + BS as u64 - 1;
+        dev.write(at, &[dev.read(at, 1)[0] ^ 1]);
 
         let fs = mount(&dev);
         assert_eq!(
@@ -11360,7 +11305,8 @@ mod tests {
                 .expect("index")
                 .leaf_block
         };
-        dev.bytes.lock().unwrap()[(leaf * BS as u64 + BS as u64 - 1) as usize] ^= 1;
+        let at = leaf * BS as u64 + BS as u64 - 1;
+        dev.write(at, &[dev.read(at, 1)[0] ^ 1]);
 
         let fs = mount(&dev);
         let free_before = fs.sb.free_blocks_count;
@@ -11804,14 +11750,10 @@ mod tests {
             // Recovery runs on this mount.
             drop(mount(&dev));
 
-            let image = fs_ext4_test_support::temp_dir()
-                .join(format!("fs_ext4_symlink_orphan_{}.img", std::process::id()));
-            std::fs::write(&image, &*dev.bytes.lock().unwrap()).unwrap();
             let judged = fs_ext4_test_support::oracle("e2fsck")
                 .arg("-fn")
-                .arg(&image)
+                .arg(dev.path())
                 .judged();
-            let _ = std::fs::remove_file(&image);
             judged.clean("an orphaned fast symlink with an xattr block, recovered");
         }
 
@@ -11971,7 +11913,7 @@ mod tests {
         #[test]
         fn an_indirect_mapped_orphan_frees_its_data_and_indirect_blocks() {
             const EXT2_VOL: u64 = 32 * 1024 * 1024;
-            let dev = MemDev::new(EXT2_VOL);
+            let dev = ImageDev::new("fs", EXT2_VOL);
             crate::mkfs::format_filesystem_with_flavor(
                 dev.as_ref(),
                 Some("ext2orph"),
@@ -12024,16 +11966,10 @@ mod tests {
 
             // And e2fsck: a block left allocated with nothing mapping it is
             // exactly what its pass 5 reports.
-            let image = fs_ext4_test_support::temp_dir().join(format!(
-                "fs_ext4_indirect_orphan_{}.img",
-                std::process::id()
-            ));
-            std::fs::write(&image, &*dev.bytes.lock().unwrap()).unwrap();
             let judged = fs_ext4_test_support::oracle("e2fsck")
                 .arg("-fn")
-                .arg(&image)
+                .arg(dev.path())
                 .judged();
-            let _ = std::fs::remove_file(&image);
             judged.clean("an indirect-mapped orphan after its data is freed");
         }
     }
@@ -12049,7 +11985,7 @@ mod tests {
         const SMALL_BS: u32 = 2048;
         // Two 32 MiB groups and a partial third.
         const SMALL_VOL: u64 = 80 * 1024 * 1024;
-        let dev = MemDev::new(SMALL_VOL);
+        let dev = ImageDev::new("fs", SMALL_VOL);
         crate::mkfs::format_filesystem(dev.as_ref(), Some("uninit"), None, SMALL_VOL, SMALL_BS)
             .expect("format");
         let gi = 2usize;
@@ -12255,7 +12191,7 @@ mod tests {
         fs.extent_tree_runs(g, &gi).expect("g's extents")[0].0
     }
 
-    fn block_bytes(dev: &std::sync::Arc<MemDev>, block_nr: u64) -> Vec<u8> {
+    fn block_bytes(dev: &std::sync::Arc<ImageDev>, block_nr: u64) -> Vec<u8> {
         use crate::block_io::BlockDevice;
         let mut b = vec![0u8; BS as usize];
         dev.read_at(block_nr * BS as u64, &mut b)
@@ -12483,7 +12419,7 @@ mod tests {
 
     /// Set a RO_COMPAT bit on a formatted volume, fixing the superblock
     /// checksum so the result still mounts.
-    fn set_ro_compat_bit(dev: &std::sync::Arc<MemDev>, bit: u32) {
+    fn set_ro_compat_bit(dev: &std::sync::Arc<ImageDev>, bit: u32) {
         let mut sb = vec![0u8; 1024];
         dev.read_at(crate::superblock::SUPERBLOCK_OFFSET, &mut sb)
             .expect("read sb");
@@ -12763,7 +12699,7 @@ mod tests {
 
         /// A volume with `/d` inline: `x` and `sub` in `i_block`, `zz` in
         /// the continuation. Returns the device and the inode numbers.
-        fn volume() -> (std::sync::Arc<MemDev>, u32, u32, u32, u32) {
+        fn volume() -> (std::sync::Arc<ImageDev>, u32, u32, u32, u32) {
             let dev = formatted();
             set_incompat_bit(&dev, crate::features::Incompat::INLINE_DATA.bits());
             let fs = mount(&dev);
@@ -12803,10 +12739,8 @@ mod tests {
         fn readdir_lists_the_synthesised_dots_the_block_entries_and_the_continuation() {
             use std::ffi::{CStr, CString};
             let (dev, d, x, sub, zz) = volume();
-            let image = fs_ext4_test_support::temp_dir()
-                .join(format!("fs_ext4_inline_readdir_{}.img", std::process::id()));
-            std::fs::write(&image, &*dev.bytes.lock().unwrap()).unwrap();
-            let path = CString::new(image.to_str().unwrap()).unwrap();
+            let image = dev.snapshot();
+            let path = CString::new(image.path_str()).unwrap();
             let mut listed = Vec::new();
             let err = unsafe {
                 let fs = crate::capi::fs_ext4_mount(path.as_ptr());
@@ -12836,7 +12770,7 @@ mod tests {
                 crate::capi::fs_ext4_umount(fs);
                 err
             };
-            let _ = std::fs::remove_file(&image);
+            drop(image);
             assert_eq!(err, None, "dir_open /d");
             listed.sort();
             let mut want: Vec<(String, u32)> =

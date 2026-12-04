@@ -15,51 +15,23 @@
 //! from `mke2fs` 1.47.0, and `tests/mkfs_inode_count_oracle.rs` holds the
 //! rounding and the clamp to it.
 //!
-//! In-memory volumes: no fixture, no VM.
+//! Scratch volumes on disk: no fixture, no VM.
 
 use fs_ext4::block_io::BlockDevice;
 use fs_ext4::error::{Error, Result};
 use fs_ext4::features::FsFlavor;
 use fs_ext4::mkfs::{self, FormatOptions};
 use fs_ext4::Filesystem;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-struct MemDev {
-    bytes: Mutex<Vec<u8>>,
-}
+use crate::image_device::ImageDev;
 
-impl BlockDevice for MemDev {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        buf.copy_from_slice(&b[start..start + buf.len()]);
-        Ok(())
-    }
-    fn size_bytes(&self) -> u64 {
-        self.bytes.lock().unwrap().len() as u64
-    }
-    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
-        let mut b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        b[start..start + buf.len()].copy_from_slice(buf);
-        Ok(())
-    }
-    fn flush(&self) -> Result<()> {
-        Ok(())
-    }
-    fn is_writable(&self) -> bool {
-        true
-    }
-}
-
-fn device(size: u64) -> Arc<MemDev> {
-    Arc::new(MemDev {
-        bytes: Mutex::new(vec![0u8; size as usize]),
-    })
+fn device(size: u64) -> Arc<ImageDev> {
+    ImageDev::new("mkfs-inode-count", size)
 }
 
 fn format(
-    dev: &MemDev,
+    dev: &ImageDev,
     flavor: FsFlavor,
     block_size: u32,
     inodes_count: Option<u32>,
@@ -201,10 +173,7 @@ fn refused(tag: &str, flavor: FsFlavor, block_size: u32, size: u64, requested: u
     let err = format(&dev, flavor, block_size, Some(requested))
         .expect_err(&format!("[{tag}] {requested} inodes must be refused"));
     assert!(matches!(err, Error::InvalidArgument(_)), "[{tag}] {err:?}");
-    assert!(
-        dev.bytes.lock().unwrap().iter().all(|&b| b == 0),
-        "[{tag}] a refused format writes nothing"
-    );
+    assert!(dev.all_zero(), "[{tag}] a refused format writes nothing");
 }
 
 #[test]

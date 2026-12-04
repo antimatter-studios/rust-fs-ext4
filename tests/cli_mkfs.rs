@@ -10,22 +10,27 @@ use crate::cli_support;
 use cli_support::*;
 use fs_ext4::block_io::FileDevice;
 use fs_ext4::fs::Filesystem;
+use fs_ext4_test_support::ScratchImage;
 use std::{io::Write, sync::Arc};
 
 const SIZE: u64 = 32 << 20;
 
-/// The image still holds exactly `pattern`: same length and same bytes, compared in bounded chunks.
-fn assert_image_unchanged(img: &str, pattern: &[u8], context: &str) {
-    let length = std::fs::metadata(img).unwrap().len();
-    assert_eq!(length, pattern.len() as u64, "{context}");
-    assert_eq!(
-        fs_ext4_test_support::first_different_offset_from_bytes(pattern, img).unwrap(),
-        None,
-        "{context}"
-    );
-}
-
 const UUID: &str = "deadbeef-cafe-1234-5678-0123456789ab";
+
+/// The image still holds exactly `length` bytes of `byte`: same length and
+/// same bytes, compared 1 MiB at a time.
+fn assert_image_unchanged(img: &str, byte: u8, length: u64, context: &str) {
+    assert_eq!(std::fs::metadata(img).unwrap().len(), length, "{context}");
+    let mut first_different = None;
+    let mut at = 0u64;
+    while at < length && first_different.is_none() {
+        let count = (length - at).min(1 << 20) as usize;
+        let chunk = fs_ext4_test_support::read_file_range(img, at, count).unwrap();
+        first_different = chunk.iter().position(|&b| b != byte).map(|i| at + i as u64);
+        at += count as u64;
+    }
+    assert_eq!(first_different, None, "{context}");
+}
 
 fn mount(path: &str) -> Filesystem {
     let dev = FileDevice::open(path).expect("open image");
@@ -217,33 +222,34 @@ fn dash_n_sets_the_inode_count() {
 
 #[test]
 fn a_bad_inode_count_is_a_usage_error_before_the_device_is_opened() {
+    // One image for every case: each asserts that it left the bytes alone.
+    let image = ScratchImage::new("badinodes", SIZE);
+    let img = image.path_str();
+    write_repeated(img, 0xAA, SIZE);
     for bad in ["0", "-5", "lots", "4294967296"] {
-        let img = image_path(&format!("badinodes{bad}"));
-        let pattern = vec![0xAAu8; SIZE as usize];
-        std::fs::write(&img, &pattern).unwrap();
-        let out = tool("mkfs.ext4").args(["-N", bad, &img]).output().unwrap();
+        let out = tool("mkfs.ext4").args(["-N", bad, img]).output().unwrap();
         assert_eq!(out.status.code(), Some(2), "{bad}: {}", stderr(&out));
         assert!(
             !stderr(&out).contains("formatting"),
             "{bad}: {}",
             stderr(&out)
         );
-        assert_image_unchanged(&img, &pattern, "{bad}");
+        assert_image_unchanged(img, 0xAA, SIZE, "{bad}");
     }
 }
 
 #[test]
 fn an_inode_count_the_layout_cannot_hold_is_refused_and_writes_nothing() {
     // One 4 KiB group's bitmap block covers 32768 inodes.
-    let img = image_path("toomanyinodes");
-    let pattern = vec![0xAAu8; SIZE as usize];
-    std::fs::write(&img, &pattern).unwrap();
+    let image = ScratchImage::new("toomanyinodes", SIZE);
+    let img = image.path_str();
+    write_repeated(img, 0xAA, SIZE);
     let out = tool("mkfs.ext4")
-        .args(["-N", "40000", &img])
+        .args(["-N", "40000", img])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
-    assert_image_unchanged(&img, &pattern, "");
+    assert_image_unchanged(img, 0xAA, SIZE, "");
 }
 
 /// `-i` / `--bytes-per-inode` sets the ratio, as for mke2fs: 32 MiB at one
@@ -269,17 +275,18 @@ fn dash_i_sets_the_bytes_per_inode() {
 
 #[test]
 fn a_bad_bytes_per_inode_is_a_usage_error_before_the_device_is_opened() {
+    // One image for every case: each asserts that it left the bytes alone.
+    let image = ScratchImage::new("badratio", SIZE);
+    let img = image.path_str();
+    write_repeated(img, 0xAA, SIZE);
     for bad in ["0", "1023", "67108865", "lots"] {
-        let img = image_path(&format!("badratio{bad}"));
-        let pattern = vec![0xAAu8; SIZE as usize];
-        std::fs::write(&img, &pattern).unwrap();
-        let out = tool("mkfs.ext4").args(["-i", bad, &img]).output().unwrap();
+        let out = tool("mkfs.ext4").args(["-i", bad, img]).output().unwrap();
         assert_eq!(out.status.code(), Some(2), "{bad}: {}", stderr(&out));
         assert!(
             !stderr(&out).contains("formatting"),
             "{bad}: {}",
             stderr(&out)
         );
-        assert_image_unchanged(&img, &pattern, bad);
+        assert_image_unchanged(img, 0xAA, SIZE, bad);
     }
 }

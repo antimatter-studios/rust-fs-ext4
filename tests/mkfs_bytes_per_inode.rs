@@ -6,7 +6,7 @@
 //! that needs more inodes in a group than its bitmap block can track, is
 //! refused before anything is written.
 //!
-//! Sparse in-memory volumes: no fixture, no VM.
+//! Sparse scratch volumes on disk: no fixture, no VM.
 
 use fs_ext4::error::{Error, Result};
 use fs_ext4::features::FsFlavor;

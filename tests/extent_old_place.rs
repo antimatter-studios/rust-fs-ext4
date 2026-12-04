@@ -3,55 +3,26 @@
 //! it, and `fsck.ext4` and the salvage walk say Linux refuses it. `fsck.ext4 -y`
 //! rewrites it, every leaf and index node, once the rest of the block is checked.
 //!
-//! Volumes are in memory, 16 MiB at 2 KiB blocks. `tests/extent_block_checksum_oracle.rs`
+//! Volumes use sparse scratch files, 16 MiB at 2 KiB blocks. `tests/extent_block_checksum_oracle.rs`
 //! asks e2fsprogs about the repaired result.
 
+use crate::image_device::ImageDev;
 use fs_core::FileDevice;
 use fs_ext4::block_io::BlockDevice;
 use fs_ext4::checksum::{linux_crc32c, ExtentTailPlace};
 use fs_ext4::fsck::{audit, audit_with_repair, Anomaly};
 use fs_ext4::salvage::{find_superblock, group_descriptors, map_inode, read_inode, DamageKind};
 use fs_ext4::{Error, Filesystem};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-struct Mem(Mutex<Vec<u8>>);
-
-impl BlockDevice for Mem {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> fs_ext4::Result<()> {
-        let bytes = self.0.lock().unwrap();
-        let at = offset as usize;
-        let from = bytes.get(at..at + buf.len()).ok_or(Error::OutOfBounds)?;
-        buf.copy_from_slice(from);
-        Ok(())
-    }
-    fn write_at(&self, offset: u64, buf: &[u8]) -> fs_ext4::Result<()> {
-        let mut bytes = self.0.lock().unwrap();
-        let at = offset as usize;
-        let to = bytes
-            .get_mut(at..at + buf.len())
-            .ok_or(Error::OutOfBounds)?;
-        to.copy_from_slice(buf);
-        Ok(())
-    }
-    fn size_bytes(&self) -> u64 {
-        self.0.lock().unwrap().len() as u64
-    }
-    fn is_writable(&self) -> bool {
-        true
-    }
-    fn flush(&self) -> fs_ext4::Result<()> {
-        Ok(())
-    }
-}
-
-fn volume(bs: u32) -> Arc<Mem> {
+fn volume(bs: u32) -> Arc<ImageDev> {
     let bytes = (bs as usize * 8192).clamp(8 << 20, 64 << 20);
-    let disk = Arc::new(Mem(Mutex::new(vec![0; bytes])));
+    let disk = ImageDev::new("extent-old-place", bytes as u64);
     fs_ext4::mkfs::format_filesystem(&*disk, None, Some([7; 16]), bytes as u64, bs).unwrap();
     disk
 }
 
-fn mount(disk: &Arc<Mem>) -> Filesystem {
+fn mount(disk: &Arc<ImageDev>) -> Filesystem {
     Filesystem::mount(disk.clone() as Arc<dyn BlockDevice>).unwrap()
 }
 
@@ -75,7 +46,7 @@ fn nodes(fs: &Filesystem, ino: u32) -> Vec<u64> {
 }
 
 /// Put `block`'s sum where releases up to v0.8.0 put it: the block's last four bytes.
-fn to_old_place(disk: &Arc<Mem>, fs: &Filesystem, ino: u32, block: u64) {
+fn to_old_place(disk: &Arc<ImageDev>, fs: &Filesystem, ino: u32, block: u64) {
     let bs = fs.sb.block_size() as usize;
     let generation = fs.read_inode_verified(ino).unwrap().0.generation;
     let mut bytes = vec![0; bs];
@@ -93,7 +64,7 @@ fn to_old_place(disk: &Arc<Mem>, fs: &Filesystem, ino: u32, block: u64) {
     disk.write_at(block * bs as u64, &bytes).unwrap();
 }
 
-fn place(disk: &Arc<Mem>, fs: &Filesystem, ino: u32, block: u64) -> ExtentTailPlace {
+fn place(disk: &Arc<ImageDev>, fs: &Filesystem, ino: u32, block: u64) -> ExtentTailPlace {
     let bs = fs.sb.block_size() as usize;
     let generation = fs.read_inode_verified(ino).unwrap().0.generation;
     let mut bytes = vec![0; bs];
@@ -201,16 +172,11 @@ fn the_salvage_walk_says_linux_refuses_the_block() {
     let fs = mount(&disk);
     let block = nodes(&fs, ino)[0];
     to_old_place(&disk, &fs, ino, block);
-    let bytes = disk.0.lock().unwrap().clone();
-    let path = fs_ext4_test_support::temp_dir()
-        .join(format!("extent-old-place-{}.img", std::process::id()));
-    std::fs::write(&path, bytes).unwrap();
-    let source = FileDevice::open(&path).unwrap();
+    let source = FileDevice::open(disk.path()).unwrap();
     let sb = find_superblock(&source).unwrap().superblock.unwrap();
     let descriptors = group_descriptors(&source, &sb, 0);
     let record = read_inode(&source, &sb, &descriptors, ino).unwrap();
     let map = map_inode(&source, &sb, &record);
-    std::fs::remove_file(&path).unwrap();
     let said: Vec<_> = map
         .faults
         .iter()

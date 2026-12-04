@@ -163,3 +163,25 @@ fn streaming_sha256_matches_known_vectors_and_multichunk_inputs() {
     fs::write(&image, &bytes).unwrap();
     assert_eq!(sha256_file(&image).unwrap(), sha256_hex(&bytes));
 }
+
+/// Zeros over a hole are not written, and zeros over data are: both read back.
+#[test]
+fn zeros_written_to_a_scratch_image_read_back_as_zeros() {
+    const LEN: usize = 8 << 20;
+    let image = fs_ext4_test_support::ScratchImage::new("zeros", LEN as u64);
+    image.write(0, &vec![0; LEN]);
+    assert!(image.all_zero());
+
+    // A nonzero run inside a large write, then zeros over half of it.
+    let mut bytes = vec![0; 1 << 20];
+    bytes[100_000..300_000].fill(0xA5);
+    image.write(4096, &bytes);
+    assert!(image.read(4096, bytes.len()) == bytes);
+    let copy = image.snapshot();
+    assert!(copy.same_as(&image));
+
+    image.write(4096, &vec![0; 200_000]);
+    bytes[..200_000].fill(0);
+    assert!(image.read(4096, bytes.len()) == bytes);
+    assert!(copy.first_difference(&image) == Some(4096 + 100_000));
+}

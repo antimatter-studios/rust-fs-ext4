@@ -24,7 +24,10 @@ const UUID: [u8; 16] = [
     0x6a, 0x1e, 0x77, 0x02, 0x3c, 0x9d, 0x4b, 0x51, 0x8e, 0x20, 0x11, 0xf4, 0x5a, 0x09, 0xc3, 0x7d,
 ];
 
-/// A volume held in memory, as a browser host holds one.
+/// A volume held in memory, as a browser host holds one. It stays in
+/// memory: `wasm32-unknown-unknown` has no file system (`std::fs` returns
+/// `Unsupported` there), so the on-disk scratch images every other test
+/// uses cannot exist on this target, and 16 MiB is the browser's own cost.
 struct MemDev {
     bytes: Mutex<Vec<u8>>,
 }

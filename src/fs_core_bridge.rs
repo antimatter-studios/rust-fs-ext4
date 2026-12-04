@@ -171,7 +171,8 @@ mod tests {
     use std::sync::Mutex;
 
     /// Trivial in-memory `fs_core::BlockDevice` for testing the inbound
-    /// adapter without dragging in a real qcow2 fixture.
+    /// adapter without dragging in a real qcow2 fixture. In memory on
+    /// purpose: 4 KiB at most, a few bytes to round-trip, not an image.
     struct InMemoryFsCore(Mutex<Vec<u8>>);
 
     impl fs_core::BlockRead for InMemoryFsCore {

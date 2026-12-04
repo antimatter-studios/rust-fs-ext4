@@ -11,48 +11,20 @@
 //! first needs the root promoted, the second has to descend the tree the
 //! first built. `e2fsck -fn` in the harness VM judges the result.
 
-use fs_ext4::block_io::BlockDevice;
-use fs_ext4::error::Result;
 use fs_ext4::extent;
 use fs_ext4::file_io;
 use fs_ext4::fs::Filesystem;
 use fs_ext4::mkfs;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use crate::image_device::ImageDev;
 
 const BLOCK_SIZE: u32 = 4096;
 const BS: u64 = BLOCK_SIZE as u64;
 const IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 
-struct MemDev {
-    bytes: Mutex<Vec<u8>>,
-}
-
-impl BlockDevice for MemDev {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        buf.copy_from_slice(&b[start..start + buf.len()]);
-        Ok(())
-    }
-    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
-        let mut b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        b[start..start + buf.len()].copy_from_slice(buf);
-        Ok(())
-    }
-    fn size_bytes(&self) -> u64 {
-        IMAGE_BYTES
-    }
-    fn is_writable(&self) -> bool {
-        true
-    }
-    fn flush(&self) -> Result<()> {
-        Ok(())
-    }
-}
-
 /// The superblock's free-block count, as a fresh mount reads it.
-fn free_blocks(dev: &Arc<MemDev>) -> u64 {
+fn free_blocks(dev: &Arc<ImageDev>) -> u64 {
     Filesystem::mount(dev.clone())
         .expect("mount")
         .sb
@@ -76,9 +48,7 @@ fn assert_preallocated(fs: &Filesystem, root: &[u8], first: u64, count: u64, wha
 
 #[test]
 fn fallocate_promotes_a_full_inline_root_and_descends_a_deep_one() {
-    let dev = Arc::new(MemDev {
-        bytes: Mutex::new(vec![0u8; IMAGE_BYTES as usize]),
-    });
+    let dev = ImageDev::new("fallocate-past-four-extents", IMAGE_BYTES);
     mkfs::format_filesystem(dev.as_ref(), None, None, IMAGE_BYTES, BLOCK_SIZE).expect("mkfs");
     let fs = Filesystem::mount(dev.clone()).expect("mount");
     let ino = fs.apply_create("/f", 0o644).expect("create");
@@ -126,8 +96,5 @@ fn fallocate_promotes_a_full_inline_root_and_descends_a_deep_one() {
     let report = fs_ext4::fsck::audit(&fs, u32::MAX, u32::MAX).expect("audit");
     assert!(report.is_clean(), "audit: {:?}", report.anomalies);
     drop(fs);
-    let image = fs_ext4_test_support::temp_path!("fs_ext4_falloc_five_{}.img", std::process::id());
-    std::fs::write(&image, &*dev.bytes.lock().unwrap()).unwrap();
-    fs_ext4_test_support::assert_e2fsck_clean(&image, "fallocate past four extents");
-    let _ = std::fs::remove_file(&image);
+    fs_ext4_test_support::assert_e2fsck_clean(dev.path_str(), "fallocate past four extents");
 }

@@ -484,40 +484,7 @@ fn coalesce_runs(sorted: &[u64]) -> Vec<FreeRun> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block_io::BlockDevice;
-    use std::sync::Mutex;
-
-    /// In-memory block device for tests. Mirrors the helper in `indirect.rs`
-    /// — kept local rather than shared because both modules want to stay
-    /// usable as standalone units.
-    struct MemDev {
-        data: Mutex<Vec<u8>>,
-    }
-
-    impl MemDev {
-        fn new(size: usize) -> Self {
-            Self {
-                data: Mutex::new(vec![0u8; size]),
-            }
-        }
-        fn write_block(&self, block_no: u64, block_size: u32, contents: &[u8]) {
-            let mut d = self.data.lock().unwrap();
-            let off = (block_no as usize) * (block_size as usize);
-            d[off..off + contents.len()].copy_from_slice(contents);
-        }
-    }
-
-    impl BlockDevice for MemDev {
-        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-            let d = self.data.lock().unwrap();
-            let start = offset as usize;
-            buf.copy_from_slice(&d[start..start + buf.len()]);
-            Ok(())
-        }
-        fn size_bytes(&self) -> u64 {
-            self.data.lock().unwrap().len() as u64
-        }
-    }
+    use crate::test_image::ImageDev;
 
     /// Bump-allocator: returns sequential block numbers starting at `next`.
     fn make_alloc(start: u64) -> impl FnMut() -> Result<u64> {
@@ -707,7 +674,7 @@ mod tests {
     #[test]
     fn collect_for_free_walks_tree_and_coalesces_runs() {
         let bs = 1024u32; // ppb = 256
-        let dev = MemDev::new(1024 * 4096);
+        let dev = ImageDev::new("indirect-mut", 1024 * 4096);
 
         // Build an i_block with:
         // - direct[0..5] = blocks 100..105 (contiguous run)
@@ -717,7 +684,7 @@ mod tests {
         write_u32_le(&mut indirect, 0, 200);
         write_u32_le(&mut indirect, 1, 201);
         write_u32_le(&mut indirect, 2, 202);
-        dev.write_block(50, bs, &indirect);
+        dev.write(50 * u64::from(bs), &indirect);
 
         let mut i_block = [0u8; 60];
         for i in 0..5 {
@@ -727,7 +694,7 @@ mod tests {
         write_u32_le(&mut i_block, 12, 50);
 
         // 12 direct + 3 single = 15 logical blocks of file content.
-        let freed = collect_for_free(&i_block, bs, 15, &dev).unwrap();
+        let freed = collect_for_free(&i_block, bs, 15, &*dev).unwrap();
 
         // Indirect tree: just block 50.
         assert_eq!(freed.indirect_blocks, vec![50]);
@@ -747,13 +714,13 @@ mod tests {
     #[test]
     fn collect_for_free_skips_sparse_holes() {
         let bs = 1024u32;
-        let dev = MemDev::new(1024 * 64);
+        let dev = ImageDev::new("indirect-mut", 1024 * 64);
         // i_block[0]=100, [1]=0 (hole), [2]=102, no indirect tiers used.
         let mut i_block = [0u8; 60];
         write_u32_le(&mut i_block, 0, 100);
         write_u32_le(&mut i_block, 2, 102);
 
-        let freed = collect_for_free(&i_block, bs, 12, &dev).unwrap();
+        let freed = collect_for_free(&i_block, bs, 12, &*dev).unwrap();
         assert!(freed.indirect_blocks.is_empty());
         // Two singletons (100 and 102 — not contiguous).
         assert_eq!(
@@ -768,32 +735,32 @@ mod tests {
     #[test]
     fn collect_for_free_zero_size_yields_nothing() {
         let bs = 1024u32;
-        let dev = MemDev::new(1024 * 64);
+        let dev = ImageDev::new("indirect-mut", 1024 * 64);
         let mut i_block = [0u8; 60];
         // Set some pointers; they should be ignored when expected_data_blocks=0.
         for i in 0..12 {
             write_u32_le(&mut i_block, i, 100 + i as u32);
         }
-        let freed = collect_for_free(&i_block, bs, 0, &dev).unwrap();
+        let freed = collect_for_free(&i_block, bs, 0, &*dev).unwrap();
         assert!(freed.indirect_blocks.is_empty());
         assert!(freed.data_runs.is_empty());
     }
 
     #[test]
     fn round_trip_plan_then_collect() {
-        // Ensure plan_contiguous output, when persisted into a MemDev, is
+        // Ensure plan_contiguous output, when persisted into a scratch image, is
         // walked correctly by collect_for_free — same set of physical blocks
         // come out (data + indirect).
         let bs = 1024u32; // ppb = 256
         let count = 271u32; // 12 direct + 256 single + 3 double
         let plan = plan_contiguous(count, 5_000, bs, make_alloc(99_000)).unwrap();
 
-        let dev = MemDev::new(1024 * 200_000);
+        let dev = ImageDev::new("indirect-mut", 1024 * 200_000);
         for (blk, buf) in &plan.block_writes {
-            dev.write_block(*blk, bs, buf);
+            dev.write(*blk * u64::from(bs), buf);
         }
 
-        let freed = collect_for_free(&plan.i_block, bs, count, &dev).unwrap();
+        let freed = collect_for_free(&plan.i_block, bs, count, &*dev).unwrap();
 
         // Indirect blocks should match exactly (up to sort order).
         let mut got_indirect = freed.indirect_blocks.clone();

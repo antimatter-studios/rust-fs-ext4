@@ -4,111 +4,33 @@
 //! entry point refuses a null handle, mounts a real volume, and reaches its
 //! own mount variant -- the one thing the shared body could get backwards.
 //!
-//! The volume is formatted in memory, so this needs no fixture and no VM.
+//! The volume is formatted into a scratch image, so this needs no fixture
+//! and no VM.
 
+use fs_ext4::block_io::FileDevice;
 use fs_ext4::capi::*;
 use std::ffi::CStr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use crate::image_device::ImageDev;
 
 const VOL: u64 = 16 * 1024 * 1024;
 /// POSIX `EINVAL`, the same on every platform this builds for.
 const EINVAL: i32 = 22;
 
-/// One in-memory byte buffer, readable as both this crate's device (to
-/// format it) and `fs_core`'s (to hand it over as an `FsCoreDevice`).
-struct Mem(Mutex<Vec<u8>>);
-
-impl Mem {
-    fn copy(&self, offset: u64, buf: &mut [u8]) -> bool {
-        let b = self.0.lock().unwrap();
-        let start = offset as usize;
-        match b.get(start..start + buf.len()) {
-            Some(src) => {
-                buf.copy_from_slice(src);
-                true
-            }
-            None => false,
-        }
-    }
-
-    fn store(&self, offset: u64, buf: &[u8]) -> bool {
-        let mut b = self.0.lock().unwrap();
-        let start = offset as usize;
-        match b.get_mut(start..start + buf.len()) {
-            Some(dst) => {
-                dst.copy_from_slice(buf);
-                true
-            }
-            None => false,
-        }
-    }
+/// The volume, on disk, handed over as an `FsCoreDevice` through the
+/// library's own file device. The caller keeps `image` for as long as the
+/// handle is open.
+fn handle(image: &ImageDev) -> *mut fs_core::ffi::FsCoreDevice {
+    let device = FileDevice::open_path_rw(image.path()).expect("open the scratch image");
+    fs_core::ffi::FsCoreDevice::into_handle(Arc::new(device))
 }
 
-impl fs_ext4::block_io::BlockDevice for Mem {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> fs_ext4::Result<()> {
-        if self.copy(offset, buf) {
-            Ok(())
-        } else {
-            Err(fs_ext4::Error::Corrupt("Mem: read past end"))
-        }
-    }
-    fn size_bytes(&self) -> u64 {
-        self.0.lock().unwrap().len() as u64
-    }
-    fn write_at(&self, offset: u64, buf: &[u8]) -> fs_ext4::Result<()> {
-        if self.store(offset, buf) {
-            Ok(())
-        } else {
-            Err(fs_ext4::Error::Corrupt("Mem: write past end"))
-        }
-    }
-    fn is_writable(&self) -> bool {
-        true
-    }
-}
-
-impl fs_core::BlockRead for Mem {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> fs_core::Result<()> {
-        if self.copy(offset, buf) {
-            Ok(())
-        } else {
-            Err(fs_core::Error::ShortRead {
-                offset,
-                want: buf.len(),
-                got: 0,
-            })
-        }
-    }
-    fn size_bytes(&self) -> u64 {
-        self.0.lock().unwrap().len() as u64
-    }
-}
-
-impl fs_core::BlockDevice for Mem {
-    fn write_at(&self, offset: u64, buf: &[u8]) -> fs_core::Result<()> {
-        if self.store(offset, buf) {
-            Ok(())
-        } else {
-            Err(fs_core::Error::ShortRead {
-                offset,
-                want: buf.len(),
-                got: 0,
-            })
-        }
-    }
-    fn is_writable(&self) -> bool {
-        true
-    }
-}
-
-fn handle(bytes: Vec<u8>) -> *mut fs_core::ffi::FsCoreDevice {
-    fs_core::ffi::FsCoreDevice::into_handle(Arc::new(Mem(Mutex::new(bytes))))
-}
-
-fn formatted() -> Vec<u8> {
-    let mem = Mem(Mutex::new(vec![0u8; VOL as usize]));
-    fs_ext4::mkfs::format_filesystem(&mem, Some("fscore"), None, VOL, 4096).expect("format");
-    mem.0.into_inner().unwrap()
+fn formatted() -> Arc<ImageDev> {
+    let dev = ImageDev::new("capi-fs-core-mount", VOL);
+    fs_ext4::mkfs::format_filesystem(dev.as_ref(), Some("fscore"), None, VOL, 4096)
+        .expect("format");
+    dev
 }
 
 fn last_error() -> String {
@@ -145,7 +67,8 @@ fn a_null_handle_is_refused_with_einval() {
 #[test]
 fn a_formatted_volume_mounts_through_either_entry_point() {
     for (name, mount, _) in ENTRY_POINTS {
-        let h = handle(formatted());
+        let image = formatted();
+        let h = handle(&image);
         let fs = unsafe { mount(h) };
         assert!(!fs.is_null(), "{name}: {}", last_error());
         assert_eq!(fs_ext4_last_errno(), 0, "{name}");
@@ -165,7 +88,8 @@ fn a_formatted_volume_mounts_through_either_entry_point() {
 #[test]
 fn each_entry_point_reaches_its_own_mount_variant() {
     for (name, mount, context) in ENTRY_POINTS {
-        let h = handle(vec![0u8; VOL as usize]);
+        let image = ImageDev::new("capi-fs-core-zeroed", VOL);
+        let h = handle(&image);
         let fs = unsafe { mount(h) };
         assert!(fs.is_null(), "{name} mounted a zeroed device");
         let err = last_error();

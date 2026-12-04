@@ -215,39 +215,7 @@ pub fn lookup(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block_io::BlockDevice;
-    use std::sync::Mutex;
-
-    /// In-memory block device for unit tests.
-    struct MemDev {
-        data: Mutex<Vec<u8>>,
-    }
-
-    impl MemDev {
-        fn new(size: usize) -> Self {
-            Self {
-                data: Mutex::new(vec![0u8; size]),
-            }
-        }
-
-        fn write_block(&self, block_no: u64, block_size: u32, contents: &[u8]) {
-            let mut d = self.data.lock().unwrap();
-            let off = (block_no as usize) * (block_size as usize);
-            d[off..off + contents.len()].copy_from_slice(contents);
-        }
-    }
-
-    impl BlockDevice for MemDev {
-        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-            let d = self.data.lock().unwrap();
-            let start = offset as usize;
-            buf.copy_from_slice(&d[start..start + buf.len()]);
-            Ok(())
-        }
-        fn size_bytes(&self) -> u64 {
-            self.data.lock().unwrap().len() as u64
-        }
-    }
+    use crate::test_image::ImageDev;
 
     /// Build an `i_block` with the given 15 pointers.
     fn make_iblock(ptrs: [u32; 15]) -> [u8; 60] {
@@ -270,7 +238,7 @@ mod tests {
     #[test]
     fn direct_pointer_lookup() {
         let bs = 1024u32;
-        let dev = MemDev::new(1024 * 64);
+        let dev = ImageDev::new("indirect", 1024 * 64);
         let mut cache = IndirectCache::new();
 
         // Direct[0] = block 100, Direct[5] = block 105, rest sparse.
@@ -280,22 +248,22 @@ mod tests {
         let i_block = make_iblock(ptrs);
 
         assert_eq!(
-            lookup(&i_block, &dev, bs, 0, &mut cache).unwrap(),
+            lookup(&i_block, &*dev, bs, 0, &mut cache).unwrap(),
             Some(100)
         );
         assert_eq!(
-            lookup(&i_block, &dev, bs, 5, &mut cache).unwrap(),
+            lookup(&i_block, &*dev, bs, 5, &mut cache).unwrap(),
             Some(105)
         );
         // Direct[1] is zero → sparse hole.
-        assert_eq!(lookup(&i_block, &dev, bs, 1, &mut cache).unwrap(), None);
-        assert_eq!(lookup(&i_block, &dev, bs, 11, &mut cache).unwrap(), None);
+        assert_eq!(lookup(&i_block, &*dev, bs, 1, &mut cache).unwrap(), None);
+        assert_eq!(lookup(&i_block, &*dev, bs, 11, &mut cache).unwrap(), None);
     }
 
     #[test]
     fn single_indirect_lookup() {
         let bs = 1024u32; // ppb = 256
-        let dev = MemDev::new(1024 * 1024);
+        let dev = ImageDev::new("indirect", 1024 * 1024);
         let mut cache = IndirectCache::new();
 
         // i_block[12] = single-indirect at block 50; that block holds 256
@@ -304,7 +272,7 @@ mod tests {
         indirect_ptrs[0] = 200;
         indirect_ptrs[3] = 203;
         indirect_ptrs[255] = 455;
-        dev.write_block(50, bs, &pack_ptrs(&indirect_ptrs, bs));
+        dev.write(50 * u64::from(bs), &pack_ptrs(&indirect_ptrs, bs));
 
         let mut ptrs = [0u32; 15];
         ptrs[12] = 50;
@@ -312,19 +280,19 @@ mod tests {
 
         // logical 12 = single[0] = 200
         assert_eq!(
-            lookup(&i_block, &dev, bs, 12, &mut cache).unwrap(),
+            lookup(&i_block, &*dev, bs, 12, &mut cache).unwrap(),
             Some(200)
         );
         // logical 15 = single[3] = 203
         assert_eq!(
-            lookup(&i_block, &dev, bs, 15, &mut cache).unwrap(),
+            lookup(&i_block, &*dev, bs, 15, &mut cache).unwrap(),
             Some(203)
         );
         // logical 13 = single[1] = 0 → hole
-        assert_eq!(lookup(&i_block, &dev, bs, 13, &mut cache).unwrap(), None);
+        assert_eq!(lookup(&i_block, &*dev, bs, 13, &mut cache).unwrap(), None);
         // logical 12+255 = single[255] = 455
         assert_eq!(
-            lookup(&i_block, &dev, bs, 12 + 255, &mut cache).unwrap(),
+            lookup(&i_block, &*dev, bs, 12 + 255, &mut cache).unwrap(),
             Some(455)
         );
     }
@@ -332,19 +300,19 @@ mod tests {
     #[test]
     fn single_indirect_zero_pointer_is_hole() {
         let bs = 1024u32;
-        let dev = MemDev::new(1024 * 64);
+        let dev = ImageDev::new("indirect", 1024 * 64);
         let mut cache = IndirectCache::new();
 
         // i_block[12] = 0 → entire single-indirect tier is a hole.
         let i_block = make_iblock([0u32; 15]);
-        assert_eq!(lookup(&i_block, &dev, bs, 12, &mut cache).unwrap(), None);
-        assert_eq!(lookup(&i_block, &dev, bs, 200, &mut cache).unwrap(), None);
+        assert_eq!(lookup(&i_block, &*dev, bs, 12, &mut cache).unwrap(), None);
+        assert_eq!(lookup(&i_block, &*dev, bs, 200, &mut cache).unwrap(), None);
     }
 
     #[test]
     fn double_indirect_lookup() {
         let bs = 1024u32; // ppb = 256
-        let dev = MemDev::new(1024 * 4096);
+        let dev = ImageDev::new("indirect", 1024 * 4096);
         let mut cache = IndirectCache::new();
 
         // i_block[13] = double-indirect at block 70.
@@ -353,15 +321,15 @@ mod tests {
         let mut outer = vec![0u32; 256];
         outer[0] = 71;
         outer[2] = 72;
-        dev.write_block(70, bs, &pack_ptrs(&outer, bs));
+        dev.write(70 * u64::from(bs), &pack_ptrs(&outer, bs));
 
         let mut inner1 = vec![0u32; 256];
         inner1[5] = 555;
-        dev.write_block(71, bs, &pack_ptrs(&inner1, bs));
+        dev.write(71 * u64::from(bs), &pack_ptrs(&inner1, bs));
 
         let mut inner2 = vec![0u32; 256];
         inner2[10] = 1010;
-        dev.write_block(72, bs, &pack_ptrs(&inner2, bs));
+        dev.write(72 * u64::from(bs), &pack_ptrs(&inner2, bs));
 
         let mut ptrs = [0u32; 15];
         ptrs[13] = 70;
@@ -370,21 +338,21 @@ mod tests {
         // double_base = 12 + 256 = 268.
         // outer[0], inner[5] → logical 268 + 0*256 + 5 = 273
         assert_eq!(
-            lookup(&i_block, &dev, bs, 273, &mut cache).unwrap(),
+            lookup(&i_block, &*dev, bs, 273, &mut cache).unwrap(),
             Some(555)
         );
         // outer[2], inner[10] → 268 + 2*256 + 10 = 790
         assert_eq!(
-            lookup(&i_block, &dev, bs, 790, &mut cache).unwrap(),
+            lookup(&i_block, &*dev, bs, 790, &mut cache).unwrap(),
             Some(1010)
         );
         // outer[1] is zero → entire inner range is a hole.
         assert_eq!(
-            lookup(&i_block, &dev, bs, 268 + 256, &mut cache).unwrap(),
+            lookup(&i_block, &*dev, bs, 268 + 256, &mut cache).unwrap(),
             None
         );
         // outer[0], inner[6] → present outer + zero inner → hole.
-        assert_eq!(lookup(&i_block, &dev, bs, 274, &mut cache).unwrap(), None);
+        assert_eq!(lookup(&i_block, &*dev, bs, 274, &mut cache).unwrap(), None);
     }
 
     #[test]
@@ -393,7 +361,7 @@ mod tests {
                           // ppb^3 * 1024 ≈ 16 GiB — too large for an in-mem device. Use 4096-byte
                           // device blocks of metadata only and synthesize a small triple-indirect
                           // chain at the very base of the tier.
-        let dev = MemDev::new(1024 * 8192);
+        let dev = ImageDev::new("indirect", 1024 * 8192);
         let mut cache = IndirectCache::new();
 
         // outer L1 at block 80 → [0] = 81 (L2 block)
@@ -401,15 +369,15 @@ mod tests {
         // L3 at block 82      → [7] = 7777
         let mut l1 = vec![0u32; 256];
         l1[0] = 81;
-        dev.write_block(80, bs, &pack_ptrs(&l1, bs));
+        dev.write(80 * u64::from(bs), &pack_ptrs(&l1, bs));
 
         let mut l2 = vec![0u32; 256];
         l2[0] = 82;
-        dev.write_block(81, bs, &pack_ptrs(&l2, bs));
+        dev.write(81 * u64::from(bs), &pack_ptrs(&l2, bs));
 
         let mut l3 = vec![0u32; 256];
         l3[7] = 7777;
-        dev.write_block(82, bs, &pack_ptrs(&l3, bs));
+        dev.write(82 * u64::from(bs), &pack_ptrs(&l3, bs));
 
         let mut ptrs = [0u32; 15];
         ptrs[14] = 80;
@@ -418,23 +386,26 @@ mod tests {
         // triple_base = 12 + 256 + 256*256 = 65804.
         // l1[0], l2[0], l3[7] → 65804 + 0 + 0 + 7 = 65811
         assert_eq!(
-            lookup(&i_block, &dev, bs, 65811, &mut cache).unwrap(),
+            lookup(&i_block, &*dev, bs, 65811, &mut cache).unwrap(),
             Some(7777)
         );
         // l3[8] is zero → hole
-        assert_eq!(lookup(&i_block, &dev, bs, 65812, &mut cache).unwrap(), None);
+        assert_eq!(
+            lookup(&i_block, &*dev, bs, 65812, &mut cache).unwrap(),
+            None
+        );
     }
 
     #[test]
     fn beyond_triple_indirect_is_corrupt() {
         let bs = 1024u32;
-        let dev = MemDev::new(1024 * 64);
+        let dev = ImageDev::new("indirect", 1024 * 64);
         let mut cache = IndirectCache::new();
 
         let i_block = make_iblock([0u32; 15]);
         // Beyond triple range: 12 + 256 + 256^2 + 256^3 = ~16M+. Pick something
         // safely past it.
-        let result = lookup(&i_block, &dev, bs, 1u64 << 32, &mut cache);
+        let result = lookup(&i_block, &*dev, bs, 1u64 << 32, &mut cache);
         assert!(matches!(result, Err(Error::Corrupt(_))));
     }
 }

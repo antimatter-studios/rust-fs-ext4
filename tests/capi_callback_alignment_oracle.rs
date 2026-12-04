@@ -16,9 +16,5 @@ fn a_volume_written_through_a_sector_aligned_device_is_e2fsck_clean() {
     mount_write_read_round_trip(&dev);
     dev.assert_every_request_aligned("oracle round trip");
 
-    let path = fs_ext4_test_support::temp_path!("fs_ext4_aligned_{}.img", std::process::id());
-    std::fs::write(&path, &*dev.bytes.lock().unwrap())
-        .unwrap_or_else(|e| panic!("write {path}: {e}"));
-    fs_ext4_test_support::assert_e2fsck_clean(&path, "sector-aligned callbacks");
-    let _ = std::fs::remove_file(&path);
+    fs_ext4_test_support::assert_e2fsck_clean(dev.image.path_str(), "sector-aligned callbacks");
 }

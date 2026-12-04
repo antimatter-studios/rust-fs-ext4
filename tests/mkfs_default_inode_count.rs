@@ -13,7 +13,7 @@
 //! 8192 where `mke2fs` gives 65280. `tests/mkfs_default_inode_count_oracle.rs`
 //! holds each count here to `mke2fs` itself.
 //!
-//! Sparse in-memory volumes: no fixture, no VM.
+//! Sparse scratch volumes on disk: no fixture, no VM.
 
 use fs_ext4::features::FsFlavor;
 use fs_ext4::mkfs::{self, FormatOptions};

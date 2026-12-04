@@ -380,11 +380,11 @@ pub fn read_directory(
 mod tests {
     use super::*;
     use crate::features::FsFlavor;
-    use crate::salvage::test_volume::Memory;
+    use crate::salvage::test_volume::TestVolume;
     use crate::salvage::{find_superblock, group_descriptors, read_inode};
     use std::sync::Arc;
 
-    fn scan_of(memory: &Memory, ino: u32) -> DirectoryScan {
+    fn scan_of(memory: &TestVolume, ino: u32) -> DirectoryScan {
         let sb = find_superblock(memory).unwrap().superblock.unwrap();
         let descriptors = group_descriptors(memory, &sb, 0);
         let record = read_inode(memory, &sb, &descriptors, ino).unwrap();
@@ -402,8 +402,8 @@ mod tests {
     }
 
     /// `/d` holding x1 to x5.
-    fn directory(flavor: FsFlavor, mib: u64, block_size: u32) -> (Arc<Memory>, u32) {
-        let memory = Memory::format(flavor, mib, block_size);
+    fn directory(flavor: FsFlavor, mib: u64, block_size: u32) -> (Arc<TestVolume>, u32) {
+        let memory = TestVolume::format(flavor, mib, block_size);
         let ino = {
             let fs = memory.mount();
             let ino = fs.apply_mkdir("/d", 0o755).unwrap();
@@ -417,7 +417,7 @@ mod tests {
 
     /// Remove `name` as the format documents it: the record before it grows
     /// to cover it, and its own bytes stay where they were.
-    fn absorb(memory: &Memory, ino: u32, before: &[u8], name: &[u8]) {
+    fn absorb(memory: &TestVolume, ino: u32, before: &[u8], name: &[u8]) {
         let scan = scan_of(memory, ino);
         let block = scan.blocks[0].1.offset;
         let at = |n: &[u8]| scan.entries().find(|e| e.name == n).unwrap().offset as u64;

@@ -29,7 +29,7 @@
 //!
 //! # What this file does
 //!
-//! Formats a `metadata_csum` volume in memory, breaks one byte of a
+//! Formats a `metadata_csum` scratch volume, breaks one byte of a
 //! directory block's stored tail CRC, and asserts each entry point refuses
 //! it — and, separately, that the block is still corrupt afterwards, which
 //! is the half that says no re-stamp happened.
@@ -43,45 +43,9 @@ use fs_ext4::error::{Error, Result};
 use fs_ext4::extent;
 use fs_ext4::fs::Filesystem;
 use fs_ext4::mkfs;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-struct MemDev {
-    bytes: Mutex<Vec<u8>>,
-    size: u64,
-}
-
-impl MemDev {
-    fn new(size: u64) -> Arc<Self> {
-        Arc::new(Self {
-            bytes: Mutex::new(vec![0u8; size as usize]),
-            size,
-        })
-    }
-}
-
-impl BlockDevice for MemDev {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        buf.copy_from_slice(&b[start..start + buf.len()]);
-        Ok(())
-    }
-    fn size_bytes(&self) -> u64 {
-        self.size
-    }
-    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
-        let mut b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        b[start..start + buf.len()].copy_from_slice(buf);
-        Ok(())
-    }
-    fn flush(&self) -> Result<()> {
-        Ok(())
-    }
-    fn is_writable(&self) -> bool {
-        true
-    }
-}
+use crate::image_device::ImageDev;
 
 /// A freshly formatted 64 MiB volume with `metadata_csum` on, holding
 /// `/holder` with a few files and an empty `/holder/sub`.
@@ -97,7 +61,7 @@ impl BlockDevice for MemDev {
 /// from a real one except that the control moved too. Corrupt, then mount.
 fn populated() -> Arc<dyn BlockDevice> {
     let size: u64 = 64 * 1024 * 1024;
-    let dev = MemDev::new(size);
+    let dev = ImageDev::new("writes-verify-restamp", size);
     mkfs::format_filesystem(dev.as_ref(), Some("CSUMGATE"), Some([0x5A; 16]), size, 4096)
         .expect("format_filesystem");
     let dyn_dev: Arc<dyn BlockDevice> = dev.clone();

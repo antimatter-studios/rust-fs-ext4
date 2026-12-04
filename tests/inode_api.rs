@@ -14,64 +14,18 @@
 //! e2fsck's view of an image written through these entry points is in
 //! `tests/inode_api_e2fsck.rs`.
 
-use fs_ext4::block_io::BlockDevice;
 use fs_ext4::error::Result;
 use fs_ext4::features::FsFlavor;
 use fs_ext4::mkfs::format_filesystem_with_flavor;
 use fs_ext4::runtime::Runtime;
 use fs_ext4::{Error, Filesystem, InodeRef};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use crate::image_device::ImageDev;
 
 const SIZE: u64 = 8 * 1024 * 1024;
 const ROOT: u32 = 2;
-
-struct MemDev {
-    bytes: Mutex<Vec<u8>>,
-}
-
-impl MemDev {
-    fn with(bytes: Vec<u8>) -> Arc<Self> {
-        Arc::new(Self {
-            bytes: Mutex::new(bytes),
-        })
-    }
-    fn snapshot(&self) -> Vec<u8> {
-        self.bytes.lock().unwrap().clone()
-    }
-    /// The first byte at which two devices differ, if any.
-    fn first_difference(&self, other: &MemDev) -> Option<usize> {
-        let (a, b) = (self.bytes.lock().unwrap(), other.bytes.lock().unwrap());
-        if *a == *b {
-            return None;
-        }
-        a.iter().zip(b.iter()).position(|(x, y)| x != y)
-    }
-}
-
-impl BlockDevice for MemDev {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        buf.copy_from_slice(&b[start..start + buf.len()]);
-        Ok(())
-    }
-    fn size_bytes(&self) -> u64 {
-        SIZE
-    }
-    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
-        let mut b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        b[start..start + buf.len()].copy_from_slice(buf);
-        Ok(())
-    }
-    fn flush(&self) -> Result<()> {
-        Ok(())
-    }
-    fn is_writable(&self) -> bool {
-        true
-    }
-}
 
 /// Fixed clock, and generations drawn from a per-volume counter: the two
 /// twins allocate the same inodes in the same order, so they must stamp the
@@ -89,15 +43,14 @@ impl Runtime for Deterministic {
     }
 }
 
-fn formatted(flavor: FsFlavor) -> Vec<u8> {
-    let dev = MemDev::with(vec![0u8; SIZE as usize]);
+fn formatted(flavor: FsFlavor) -> Arc<ImageDev> {
+    let dev = ImageDev::new("inode-api", SIZE);
     format_filesystem_with_flavor(dev.as_ref(), None, Some([0x37; 16]), SIZE, 1024, flavor)
         .unwrap();
-    dev.snapshot()
+    dev
 }
 
-fn mount(bytes: Vec<u8>) -> (Arc<MemDev>, Filesystem) {
-    let dev = MemDev::with(bytes);
+fn mount(dev: Arc<ImageDev>) -> (Arc<ImageDev>, Filesystem) {
     let fs =
         Filesystem::mount_with_runtime(dev.clone(), Arc::new(Deterministic(AtomicU32::new(1))))
             .unwrap();
@@ -239,7 +192,7 @@ fn by_inode(fs: &Filesystem, op: &Op) -> std::result::Result<String, i32> {
 /// and require the same outcome and the same bytes after every step.
 fn twins_agree(flavor: FsFlavor, ops: &[Op]) -> usize {
     let image = formatted(flavor);
-    let (path_dev, path_fs) = mount(image.clone());
+    let (path_dev, path_fs) = mount(image.snapshot());
     let (ino_dev, ino_fs) = mount(image);
     // A volume's first write marks it not clean. Take that write on both
     // now, so a step refused before it reaches the engine on one side (an
@@ -498,10 +451,7 @@ fn a_freed_and_reused_inode_is_stale_under_its_old_generation() {
     assert_eq!(errno_of(fs.apply_chown_ino(old, 1, 1)), stale());
     assert_eq!(errno_of(fs.apply_utimens_ino(old, 1, 0, 1, 0)), stale());
     assert_eq!(errno_of(fs.apply_link_at(old, ROOT, b"again")), stale());
-    assert!(
-        before == dev.snapshot(),
-        "a stale handle changed the volume"
-    );
+    assert!(before.same_as(&dev), "a stale handle changed the volume");
 
     // The new generation, or none, reaches the new file.
     assert_eq!(
@@ -545,10 +495,7 @@ fn a_stale_directory_handle_refuses_every_namespace_operation() {
         errno_of(fs.apply_rename_at(d_ref, b"x", ROOT, b"y", false)),
         stale()
     );
-    assert!(
-        before == dev.snapshot(),
-        "a stale handle changed the volume"
-    );
+    assert!(before.same_as(&dev), "a stale handle changed the volume");
 }
 
 #[test]
@@ -601,7 +548,7 @@ fn names_are_bytes_and_are_validated() {
 fn symlink_targets_leave_room_for_the_terminating_byte() {
     // The kernel comparison is in tests/symlink_target_kernel.rs (#536).
     for block_size in [1024u32, 2048, 4096] {
-        let dev = MemDev::with(vec![0u8; SIZE as usize]);
+        let dev = ImageDev::new("inode-api-symlink", SIZE);
         format_filesystem_with_flavor(
             dev.as_ref(),
             None,
@@ -631,10 +578,7 @@ fn symlink_targets_leave_room_for_the_terminating_byte() {
                         matches!(result, Err(Error::NameTooLong)),
                         "block size {block_size}, length {len}, by inode {by_inode}: {result:?}"
                     );
-                    assert!(
-                        before == dev.snapshot(),
-                        "a refused target changed the image"
-                    );
+                    assert!(before.same_as(&dev), "a refused target changed the image");
                     assert!(matches!(
                         fs.lookup_at(ROOT, name.as_bytes()),
                         Err(Error::NotFound)
@@ -680,7 +624,7 @@ fn dot_and_dotdot_are_refused_where_they_would_corrupt() {
         Error::IsADirectory.to_errno()
     );
     assert!(
-        before == dev.snapshot(),
+        before.same_as(&dev),
         "a refused operation changed the volume"
     );
 
@@ -688,7 +632,7 @@ fn dot_and_dotdot_are_refused_where_they_would_corrupt() {
     assert_eq!(errno_of(fs.apply_rmdir("/d/.")), einval);
     assert_eq!(errno_of(fs.apply_rename("/d/.", "/x", false)), einval);
     assert!(
-        before == dev.snapshot(),
+        before.same_as(&dev),
         "a refused operation changed the volume"
     );
 }

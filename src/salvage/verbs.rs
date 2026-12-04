@@ -1174,7 +1174,7 @@ fn zeros(sink: &mut dyn io::Write, mut length: u64) -> Result<(), SalvageError> 
 mod tests {
     use super::*;
     use crate::features::FsFlavor;
-    use crate::salvage::test_volume::Memory;
+    use crate::salvage::test_volume::TestVolume;
     use std::sync::Arc;
 
     fn pattern(seed: u8, len: usize) -> Vec<u8> {
@@ -1184,7 +1184,7 @@ mod tests {
     }
 
     struct Volume {
-        memory: Arc<Memory>,
+        memory: Arc<TestVolume>,
         a: u32,
         dir: u32,
         b: u32,
@@ -1194,7 +1194,7 @@ mod tests {
     /// `/a` (5000 bytes), `/dir/b` (3 blocks), `/sparse` (one block at
     /// 1 MiB), and a symlink, on 2 KiB-block ext4.
     fn volume() -> Volume {
-        let memory = Memory::format(FsFlavor::Ext4, 32, 2048);
+        let memory = TestVolume::format(FsFlavor::Ext4, 32, 2048);
         let (a, dir, b, sparse) = {
             let fs = memory.mount();
             let a = fs.apply_create("/a", 0o644).unwrap();
@@ -1217,7 +1217,7 @@ mod tests {
         }
     }
 
-    fn candidates(salvage: &Ext4Salvage, memory: &Memory) -> Vec<Candidate> {
+    fn candidates(salvage: &Ext4Salvage, memory: &TestVolume) -> Vec<Candidate> {
         let mut found = Vec::new();
         let size = fs_core::BlockRead::size_bytes(memory);
         salvage
@@ -1232,7 +1232,7 @@ mod tests {
 
     fn recover(
         salvage: &Ext4Salvage,
-        memory: &Memory,
+        memory: &TestVolume,
         candidate: &Candidate,
     ) -> (Vec<u8>, MaterializeReport) {
         let walk = salvage.walk_extents(memory, candidate).unwrap();
@@ -1395,7 +1395,7 @@ mod tests {
 
     /// A source with one unreadable block.
     struct BadBlock<'a> {
-        inner: &'a Memory,
+        inner: &'a TestVolume,
         bad: Extent,
     }
 

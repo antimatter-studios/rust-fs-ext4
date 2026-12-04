@@ -29,6 +29,10 @@ const NODE_CAP: u16 = ((NODE_BODY - EXT4_EXT_NODE_SIZE) / EXT4_EXT_NODE_SIZE) as
 // In-memory backing store: a HashMap<block_num, bytes>. The planner emits
 // (block_num, full_block_bytes) tuples; we apply each one into the store and
 // then satisfy descent reads from the same map.
+//
+// Stays in memory: it is not a disk image but the handful of extent-tree
+// nodes the planner wrote, a few 4 KiB blocks, and a read of a block it
+// never wrote is an error the tests rely on, where an image reads zeros.
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]

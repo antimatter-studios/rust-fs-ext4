@@ -361,6 +361,8 @@ mod tests {
     }
 
     /// Counts every read/write so we can prove the cache eliminates them.
+    /// In memory on purpose: at most 64 KiB, a few blocks for the cache to
+    /// hold, not a disk image.
     struct CountingDevice {
         bytes: Mutex<Vec<u8>>,
         reads: std::sync::atomic::AtomicU64,

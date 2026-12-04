@@ -1,65 +1,23 @@
-//! Round-trip: format an in-memory volume with `mkfs::format_filesystem`,
+//! Round-trip: format a scratch volume with `mkfs::format_filesystem`,
 //! then mount it via the existing read path and verify the root directory
 //! is readable + the root inode looks sane.
 
 use fs_ext4::block_io::BlockDevice;
 use fs_ext4::dir;
-use fs_ext4::error::Result;
 use fs_ext4::extent;
 use fs_ext4::fs::Filesystem;
 use fs_ext4::inode::S_IFDIR;
 use fs_ext4::mkfs;
 use fs_ext4::superblock::EXT4_MAGIC;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-/// In-memory R/W block device backed by a single Vec<u8>.
-struct MemDev {
-    bytes: Mutex<Vec<u8>>,
-    size: u64,
-}
-
-impl MemDev {
-    fn new(size: u64) -> Arc<Self> {
-        Arc::new(Self {
-            bytes: Mutex::new(vec![0u8; size as usize]),
-            size,
-        })
-    }
-}
-
-impl BlockDevice for MemDev {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        let end = start + buf.len();
-        assert!(end <= b.len(), "read past EOF");
-        buf.copy_from_slice(&b[start..end]);
-        Ok(())
-    }
-    fn size_bytes(&self) -> u64 {
-        self.size
-    }
-    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
-        let mut b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        let end = start + buf.len();
-        assert!(end <= b.len(), "write past EOF");
-        b[start..end].copy_from_slice(buf);
-        Ok(())
-    }
-    fn flush(&self) -> Result<()> {
-        Ok(())
-    }
-    fn is_writable(&self) -> bool {
-        true
-    }
-}
+use crate::image_device::ImageDev;
 
 #[test]
 fn mkfs_then_mount_yields_a_root_holding_lost_found() {
     let size: u64 = 32 * 1024 * 1024; // 32 MiB
     let block_size: u32 = 4096;
-    let dev = MemDev::new(size);
+    let dev = ImageDev::new("mkfs-roundtrip", size);
 
     mkfs::format_filesystem(
         dev.as_ref(),
@@ -137,7 +95,7 @@ fn mkfs_then_mount_yields_a_root_holding_lost_found() {
 fn mkfs_multi_group_reads_root() {
     let size: u64 = 256 * 1024 * 1024;
     let block_size: u32 = 4096;
-    let dev = MemDev::new(size);
+    let dev = ImageDev::new("mkfs-roundtrip", size);
 
     mkfs::format_filesystem(dev.as_ref(), Some("MULTIGRP"), None, size, block_size)
         .expect("format failed");
@@ -226,10 +184,10 @@ fn the_hash_seed_is_at_0xec_and_nothing_is_written_before_it() {
         fs_ext4::features::FsFlavor::Ext4,
     ] {
         let size: u64 = 64 * 1024 * 1024;
-        let dev = MemDev::new(size);
+        let dev = ImageDev::new("mkfs-roundtrip", size);
         mkfs::format_filesystem_with_flavor(dev.as_ref(), Some("seed"), None, size, 4096, flavor)
             .expect("format");
-        let sb = dev.bytes.lock().unwrap()[1024..2048].to_vec();
+        let sb = dev.read(1024, 1024);
         let field = |at: usize| u32::from_le_bytes(sb[at..at + 4].try_into().unwrap());
         assert_eq!(field(0xE4), 0, "{flavor:?}: s_journal_dev");
         assert_eq!(field(0xE8), 0, "{flavor:?}: s_last_orphan");
@@ -245,52 +203,9 @@ fn the_hash_seed_is_at_0xec_and_nothing_is_written_before_it() {
         assert_eq!(fs.sb.hash_seed, seed, "{flavor:?}: parsed s_hash_seed");
         drop(fs);
         assert!(
-            dev.bytes.lock().unwrap()[1024..2048] == sb[..],
+            dev.read(1024, 1024) == sb,
             "{flavor:?}: mounting a fresh volume rewrote its superblock"
         );
-    }
-}
-
-/// A sparse R/W device: only the 4 KiB pages that were written take memory,
-/// so a volume of several GiB can be formatted and mounted in a test.
-struct SparseDev {
-    pages: Mutex<std::collections::HashMap<u64, Vec<u8>>>,
-    size: u64,
-}
-
-const PAGE: u64 = 4096;
-
-impl BlockDevice for SparseDev {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        assert!(offset + buf.len() as u64 <= self.size, "read past EOF");
-        let pages = self.pages.lock().unwrap();
-        for (i, byte) in buf.iter_mut().enumerate() {
-            let at = offset + i as u64;
-            *byte = pages
-                .get(&(at / PAGE))
-                .map_or(0, |p| p[(at % PAGE) as usize]);
-        }
-        Ok(())
-    }
-    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
-        assert!(offset + buf.len() as u64 <= self.size, "write past EOF");
-        let mut pages = self.pages.lock().unwrap();
-        for (i, byte) in buf.iter().enumerate() {
-            let at = offset + i as u64;
-            pages
-                .entry(at / PAGE)
-                .or_insert_with(|| vec![0u8; PAGE as usize])[(at % PAGE) as usize] = *byte;
-        }
-        Ok(())
-    }
-    fn size_bytes(&self) -> u64 {
-        self.size
-    }
-    fn flush(&self) -> Result<()> {
-        Ok(())
-    }
-    fn is_writable(&self) -> bool {
-        true
     }
 }
 
@@ -307,10 +222,7 @@ const MAX_BLOCKS_PER_GROUP: u32 = 65528;
 fn large_blocks_cap_the_group_at_the_formats_limit() {
     for block_size in [16384u32, 32768, 65536] {
         let size = 98_304 * u64::from(block_size);
-        let dev = Arc::new(SparseDev {
-            pages: Mutex::new(std::collections::HashMap::new()),
-            size,
-        });
+        let dev = ImageDev::new("mkfs-roundtrip-large-blocks", size);
         mkfs::format_filesystem(dev.as_ref(), None, None, size, block_size)
             .unwrap_or_else(|e| panic!("{block_size}: format: {e:?}"));
         let dev_dyn: Arc<dyn BlockDevice> = dev.clone();

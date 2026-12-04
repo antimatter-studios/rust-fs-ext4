@@ -616,26 +616,26 @@ impl IndirectWalk<'_> {
 mod tests {
     use super::*;
     use crate::features::FsFlavor;
-    use crate::salvage::test_volume::Memory;
+    use crate::salvage::test_volume::TestVolume;
     use crate::salvage::{find_superblock, group_descriptors, read_inode};
     use std::sync::Arc;
 
-    fn sb_of(memory: &Memory) -> Superblock {
+    fn sb_of(memory: &TestVolume) -> Superblock {
         find_superblock(memory).unwrap().superblock.unwrap()
     }
 
-    fn inode_of(memory: &Memory, ino: u32) -> InodeRecord {
+    fn inode_of(memory: &TestVolume, ino: u32) -> InodeRecord {
         let sb = sb_of(memory);
         let descriptors = group_descriptors(memory, &sb, 0);
         read_inode(memory, &sb, &descriptors, ino).unwrap()
     }
 
-    fn map_of(memory: &Memory, ino: u32) -> BlockMap {
+    fn map_of(memory: &TestVolume, ino: u32) -> BlockMap {
         map_inode(memory, &sb_of(memory), &inode_of(memory, ino))
     }
 
     /// The bytes the runs name, in logical order.
-    fn bytes_of(memory: &Memory, map: &BlockMap, block_size: u64) -> Vec<u8> {
+    fn bytes_of(memory: &TestVolume, map: &BlockMap, block_size: u64) -> Vec<u8> {
         let mut out = Vec::new();
         for run in &map.runs {
             let mut buf = vec![0u8; (run.length * block_size) as usize];
@@ -654,8 +654,8 @@ mod tests {
     /// Two files written a block at a time, alternately, so each is ten
     /// extents: more than the inode's root holds, so the tree has a leaf
     /// node below it.
-    fn fragmented() -> (Arc<Memory>, u32) {
-        let memory = Memory::format(FsFlavor::Ext4, 32, 2048);
+    fn fragmented() -> (Arc<TestVolume>, u32) {
+        let memory = TestVolume::format(FsFlavor::Ext4, 32, 2048);
         let ino = {
             let fs = memory.mount();
             let a = fs.apply_create("/a", 0o644).unwrap();
@@ -721,8 +721,8 @@ mod tests {
     /// 7012 to 7019 through the single-indirect block 7100. The crate's
     /// write path does not write block-mapped files, so the map is put
     /// into the inode by hand, over blocks `mkfs` left free.
-    fn block_mapped() -> (Arc<Memory>, u32, Vec<u8>) {
-        let memory = Memory::format(FsFlavor::Ext2, 8, 1024);
+    fn block_mapped() -> (Arc<TestVolume>, u32, Vec<u8>) {
+        let memory = TestVolume::format(FsFlavor::Ext2, 8, 1024);
         let ino = memory.mount().apply_create("/f", 0o644).unwrap();
         let record = inode_of(&memory, ino);
         let at = record.location.offset;
@@ -790,7 +790,7 @@ mod tests {
 
     #[test]
     fn a_fast_symlink_is_inline() {
-        let memory = Memory::format(FsFlavor::Ext4, 32, 2048);
+        let memory = TestVolume::format(FsFlavor::Ext4, 32, 2048);
         let ino = {
             let fs = memory.mount();
             fs.apply_symlink("target/of/link", "/l").unwrap()

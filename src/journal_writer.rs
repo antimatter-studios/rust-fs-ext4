@@ -477,6 +477,7 @@ mod tests {
     mod journal_presence {
         use super::*;
         use crate::features::{Compat, FsFlavor};
+        use crate::test_image::ImageDev;
         use std::sync::{Arc, Mutex};
 
         const BS: u32 = 1024;
@@ -484,50 +485,13 @@ mod tests {
         /// plus its metadata.
         const VOL: u64 = 8 * 1024 * 1024;
 
-        struct MemDev {
-            bytes: Mutex<Vec<u8>>,
-        }
-
-        impl MemDev {
-            fn new() -> Arc<Self> {
-                Arc::new(Self {
-                    bytes: Mutex::new(vec![0u8; VOL as usize]),
-                })
-            }
-        }
-
-        impl crate::block_io::BlockDevice for MemDev {
-            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-                let b = self.bytes.lock().unwrap();
-                let (start, end) = (offset as usize, offset as usize + buf.len());
-                if end > b.len() {
-                    return Err(Error::Corrupt("MemDev: read past end"));
-                }
-                buf.copy_from_slice(&b[start..end]);
-                Ok(())
-            }
-            fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
-                let mut b = self.bytes.lock().unwrap();
-                let (start, end) = (offset as usize, offset as usize + buf.len());
-                if end > b.len() {
-                    return Err(Error::Corrupt("MemDev: write past end"));
-                }
-                b[start..end].copy_from_slice(buf);
-                Ok(())
-            }
-            fn size_bytes(&self) -> u64 {
-                VOL
-            }
-            fn flush(&self) -> Result<()> {
-                Ok(())
-            }
-            fn is_writable(&self) -> bool {
-                true
-            }
+        /// A zero-filled volume, in a sparse scratch image on disk.
+        fn scratch_volume() -> Arc<ImageDev> {
+            ImageDev::new("journal-writer", VOL)
         }
 
         fn formatted(flavor: FsFlavor) -> Filesystem {
-            let dev = MemDev::new();
+            let dev = scratch_volume();
             crate::mkfs::format_filesystem_with_flavor(dev.as_ref(), None, None, VOL, BS, flavor)
                 .expect("format");
             Filesystem::mount(dev).expect("mount")
@@ -605,8 +569,8 @@ mod tests {
 
         /// A journal writer on a freshly formatted ext3 volume, with the
         /// device kept so its bytes can be compared.
-        fn writer_on_ext3() -> (Arc<MemDev>, Filesystem, JournalWriter) {
-            let dev = MemDev::new();
+        fn writer_on_ext3() -> (Arc<ImageDev>, Filesystem, JournalWriter) {
+            let dev = scratch_volume();
             crate::mkfs::format_filesystem_with_flavor(
                 dev.as_ref(),
                 None,
@@ -627,11 +591,11 @@ mod tests {
             let (dev, fs, mut writer) = writer_on_ext3();
             let mut tx = tx.clone();
             tx.sequence = writer.begin().sequence;
-            let before = dev.bytes.lock().unwrap().clone();
+            let before = dev.snapshot();
             let got = writer.commit(fs.dev.as_ref(), &tx);
             assert!(got.is_err(), "{what}: committed ({got:?})");
             assert!(
-                *dev.bytes.lock().unwrap() == before,
+                before.same_as(&dev),
                 "{what}: the refused commit wrote to the device"
             );
             assert!(
@@ -677,7 +641,7 @@ mod tests {
 
         /// Drops every write after the first `budget`: a power cut.
         struct CutDevice {
-            inner: Arc<MemDev>,
+            inner: Arc<ImageDev>,
             budget: Mutex<usize>,
         }
 
@@ -711,7 +675,7 @@ mod tests {
         /// holds only what replay gives it.
         #[test]
         fn a_block_starting_with_the_magic_is_logged_escaped_and_replayed_whole() {
-            let dev = MemDev::new();
+            let dev = scratch_volume();
             crate::mkfs::format_filesystem_with_flavor(
                 dev.as_ref(),
                 None,

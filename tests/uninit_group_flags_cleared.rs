@@ -17,65 +17,22 @@
 //! The device is deliberately formatted with 2 KiB blocks — the smallest
 //! `mkfs` accepts for a multi-group volume — so that `blocks_per_group`
 //! (8 × block size) is 16384, i.e. 32 MiB per group. That fits four groups
-//! into a 128 MiB image the test can hold in memory, where 4 KiB blocks
-//! would need 128 MiB per group and so four times the memory.
+//! into a 128 MiB scratch image, where 4 KiB blocks would need 128 MiB per
+//! group and so four times the space.
 
 use fs_ext4::bgd::BgdFlags;
 use fs_ext4::block_io::BlockDevice;
-use fs_ext4::error::Result;
 use fs_ext4::file_io;
 use fs_ext4::fs::Filesystem;
 use fs_ext4::inode::Inode;
 use fs_ext4::mkfs;
 use fs_ext4::path as path_mod;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use crate::image_device::ImageDev;
 
 const BLOCK_SIZE: u32 = 2048;
 const IMAGE_BYTES: u64 = 128 * 1024 * 1024;
-
-/// In-memory read/write block device, so the test needs no fixture on disk
-/// and can be re-mounted from the same bytes.
-struct MemDev {
-    bytes: Mutex<Vec<u8>>,
-    size: u64,
-}
-
-impl MemDev {
-    fn new(size: u64) -> Arc<Self> {
-        Arc::new(Self {
-            bytes: Mutex::new(vec![0u8; size as usize]),
-            size,
-        })
-    }
-}
-
-impl BlockDevice for MemDev {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        let end = start + buf.len();
-        assert!(end <= b.len(), "read past EOF");
-        buf.copy_from_slice(&b[start..end]);
-        Ok(())
-    }
-    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
-        let mut b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        let end = start + buf.len();
-        assert!(end <= b.len(), "write past EOF");
-        b[start..end].copy_from_slice(buf);
-        Ok(())
-    }
-    fn size_bytes(&self) -> u64 {
-        self.size
-    }
-    fn is_writable(&self) -> bool {
-        true
-    }
-    fn flush(&self) -> Result<()> {
-        Ok(())
-    }
-}
 
 /// Put group `gi` into the state a real `mkfs.ext4` leaves an untouched group
 /// in, which this crate's own `mkfs` never produces: both uninit bits set, and
@@ -89,7 +46,7 @@ impl BlockDevice for MemDev {
 ///
 /// The descriptor checksum has to be recomputed, or the next mount rejects the
 /// group before any of this is reached.
-fn mark_group_uninit(dev: &MemDev, fs: &Filesystem, gi: usize) {
+fn mark_group_uninit(dev: &ImageDev, fs: &Filesystem, gi: usize) {
     const INODE_UNINIT: u16 = 0x0001;
     const BLOCK_UNINIT: u16 = 0x0002;
 
@@ -123,8 +80,8 @@ fn mark_group_uninit(dev: &MemDev, fs: &Filesystem, gi: usize) {
 
 /// A formatted image whose later groups look the way `mkfs.ext4` would have
 /// left them. Returns the device and the groups that were made uninit.
-fn device_with_uninit_groups() -> (Arc<MemDev>, Vec<usize>) {
-    let dev = MemDev::new(IMAGE_BYTES);
+fn device_with_uninit_groups() -> (Arc<ImageDev>, Vec<usize>) {
+    let dev = ImageDev::new("uninit-group-flags", IMAGE_BYTES);
     mkfs::format_filesystem(dev.as_ref(), Some("UNINIT"), None, IMAGE_BYTES, BLOCK_SIZE)
         .expect("format");
 

@@ -87,10 +87,9 @@ mod tests {
     /// pair runs with no fixtures, no tools and no VM.
     mod value_size {
         use super::*;
-        use crate::block_io::BlockDevice;
         use crate::error::Error;
         use crate::fs::Filesystem;
-        use std::sync::{Arc, Mutex};
+        use crate::test_image::ImageDev;
 
         const BS: u32 = 1024;
         const VOL: u64 = 4 * 1024 * 1024;
@@ -99,45 +98,13 @@ mod tests {
         const EA_INO: u32 = 12;
         const VALUE: &[u8] = b"deadbeef";
 
-        struct MemDev(Mutex<Vec<u8>>);
-
-        impl BlockDevice for MemDev {
-            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-                let b = self.0.lock().unwrap();
-                let (start, end) = (offset as usize, offset as usize + buf.len());
-                if end > b.len() {
-                    return Err(Error::Corrupt("MemDev: read past end"));
-                }
-                buf.copy_from_slice(&b[start..end]);
-                Ok(())
-            }
-            fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
-                let mut b = self.0.lock().unwrap();
-                let (start, end) = (offset as usize, offset as usize + buf.len());
-                if end > b.len() {
-                    return Err(Error::Corrupt("MemDev: write past end"));
-                }
-                b[start..end].copy_from_slice(buf);
-                Ok(())
-            }
-            fn size_bytes(&self) -> u64 {
-                VOL
-            }
-            fn flush(&self) -> Result<()> {
-                Ok(())
-            }
-            fn is_writable(&self) -> bool {
-                true
-            }
-        }
-
         /// A formatted volume holding one EA inode of `size` bytes whose
         /// body is [`VALUE`].
         ///
         /// `size` is written into `i_size` and the body is written
         /// whatever it says, which is how the two are made to disagree.
         fn volume_with_ea_inode(size: u64) -> Filesystem {
-            let dev = Arc::new(MemDev(Mutex::new(vec![0u8; VOL as usize])));
+            let dev = ImageDev::new("ea-inode", VOL);
             crate::mkfs::format_filesystem(dev.as_ref(), None, None, VOL, BS).expect("format");
             let fs = Filesystem::mount(dev).expect("mount");
 

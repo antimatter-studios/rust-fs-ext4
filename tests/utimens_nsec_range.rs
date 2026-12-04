@@ -10,43 +10,16 @@
 //! other one is refused with `InvalidArgument` before the inode is
 //! touched.
 //!
-//! In-memory volume, deterministic clock: no fixture, no VM.
+//! A scratch volume on disk, deterministic clock: no fixture, no VM.
 
-use fs_ext4::{block_io::BlockDevice, error::Error, error::Result, runtime::Runtime, Filesystem};
-use std::sync::{Arc, Mutex};
+use fs_ext4::{error::Error, runtime::Runtime, Filesystem};
+use std::sync::Arc;
+
+use crate::image_device::ImageDev;
 
 use fs_ext4::fs::{UTIME_NOW, UTIME_OMIT};
 
 const NOW: i64 = 1_700_000_123;
-
-struct MemDev {
-    bytes: Mutex<Vec<u8>>,
-    size: u64,
-}
-
-impl BlockDevice for MemDev {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        buf.copy_from_slice(&b[start..start + buf.len()]);
-        Ok(())
-    }
-    fn size_bytes(&self) -> u64 {
-        self.size
-    }
-    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
-        let mut b = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        b[start..start + buf.len()].copy_from_slice(buf);
-        Ok(())
-    }
-    fn flush(&self) -> Result<()> {
-        Ok(())
-    }
-    fn is_writable(&self) -> bool {
-        true
-    }
-}
 
 struct Fixed;
 impl Runtime for Fixed {
@@ -62,10 +35,7 @@ impl Runtime for Fixed {
 /// that differ from each other and from the clock.
 fn volume() -> (Filesystem, u32) {
     let size = 32 * 1024 * 1024;
-    let dev = Arc::new(MemDev {
-        bytes: Mutex::new(vec![0u8; size as usize]),
-        size,
-    });
+    let dev = ImageDev::new("utimens-nsec-range", size);
     fs_ext4::mkfs::format_filesystem(dev.as_ref(), None, Some([7; 16]), size, 4096).unwrap();
     let fs = Filesystem::mount_with_runtime(dev, Arc::new(Fixed)).unwrap();
     let ino = fs.apply_create("/f", 0o644).unwrap();

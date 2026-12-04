@@ -6,35 +6,14 @@
 //! supported") while path lookup through it worked, so a caller could open
 //! `/d/f` but not list `/d`.
 
-use fs_ext4::block_io::BlockDevice;
 use fs_ext4::features::FsFlavor;
 use fs_ext4::mkfs::format_filesystem_with_flavor;
 use fs_ext4::Filesystem;
-use std::sync::{Arc, Mutex};
 
-struct Memory(Mutex<Vec<u8>>);
-
-impl BlockDevice for Memory {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> fs_ext4::Result<()> {
-        let bytes = self.0.lock().unwrap();
-        buf.copy_from_slice(&bytes[offset as usize..offset as usize + buf.len()]);
-        Ok(())
-    }
-    fn write_at(&self, offset: u64, buf: &[u8]) -> fs_ext4::Result<()> {
-        let mut bytes = self.0.lock().unwrap();
-        bytes[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
-        Ok(())
-    }
-    fn size_bytes(&self) -> u64 {
-        self.0.lock().unwrap().len() as u64
-    }
-    fn is_writable(&self) -> bool {
-        true
-    }
-}
+use crate::image_device::ImageDev;
 
 fn names(flavor: FsFlavor) -> Vec<String> {
-    let memory = Arc::new(Memory(Mutex::new(vec![0; 8 << 20])));
+    let memory = ImageDev::new("read-dir-block-mapped", 8 << 20);
     format_filesystem_with_flavor(&*memory, None, Some([5; 16]), 8 << 20, 1024, flavor).unwrap();
     let fs = Filesystem::mount(memory).unwrap();
     let dir = fs.apply_mkdir("/d", 0o755).unwrap();
