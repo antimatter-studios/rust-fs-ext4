@@ -340,3 +340,51 @@ fn an_extent_node_that_fails_its_checksum_is_not_followed() {
         fs.apply_fallocate_keep_size(ino, BS, BS)
     });
 }
+
+#[test]
+fn a_zero_range_that_is_refused_keeps_the_data() {
+    // One 2-block file, and every free run one block long.
+    let dev = volume();
+    let ino = {
+        let fs = mount(&dev);
+        let ino = fs.apply_create("/f", 0o644).unwrap();
+        fs.apply_pwrite("/f", 0, &[1; 2 * BS as usize]).unwrap();
+        fs.apply_create("/fill", 0o644).unwrap();
+        fill(&fs, "/fill");
+        ino
+    };
+    // The range holds a hole past the two blocks, and no block is free for it.
+    refused(&dev, "zero range over a hole on a full volume", |fs| {
+        fs.apply_fallocate_zero_range(ino, 0, 8 * BS)
+    });
+}
+
+#[test]
+fn a_zero_range_longer_than_one_extent_is_done_whole() {
+    let dev = formatted(192 << 20, 192 << 20);
+    let fs = mount(&dev);
+    let ino = fs.apply_create("/f", 0o644).unwrap();
+    fs.apply_pwrite("/f", 0, &[1; 3 * BS as usize]).unwrap();
+    let blocks = 33_000;
+    fs.apply_fallocate_zero_range(ino, 0, blocks * BS).unwrap();
+    let mut out = vec![9; 3 * BS as usize];
+    fs.read_ino(ino, 0, &mut out).unwrap();
+    assert!(out.iter().all(|b| *b == 0));
+    let (inode, _) = fs.read_inode_verified(ino).unwrap();
+    let runs = fs.extent_tree_runs(ino, &inode).unwrap();
+    let held: u64 = runs.iter().map(|r| r.1).sum();
+    assert!(held >= blocks, "{held} blocks for {blocks}");
+    assert_eq!(inode.blocks, held * BS / 512);
+}
+
+/// Grow `path` until the volume has no free block.
+fn fill(fs: &Filesystem, path: &str) {
+    let mut at = 0;
+    let mut step = 1 << 20;
+    while step >= BS {
+        match fs.apply_pwrite(path, at, &vec![3; step as usize]) {
+            Ok(_) => at += step,
+            Err(_) => step /= 2,
+        }
+    }
+}

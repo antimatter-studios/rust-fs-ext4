@@ -3362,6 +3362,13 @@ impl Filesystem {
         offset: u64,
         len: u64,
     ) -> Result<()> {
+        self.clear_range_locked(ino, offset, len, false)
+    }
+
+    /// Make a range read as zeros, in one transaction: its whole blocks
+    /// freed, or with `keep` held as unwritten extents, the holes among them
+    /// allocated.
+    fn clear_range_locked(&self, ino: u32, offset: u64, len: u64, keep: bool) -> Result<()> {
         self.refuse_write()?;
         if len == 0 {
             return Ok(());
@@ -3426,6 +3433,36 @@ impl Filesystem {
         // between, frees nothing: the tree is left exactly as it is.
         let frees_blocks = punch_first < punch_last_excl;
         for e in extents.iter().filter(|_| frees_blocks) {
+            if keep {
+                let el = e.logical_block as u64;
+                let er = el + e.length as u64;
+                if er <= punch_first || el >= punch_last_excl {
+                    new_entries.push(*e);
+                    continue;
+                }
+                let (from, to) = (el.max(punch_first), er.min(punch_last_excl));
+                self.refuse_system_blocks(e.physical_block + (from - el), to - from)?;
+                let pieces = [
+                    (el, from, e.uninitialized),
+                    (from, to, true),
+                    (to, er, e.uninitialized),
+                ];
+                for (mut at, stop, uninitialized) in pieces {
+                    while at < stop {
+                        // An unwritten extent is one block shorter at most.
+                        let most = if uninitialized { 0x7FFF } else { 0x8000 };
+                        let take = (stop - at).min(most);
+                        new_entries.push(crate::extent::Extent {
+                            logical_block: at as u32,
+                            length: take as u16,
+                            physical_block: e.physical_block + (at - el),
+                            uninitialized,
+                        });
+                        at += take;
+                    }
+                }
+                continue;
+            }
             match punch_survivors(e, punch_first, punch_last_excl) {
                 None => new_entries.push(*e),
                 Some(rest) => {
@@ -3456,10 +3493,22 @@ impl Filesystem {
             freed_blocks += self.buffer_free_runs(&mut buf, &punched_runs)?;
         }
         let mut allocated_blocks = 0;
+        if frees_blocks && keep {
+            if punch_last_excl > u64::from(u32::MAX) {
+                return Err(Error::FileTooLarge);
+            }
+            allocated_blocks += self.buffer_fill_holes(
+                &mut buf,
+                ino,
+                &extents,
+                punch_first..punch_last_excl,
+                &mut new_entries,
+            )?;
+        }
         let mut retired_blocks = 0;
         // A range that covers no extent leaves the tree as it is: laying it
         // out again would only move its nodes.
-        if frees_blocks && !punched_runs.is_empty() {
+        if frees_blocks && (keep || !punched_runs.is_empty()) {
             let gen = u32::from_le_bytes(inode.block[8..12].try_into().unwrap());
             // WITHOUT A JOURNAL THE NEW TREE GOES TO NEW BLOCKS (#710). Laid
             // out over the old nodes, one commit rewrote several leaves in
@@ -3490,7 +3539,7 @@ impl Filesystem {
             // space on a full volume is what a punch is for. A tree in the
             // inode, or a leaf a split extent would overflow, is laid out
             // again as below.
-            let copied = if self.journal.is_none() {
+            let copied = if !keep && self.journal.is_none() {
                 crate::extent_mut::plan_punch_copy_path(
                     &inode.block,
                     self.dev.as_ref(),
@@ -3521,7 +3570,7 @@ impl Filesystem {
                     &mut alloc,
                 )?,
             };
-            allocated_blocks = repacked.allocated_blocks.len() as u64;
+            allocated_blocks += repacked.allocated_blocks.len() as u64;
             for (block, mut bytes) in repacked.block_writes {
                 self.stamp_extent_tail(ino, inode.generation, &mut bytes)?;
                 buf.put(block, bytes);
@@ -3578,8 +3627,7 @@ impl Filesystem {
     /// (uninitialized-extent semantics) and future writes don't need an
     /// allocation.
     ///
-    /// Two separate transactions today (punch then alloc); a future
-    /// optimization could fold them into one.
+    /// One transaction: a range whose holes do not fit keeps its data.
     pub fn apply_fallocate_zero_range(&self, ino: u32, offset: u64, len: u64) -> Result<()> {
         let _write_guard = self.lock_write()?;
         self.apply_fallocate_zero_range_locked(ino, offset, len)
@@ -3594,18 +3642,68 @@ impl Filesystem {
         if len == 0 {
             return Ok(());
         }
-        self.apply_fallocate_punch_hole_locked(ino, offset, len)?;
-        // Only the whole blocks the punch freed are preallocated again: the
-        // partial ones at the edges stay mapped, their range zeroed (#388).
-        let bs = self.sb.block_size() as u64;
-        let end = offset
-            .checked_add(len)
-            .ok_or(Error::InvalidArgument("zero_range: offset+len overflow"))?;
-        let (first, last) = (offset.div_ceil(bs) * bs, end / bs * bs);
-        if first >= last {
-            return Ok(());
+        self.clear_range_locked(ino, offset, len, true)
+    }
+
+    /// Allocate every block of `range` that no extent maps, adding the
+    /// unwritten extents to `entries`, which is left sorted. Returns the
+    /// blocks allocated.
+    fn buffer_fill_holes(
+        &self,
+        buf: &mut BlockBuffer,
+        ino: u32,
+        extents: &[crate::extent::Extent],
+        range: std::ops::Range<u64>,
+        entries: &mut Vec<crate::extent::Extent>,
+    ) -> Result<u64> {
+        let group = (ino - 1) / self.sb.inodes_per_group;
+        let mut allocated = 0;
+        let mut at = range.start;
+        let mapped = extents.iter().map(|e| {
+            let first = u64::from(e.logical_block);
+            (first, first + u64::from(e.length))
+        });
+        for (first, end) in mapped.chain(std::iter::once((range.end, range.end))) {
+            while at < first.min(range.end) {
+                let mut want = (first.min(range.end) - at).min(0x7FFF) as u32;
+                let plan = loop {
+                    match self.plan_buffered_block_allocation(buf, want, group) {
+                        Ok(plan) => break plan,
+                        Err(Error::Corrupt(msg)) if msg.contains("contiguous free run") => {
+                            if want == 1 {
+                                return Err(Error::NoSpaceLeftOnDevice);
+                            }
+                            want /= 2;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+                self.buffer_mark_block_run_used(buf, plan.first_block, u64::from(want))?;
+                self.buffer_patch_bgd_counters(
+                    buf,
+                    plan.bgd.group_idx as usize,
+                    plan.bgd.free_blocks_delta,
+                    plan.bgd.free_inodes_delta,
+                    plan.bgd.used_dirs_delta,
+                )?;
+                self.buffer_patch_sb_counters(
+                    buf,
+                    plan.sb.free_blocks_delta,
+                    plan.sb.free_inodes_delta,
+                )?;
+                entries.push(crate::extent::Extent {
+                    logical_block: at as u32,
+                    length: want as u16,
+                    physical_block: plan.first_block,
+                    uninitialized: true,
+                });
+                allocated += u64::from(want);
+                at += u64::from(want);
+            }
+            at = at.max(end);
         }
-        self.apply_fallocate_keep_size_locked(ino, first, last - first)
+        entries.sort_by_key(|e| e.logical_block);
+        Ok(allocated)
     }
 
     /// Change the permission bits on `path`. Only the low 12 bits of `mode`
