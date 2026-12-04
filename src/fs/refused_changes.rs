@@ -137,3 +137,22 @@ fn freeing_a_file_over_system_blocks_changes_nothing() {
         });
     }
 }
+
+#[test]
+fn writing_into_a_file_over_system_blocks_changes_nothing() {
+    let mut blocks = system_blocks(&formatted(16 << 20, 17 << 20));
+    blocks.push(("past the volume", (16 << 20) / BS));
+    for (kind, block) in blocks {
+        let dev = formatted(16 << 20, 17 << 20);
+        let ino = file_over(&dev, block);
+        refused(&dev, &format!("{kind}: pwrite"), |fs| {
+            fs.apply_pwrite("/f", 10, b"damage")
+        });
+        refused(&dev, &format!("{kind}: truncate tail"), |fs| {
+            fs.apply_truncate_ino(ino, 2 * BS - 10)
+        });
+        refused(&dev, &format!("{kind}: punch edge"), |fs| {
+            fs.apply_fallocate_punch_hole(ino, 100, 100)
+        });
+    }
+}

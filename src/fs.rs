@@ -2762,6 +2762,7 @@ impl Filesystem {
         let tail = (new_size % bs) as usize;
         if tail != 0 {
             if let Some(block) = self.map_inode_logical(&inode, new_size / bs)? {
+                self.refuse_system_blocks(block, 1)?;
                 buf.get_mut(self, block)?[tail..].fill(0);
             }
         }
@@ -3383,6 +3384,7 @@ impl Filesystem {
             else {
                 continue;
             };
+            self.refuse_system_blocks(phys, 1)?;
             let block = buf.get_mut(self, phys)?;
             let (from, to) = ((lo - lb * bs) as usize, (hi - lb * bs) as usize);
             block[from..to].fill(0);
@@ -7402,6 +7404,7 @@ impl Filesystem {
                 "pwrite Phase 2: logical block unmapped after Phase 1 (allocator/extent insert mismatch)",
             ))?;
 
+            self.refuse_system_blocks(phys, 1)?;
             if newly_alloc.contains(&cur_lb) {
                 // Fresh block: zero-init then splice. Avoids reading stale
                 // bytes from a previously-freed extent.
