@@ -2717,7 +2717,7 @@ impl Filesystem {
 
     fn apply_truncate_shrink_locked(&self, ino: u32, new_size: u64) -> Result<()> {
         self.refuse_write()?;
-        let (inode, mut raw) = self.read_inode_verified(ino)?;
+        let (inode, mut raw) = self.live_inode(ino.into())?;
         Self::refuse_truncate_of(&inode)?;
         if new_size > inode.size {
             return Err(Error::InvalidArgument(
@@ -3093,7 +3093,7 @@ impl Filesystem {
 
     fn apply_truncate_grow_locked(&self, ino: u32, new_size: u64) -> Result<()> {
         self.refuse_write()?;
-        let (inode, mut raw) = self.read_inode_verified(ino)?;
+        let (inode, mut raw) = self.live_inode(ino.into())?;
         Self::refuse_truncate_of(&inode)?;
         if new_size < inode.size {
             return Err(Error::InvalidArgument(
@@ -3162,7 +3162,7 @@ impl Filesystem {
         }
         let need_blocks = need_blocks_u64 as u32;
 
-        let (inode, mut raw) = self.read_inode_verified(ino)?;
+        let (inode, mut raw) = self.live_inode(ino.into())?;
         if !inode.is_file() {
             return Err(Error::InvalidArgument(
                 "fallocate: target is not a regular file",
@@ -3353,7 +3353,7 @@ impl Filesystem {
         let punch_first = offset.div_ceil(bs);
         let punch_last_excl = end / bs;
 
-        let (inode, mut raw) = self.read_inode_verified(ino)?;
+        let (inode, mut raw) = self.live_inode(ino.into())?;
         if !inode.is_file() {
             return Err(Error::InvalidArgument("punch_hole: not a regular file"));
         }
@@ -5357,7 +5357,7 @@ impl Filesystem {
         use crate::inode::{OFF_FLAGS, USER_MODIFIABLE_FLAGS};
         self.refuse_write()?;
         let ino = self.resolve(path)?;
-        let (inode, mut raw) = self.read_inode_verified(ino)?;
+        let (inode, mut raw) = self.live_inode(ino.into())?;
 
         if (flags ^ inode.flags) & !USER_MODIFIABLE_FLAGS != 0 {
             return Err(Error::InvalidArgument(
@@ -5400,7 +5400,7 @@ impl Filesystem {
         let _write_guard = self.lock_write()?;
         self.refuse_write()?;
         let ino = self.resolve(path)?;
-        let (inode, mut raw) = self.read_inode_verified(ino)?;
+        let (inode, mut raw) = self.live_inode(ino.into())?;
 
         // Locate the in-inode xattr region (starts at 128 + i_extra_isize).
         let inode_size = self.sb.inode_size as usize;
@@ -5520,7 +5520,7 @@ impl Filesystem {
         let _write_guard = self.lock_write()?;
         self.refuse_write()?;
         let ino = self.resolve(path)?;
-        let (inode, mut raw) = self.read_inode_verified(ino)?;
+        let (inode, mut raw) = self.live_inode(ino.into())?;
 
         let inode_size = self.sb.inode_size as usize;
         let mut i_extra_isize = if raw.len() >= 0x82 {
@@ -6671,7 +6671,7 @@ impl Filesystem {
         let _write_guard = self.lock_write()?;
         self.refuse_write()?;
         let ino = self.resolve(path)?;
-        let (inode, mut raw) = self.read_inode_verified(ino)?;
+        let (inode, mut raw) = self.live_inode(ino.into())?;
         if !inode.is_file() {
             return Err(Error::InvalidArgument(
                 "write_file target is not a regular file",
@@ -8293,7 +8293,7 @@ impl Filesystem {
                 return Ok(());
             }
 
-            let (dst_old_inode, mut dst_old_raw) = self.read_inode_verified(dst_old_ino)?;
+            let (dst_old_inode, mut dst_old_raw) = self.live_inode(dst_old_ino.into())?;
             let dst_is_dir = dst_old_inode.is_dir();
 
             // Type compatibility — rename(2) forbids crossing the

@@ -232,3 +232,70 @@ fn an_inode_in_use_that_the_bitmap_calls_free_is_not_given_out() {
     refused(&dev, "mkdir", |fs| fs.apply_mkdir("/h", 0o755));
     refused(&dev, "symlink", |fs| fs.apply_symlink("t", "/h"));
 }
+
+#[test]
+fn a_name_for_a_reserved_or_free_inode_changes_nothing() {
+    // Inode 8, the journal's, as a regular file with data; then the same
+    // file with its inode-bitmap bit clear.
+    for (kind, to) in [("reserved", 8u32), ("free", 0)] {
+        let dev = volume();
+        let ino = {
+            let fs = mount(&dev);
+            let ino = fs.apply_create("/f", 0o644).unwrap();
+            fs.apply_pwrite("/f", 0, &[1; 4 * BS as usize]).unwrap();
+            fs.apply_create("/g", 0o644).unwrap();
+            if to == 0 {
+                let mut buf = BlockBuffer::new(BS as u32);
+                fs.buffer_free_inode_slot(&mut buf, ino).unwrap();
+                fs.commit_block_buffer(buf).unwrap();
+                ino
+            } else {
+                let raw = fs.read_inode_raw(ino).unwrap();
+                let mut copy = raw.clone();
+                let generation = Inode::parse(&raw).unwrap().generation;
+                fs.finalize_inode_raw(to, generation, &mut copy).unwrap();
+                fs.write_inode_raw(to, &copy).unwrap();
+                let (root, _) = fs.read_inode_verified(2).unwrap();
+                let mut buf = BlockBuffer::new(BS as u32);
+                fs.buffer_remove_dir_entry(&mut buf, 2, &root, b"f")
+                    .unwrap();
+                fs.buffer_add_dir_entry_inplace(
+                    &mut buf,
+                    2,
+                    &root,
+                    b"f",
+                    to,
+                    crate::dir::DirEntryType::RegFile,
+                )
+                .unwrap();
+                fs.commit_block_buffer(buf).unwrap();
+                to
+            }
+        };
+        refused(&dev, &format!("{kind}: rename over"), |fs| {
+            fs.apply_rename("/g", "/f", true)
+        });
+        refused(&dev, &format!("{kind}: replace"), |fs| {
+            fs.apply_replace_file_content("/f", b"new")
+        });
+        refused(&dev, &format!("{kind}: setxattr"), |fs| {
+            fs.apply_setxattr("/f", "user.a", b"v")
+        });
+        refused(&dev, &format!("{kind}: set flags"), |fs| {
+            let (inode, _) = fs.read_inode_verified(ino)?;
+            fs.apply_set_flags("/f", inode.flags | 0x40)
+        });
+        refused(&dev, &format!("{kind}: punch"), |fs| {
+            fs.apply_fallocate_punch_hole(ino, 0, BS)
+        });
+        refused(&dev, &format!("{kind}: preallocate"), |fs| {
+            fs.apply_fallocate_keep_size(ino, 8 * BS, BS)
+        });
+        refused(&dev, &format!("{kind}: shrink"), |fs| {
+            fs.apply_truncate_shrink(ino, 0)
+        });
+        refused(&dev, &format!("{kind}: grow"), |fs| {
+            fs.apply_truncate_grow(ino, 100 * BS)
+        });
+    }
+}
