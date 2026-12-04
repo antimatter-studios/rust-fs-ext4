@@ -499,3 +499,187 @@ fn a_directory_that_cannot_grow_or_be_read_is_refused_whole() {
     refused(&dev, "rename", |fs| fs.apply_rename("/f", "/d/n", false));
     refused(&dev, "rmdir", |fs| fs.apply_rmdir("/d"));
 }
+
+/// An ext4 volume with a journal in inode 8, as `mke2fs -j` lays one out.
+fn journaled() -> Arc<Image> {
+    let dev = volume();
+    let fs = mount(&dev);
+    let blocks = 1024u64;
+    let ino = fs.apply_create("/j", 0o600).unwrap();
+    fs.apply_pwrite("/j", 0, &vec![0; (blocks * BS) as usize])
+        .unwrap();
+    let (inode, mut raw) = fs.read_inode_verified(ino).unwrap();
+    let first = fs.map_inode_logical(&inode, 0).unwrap().unwrap();
+    fs.finalize_inode_raw(8, inode.generation, &mut raw)
+        .unwrap();
+    fs.write_inode_raw(8, &raw).unwrap();
+    let (root, _) = fs.read_inode_verified(2).unwrap();
+    let mut buf = BlockBuffer::new(BS as u32);
+    fs.buffer_remove_dir_entry(&mut buf, 2, &root, b"j")
+        .unwrap();
+    fs.buffer_free_inode_slot(&mut buf, ino).unwrap();
+    let empty = vec![0; raw.len()];
+    fs.buffer_write_inode(&mut buf, ino, &empty).unwrap();
+    fs.commit_block_buffer(buf).unwrap();
+    let journal = crate::mkfs::build_jbd2_superblock(BS as u32, blocks as u32, &[7; 16]);
+    dev.write_at(first * BS, &journal).unwrap();
+    fs.write_superblock_with(|sb| {
+        sb[0x5C] |= 4;
+        sb[0xE0..0xE4].copy_from_slice(&8u32.to_le_bytes());
+    })
+    .unwrap();
+    drop(fs);
+    assert!(mount(&dev).journal.is_some());
+    dev
+}
+
+/// `/keep` and an orphan beside it, and `/keep`'s bits cleared in the block
+/// bitmap, its checksum left as it was. With `truncated` the orphan still
+/// has its link, and blocks past its size.
+fn orphan_beside_a_damaged_bitmap(dev: &Arc<Image>, truncated: bool) -> (u32, u32, Vec<u8>) {
+    let (keep, orphan, at) = {
+        let fs = mount(dev);
+        let keep = fs.apply_create("/keep", 0o644).unwrap();
+        fs.apply_pwrite("/keep", 0, &[1; 64 * BS as usize]).unwrap();
+        let orphan = fs.apply_create("/orphan", 0o644).unwrap();
+        fs.apply_pwrite("/orphan", 0, &[2; 4 * BS as usize])
+            .unwrap();
+        let (inode, _) = fs.read_inode_verified(keep).unwrap();
+        (keep, orphan, fs.map_inode_logical(&inode, 0).unwrap())
+    };
+    edit_inode(dev, orphan, |raw| {
+        if truncated {
+            raw[4..8].copy_from_slice(&(BS as u32).to_le_bytes());
+        } else {
+            raw[0x1A..0x1C].fill(0);
+        }
+    });
+    clear_bitmap(dev, false, at.unwrap() as usize, false);
+    let fs = mount(dev);
+    let mut buf = BlockBuffer::new(BS as u32);
+    fs.buffer_patch_sb_last_orphan(&mut buf, orphan).unwrap();
+    fs.commit_block_buffer(buf).unwrap();
+    (keep, orphan, fs.read_inode_raw(orphan).unwrap())
+}
+
+#[test]
+fn orphan_recovery_leaves_a_damaged_bitmap_and_the_orphan_alone() {
+    for (kind, make) in [
+        ("journal", journaled as fn() -> Arc<Image>),
+        ("no journal", volume),
+    ] {
+        for truncated in [false, true] {
+            let what = format!("{kind}, truncated {truncated}");
+            let dev = make();
+            let (keep, orphan, before) = orphan_beside_a_damaged_bitmap(&dev, truncated);
+            let fs = mount(&dev);
+            assert_eq!(fs.sb.last_orphan, orphan, "{what}: the orphan stays");
+            assert!(
+                fs.read_inode_raw(orphan).unwrap() == before,
+                "{what}: inode"
+            );
+            assert!(
+                fs.verify_bitmap(&BlockBuffer::new(BS as u32), 0, false)
+                    .is_err(),
+                "{what}: the damaged bitmap was given a good checksum"
+            );
+            fs.apply_create("/new", 0o644).unwrap();
+            assert!(
+                fs.apply_pwrite("/new", 0, &[9; 64 * BS as usize]).is_err(),
+                "{what}: write"
+            );
+            let mut out = vec![0; 64 * BS as usize];
+            fs.read_ino(keep, 0, &mut out).unwrap();
+            assert!(out.iter().all(|b| *b == 1), "{what}: /keep overwritten");
+        }
+    }
+}
+
+/// A device that refuses every write after the next `left`.
+struct Cut {
+    image: Arc<Image>,
+    left: std::sync::atomic::AtomicUsize,
+}
+
+impl BlockDevice for Cut {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.image.read_at(offset, buf)
+    }
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.left
+            .fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1))
+            .map_err(|_| Error::OutOfBounds)?;
+        self.image.write_at(offset, buf)
+    }
+    fn size_bytes(&self) -> u64 {
+        self.image.size_bytes()
+    }
+    fn is_writable(&self) -> bool {
+        true
+    }
+}
+
+/// A copy of `dev`'s image, and the most writes `change` makes on it: the
+/// device is cut after each, and `after` sees what is left.
+fn cut_after_each_write(
+    dev: &Arc<Image>,
+    change: impl Fn(&Arc<Cut>) -> Result<()>,
+    mut after: impl FnMut(usize, &Arc<Image>),
+) {
+    for left in 0.. {
+        let image = Arc::new(Image(Mutex::new(dev.bytes())));
+        let cut = Arc::new(Cut {
+            image: image.clone(),
+            left: left.into(),
+        });
+        if change(&cut).is_ok() {
+            assert!(left > 2, "the change made {left} writes");
+            return;
+        }
+        after(left, &image);
+    }
+}
+
+#[test]
+fn a_recovery_cut_short_without_a_journal_is_finished_by_the_next_mount() {
+    for truncated in [false, true] {
+        let dev = volume();
+        let (_, orphan, _) = orphan_beside_a_damaged_bitmap(&dev, truncated);
+        // The bits are put back: only the cut differs from a sound volume.
+        {
+            let (bitmap, first) = {
+                let fs = Filesystem::mount(Arc::new(Cut {
+                    image: Arc::new(Image(Mutex::new(dev.bytes()))),
+                    left: usize::MAX.into(),
+                }))
+                .unwrap();
+                let (inode, _) = fs.read_inode_verified(orphan).unwrap();
+                let at = fs.map_inode_logical(&inode, 0).unwrap().unwrap();
+                (fs.groups[0].block_bitmap, at as usize - 64)
+            };
+            let mut bytes = vec![0; BS as usize];
+            dev.read_at(bitmap * BS, &mut bytes).unwrap();
+            for bit in first..first + 64 {
+                bytes[bit / 8] |= 1 << (bit % 8);
+            }
+            dev.write_at(bitmap * BS, &bytes).unwrap();
+        }
+        cut_after_each_write(
+            &dev,
+            |cut| Filesystem::mount(cut.clone()).map(drop),
+            |left, image| {
+                drop(Filesystem::mount(image.clone()).unwrap());
+                let fs = mount(image);
+                assert_eq!(fs.sb.last_orphan, 0, "{truncated}, {left} writes");
+                for inodes in [false, true] {
+                    assert!(
+                        fs.verify_bitmap(&BlockBuffer::new(BS as u32), 0, inodes)
+                            .is_ok(),
+                        "{truncated}, {left} writes: bitmap"
+                    );
+                }
+            },
+        );
+    }
+}

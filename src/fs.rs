@@ -56,9 +56,18 @@ pub(crate) struct BlockBuffer {
     pub fresh: std::collections::BTreeSet<u64>,
     /// Replaced extent nodes kept allocated until their new parent is durable.
     retired_extent_nodes: Vec<u64>,
-    /// Finishing what a crash cut short. Without a journal a cut can leave a
-    /// bitmap newer than its checksum, and recovery is what puts that right.
-    pub(crate) recovering: bool,
+    /// The blocks and the inode a recovery frees on a volume without a
+    /// journal. The commit a cut interrupted freed the same ones, and can
+    /// have left a bitmap and its checksum on either side of it.
+    pub(crate) finishing: Option<FinishedFrees>,
+}
+
+/// See [`BlockBuffer::finishing`].
+pub(crate) struct FinishedFrees {
+    blocks: Vec<(u64, u64)>,
+    /// A block that is freed only when its last user goes.
+    shared: u64,
+    ino: u32,
 }
 
 impl BlockBuffer {
@@ -77,7 +86,7 @@ impl BlockBuffer {
             ro_compat_first: 0,
             fresh: std::collections::BTreeSet::new(),
             retired_extent_nodes: Vec::new(),
-            recovering: false,
+            finishing: None,
         }
     }
 
@@ -1580,13 +1589,23 @@ impl Filesystem {
         for (at, &orphan_ino) in chain.iter().enumerate() {
             let next = chain.get(at + 1).copied().unwrap_or(0);
             let mut buf = BlockBuffer::new(bs);
-            buf.recovering = true;
-            if let Some((ino, dtime)) = unstamped.take() {
+            let stamp = unstamped.take();
+            if let Some((ino, dtime)) = stamp {
                 self.buffer_stamp_dtime(&mut buf, ino, dtime)?;
             }
-            let Some((xattr_block, final_dtime, deleted)) =
-                self.buffer_recover_orphan(&mut buf, orphan_ino, next)?
-            else {
+            let recovered = match self.buffer_recover_orphan(&mut buf, orphan_ino, next) {
+                // Damage found after part of the member was staged, such as
+                // a bitmap that fails its checksum: nothing of it is kept.
+                Err(Error::BadChecksum { .. } | Error::Corrupt(_) | Error::InvalidBlock(_)) => {
+                    buf = BlockBuffer::new(bs);
+                    if let Some((ino, dtime)) = stamp {
+                        self.buffer_stamp_dtime(&mut buf, ino, dtime)?;
+                    }
+                    None
+                }
+                other => other?,
+            };
+            let Some((xattr_block, final_dtime, deleted)) = recovered else {
                 // AN ORPHAN THIS CANNOT RECLAIM STAYS AT THE HEAD (CodeRabbit
                 // on #201). Its inode and blocks are left untouched and the
                 // chain is not advanced past it, so nothing is freed without
@@ -1760,6 +1779,9 @@ impl Filesystem {
             {
                 return Ok(None);
             }
+            let runs = tree.data_runs.iter().map(|run| (run.start, run.len as u64));
+            let nodes = tree.indirect_blocks.iter().map(|&b| (b, 1));
+            self.expect_frees(buf, orphan_ino, &parsed, runs.chain(nodes).collect());
             for run in &tree.data_runs {
                 self.buffer_free_block_run_and_bgd(buf, run.start, run.len as u64)?;
             }
@@ -1777,7 +1799,11 @@ impl Filesystem {
             {
                 return Ok(None);
             }
+            self.expect_frees(buf, orphan_ino, &parsed, runs.clone());
             self.buffer_free_runs(buf, &runs)?;
+        }
+        if buf.finishing.is_none() {
+            self.expect_frees(buf, orphan_ino, &parsed, Vec::new());
         }
         // Its xattr block: freed, or one reference fewer if shared. On a
         // retry the reference may already be gone, so the count is taken
@@ -1935,6 +1961,24 @@ impl Filesystem {
         Ok(())
     }
 
+    /// Say what `buf` is about to free, for [`Self::verify_bitmap`]. Only
+    /// without a journal, where a cut can fall inside a commit.
+    fn expect_frees(
+        &self,
+        buf: &mut BlockBuffer,
+        ino: u32,
+        inode: &Inode,
+        blocks: Vec<(u64, u64)>,
+    ) {
+        if self.journal.is_none() {
+            buf.finishing = Some(FinishedFrees {
+                blocks,
+                shared: inode.file_acl,
+                ino,
+            });
+        }
+    }
+
     /// Finish a `truncate()` that a crash interrupted, for an orphan that
     /// still has directory links.
     ///
@@ -1979,13 +2023,16 @@ impl Filesystem {
                 let Ok((_sc, muts)) = self.plan_inode_truncate(ino, parsed, parsed.size) else {
                     return Ok(None);
                 };
+                let mut runs = Vec::new();
                 for m in &muts {
                     if let crate::extent_mut::ExtentMutation::FreePhysicalRun { start, len } = m {
                         if self.refuse_system_blocks(*start, u64::from(*len)).is_err() {
                             return Ok(None);
                         }
+                        runs.push((*start, u64::from(*len)));
                     }
                 }
+                self.expect_frees(buf, ino, parsed, runs);
                 for m in &muts {
                     match m {
                         crate::extent_mut::ExtentMutation::WriteRoot { bytes } => {
@@ -4266,7 +4313,7 @@ impl Filesystem {
                 bgd::BgdFlags::BLOCK_UNINIT,
             )
         };
-        if !self.csum.enabled || buf.recovering || buf.dirty.contains_key(&block) {
+        if !self.csum.enabled || buf.dirty.contains_key(&block) {
             return Ok(());
         }
         let (bgt_block, off) = self.sb.descriptor_location(gi as u64);
@@ -4278,10 +4325,49 @@ impl Filesystem {
         }
         let bitmap = self.read_block(block)?;
         let end = (coverage as usize).div_ceil(8).min(bitmap.len());
-        let csum = crate::checksum::linux_crc32c(self.csum.seed, &bitmap[..end]);
-        let matches = csum as u16 == half(lo_off)
-            && (self.sb.desc_size < 0x40 || (csum >> 16) as u16 == half(hi_off));
-        if matches {
+        let matches = |bitmap: &[u8]| {
+            let csum = crate::checksum::linux_crc32c(self.csum.seed, &bitmap[..end]);
+            csum as u16 == half(lo_off)
+                && (self.sb.desc_size < 0x40 || (csum >> 16) as u16 == half(hi_off))
+        };
+        if matches(&bitmap) {
+            return Ok(());
+        }
+        // The commit a cut interrupted, seen from either side of it: every
+        // bit it freed still set, or all of them clear. Any other difference
+        // is damage.
+        let first = if inode_bitmap {
+            gi as u64 * u64::from(self.sb.inodes_per_group) + 1
+        } else {
+            u64::from(self.sb.first_data_block) + gi as u64 * u64::from(self.sb.blocks_per_group)
+        };
+        let group = first..first + u64::from(coverage);
+        let explained = buf.finishing.as_ref().is_some_and(|frees| {
+            let runs: Vec<(u64, u64)> = match inode_bitmap {
+                true => vec![(u64::from(frees.ino), 1)],
+                false => frees.blocks.clone(),
+            };
+            let shared = (!inode_bitmap && frees.shared != 0).then_some((frees.shared, 1));
+            let with = |runs: &mut dyn Iterator<Item = (u64, u64)>, set: bool| {
+                let mut bitmap = bitmap.clone();
+                for (start, len) in runs {
+                    for at in start.max(group.start)..(start + len).min(group.end) {
+                        let bit = (at - group.start) as usize;
+                        let Some(byte) = bitmap.get_mut(bit / 8) else {
+                            break;
+                        };
+                        let mask = 1u8 << (bit % 8);
+                        *byte = if set { *byte | mask } else { *byte & !mask };
+                    }
+                }
+                matches(&bitmap)
+            };
+            let own = || runs.iter().copied();
+            with(&mut own().chain(shared), true)
+                || with(&mut own().chain(shared), false)
+                || with(&mut own(), false)
+        });
+        if explained {
             Ok(())
         } else {
             Err(Error::BadChecksum {
