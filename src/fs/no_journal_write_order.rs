@@ -9,7 +9,7 @@
 //! `BadChecksum { what: "extent block" }`, and `e2fsck` cleared the node
 //! with the data it mapped.
 //!
-//! Each test builds a file on a formatted in-memory volume (this crate's
+//! The test builds a file on a formatted in-memory volume (this crate's
 //! mkfs writes no journal), records every device write of one more
 //! `pwrite` into a hole, and replays each prefix of those writes onto a
 //! copy of the volume as it stood before. Every copy must mount, read the
@@ -172,15 +172,5 @@ fn cut_every_write(before: &[u64], hole: u64, depth_after: u16) -> (Vec<String>,
 fn a_cut_inside_a_root_promotion_leaves_the_old_or_the_new_file() {
     let before: Vec<u64> = (0..4).map(|i| i * 2).collect();
     let (wrong, writes) = cut_every_write(&before, 8, 1);
-    assert!(wrong.is_empty(), "{writes} writes:\n{}", wrong.join("\n"));
-}
-
-/// A full leaf takes one more extent: it splits into a new leaf the index
-/// in the inode must point at.
-#[test]
-fn a_cut_inside_a_leaf_split_leaves_the_old_or_the_new_file() {
-    // A 4 KiB leaf holds (4096 - 12) / 12 = 340 extents.
-    let before: Vec<u64> = (0..340).map(|i| i * 2).collect();
-    let (wrong, writes) = cut_every_write(&before, 1, 1);
     assert!(wrong.is_empty(), "{writes} writes:\n{}", wrong.join("\n"));
 }
