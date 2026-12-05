@@ -13,10 +13,14 @@ use crate::cli_support;
 use cli_support::*;
 
 fn fresh(tag: &str) -> String {
-    static BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static BASE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     let base = BASE.get_or_init(|| {
-        let path = image_path("fsck-base");
-        ok(tool("mkfs.ext4").args(["-q", "--size", "32M", "--text", &path]));
+        // The seed must outlive the test that first creates it.
+        let path = fs_ext4_test_support::process_temp_dir()
+            .join(format!("fsck-base-{}.img", std::process::id()));
+        ok(tool("mkfs.ext4")
+            .args(["-q", "--size", "32M", "--text"])
+            .arg(&path));
         path
     });
     let img = image_path(tag);
