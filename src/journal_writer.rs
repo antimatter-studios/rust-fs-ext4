@@ -381,6 +381,11 @@ impl JournalWriter {
         Ok(())
     }
 
+    /// The blocks the journal's inode maps, in order.
+    pub(crate) fn blocks(&self) -> &[u64] {
+        &self.physical_map
+    }
+
     /// The fs block holding the primary superblock: 0, or 1 at 1 KiB.
     fn sb_block(&self) -> u64 {
         crate::superblock::SUPERBLOCK_OFFSET / u64::from(self.block_size)

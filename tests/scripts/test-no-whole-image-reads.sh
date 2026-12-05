@@ -77,7 +77,7 @@ done <<'DEVICES'
 fuzz/shared/walk.rs|Bytes|the fuzzer's own input, already in memory
 src/block_cache.rs|CountingDevice|at most 64 KiB, a few blocks for the cache under test
 src/block_io.rs|Strict|four 512-byte sectors, a byte model for alignment
-src/fs.rs|StagedTreeNodes|library code: extent-tree nodes staged over a mounted volume
+src/cli/ext4/device.rs|Trial|a write overlay for a trial of a change; holds only the trial's writes, in 4 KiB pieces
 src/fs_core_bridge.rs|InMemoryFsCore|4 KiB at most, bytes to round-trip through the adapter
 tests/journal_mount_recovery.rs|InterruptedDevice|a file device; holds only writes pending write-back
 tests/layers_conformance.rs|Memory|moves to run_sources once rust-fs-core 0.5.2 is released

@@ -56,6 +56,18 @@ pub(crate) struct BlockBuffer {
     pub fresh: std::collections::BTreeSet<u64>,
     /// Replaced extent nodes kept allocated until their new parent is durable.
     retired_extent_nodes: Vec<u64>,
+    /// The blocks and the inode a recovery frees on a volume without a
+    /// journal. The commit a cut interrupted freed the same ones, and can
+    /// have left a bitmap and its checksum on either side of it.
+    pub(crate) finishing: Option<FinishedFrees>,
+}
+
+/// See [`BlockBuffer::finishing`].
+pub(crate) struct FinishedFrees {
+    blocks: Vec<(u64, u64)>,
+    /// A block that is freed only when its last user goes.
+    shared: u64,
+    ino: u32,
 }
 
 impl BlockBuffer {
@@ -74,6 +86,7 @@ impl BlockBuffer {
             ro_compat_first: 0,
             fresh: std::collections::BTreeSet::new(),
             retired_extent_nodes: Vec::new(),
+            finishing: None,
         }
     }
 
@@ -405,38 +418,52 @@ impl<'a> crate::extent_mut::DeepReader for FsBlockReader<'a> {
 /// mapping blocks the bitmap calls free, and bypassed the journal.
 struct StagedTreeNodes<'a> {
     fs: &'a Filesystem,
-    nodes: &'a std::collections::BTreeMap<u64, Vec<u8>>,
+    map: &'a PwriteMap,
+    verify: crate::extent::ExtentVerifyCtx<'a>,
 }
 
 impl crate::extent_mut::DeepReader for StagedTreeNodes<'_> {
     fn read_block(&self, block: u64, out: &mut [u8]) -> Result<()> {
-        match self.nodes.get(&block) {
-            Some(bytes) if bytes.len() == out.len() => {
-                out.copy_from_slice(bytes);
-                Ok(())
+        if let Some(bytes) = self.map.tree_nodes.get(&block) {
+            if bytes.len() != out.len() {
+                return Err(Error::Corrupt(
+                    "StagedTreeNodes: block length mismatch (callers must pass a buffer sized to fs block_size)",
+                ));
             }
-            Some(_) => Err(Error::Corrupt(
-                "StagedTreeNodes: block length mismatch (callers must pass a buffer sized to fs block_size)",
-            )),
-            None => FsBlockReader { fs: self.fs }.read_block(block, out),
+            out.copy_from_slice(bytes);
+            return Ok(());
         }
+        // A node the write has not changed is read, and held to its
+        // checksum, the first time the write meets it.
+        let mut checked = self
+            .map
+            .checked_nodes
+            .lock()
+            .map_err(|_| Error::Corrupt("extent node cache poisoned"))?;
+        if let Some(bytes) = checked.get(&block).filter(|b| b.len() == out.len()) {
+            out.copy_from_slice(bytes);
+            return Ok(());
+        }
+        FsBlockReader { fs: self.fs }.read_block(block, out)?;
+        let v = &self.verify;
+        if v.csum.enabled && !v.csum.verify_extent_tail(v.ino, v.generation, out) {
+            return Err(Error::BadChecksum {
+                what: "extent block",
+            });
+        }
+        checked.insert(block, out.to_vec());
+        Ok(())
     }
 }
 
+/// For the tree walks, which read one whole node at a time.
 impl crate::block_io::BlockDevice for StagedTreeNodes<'_> {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        self.fs.dev.read_at(offset, buf)?;
-        let bs = self.fs.sb.block_size() as u64;
-        let end = offset + buf.len() as u64;
-        for (&block, bytes) in self.nodes.range(offset / bs..end.div_ceil(bs)) {
-            let (lo, hi) = ((block * bs).max(offset), ((block + 1) * bs).min(end));
-            if lo < hi {
-                buf[(lo - offset) as usize..(hi - offset) as usize].copy_from_slice(
-                    &bytes[(lo - block * bs) as usize..(hi - block * bs) as usize],
-                );
-            }
+        let bs = u64::from(self.fs.sb.block_size());
+        if !offset.is_multiple_of(bs) || buf.len() as u64 != bs {
+            return Err(Error::OutOfBounds);
         }
-        Ok(())
+        crate::extent_mut::DeepReader::read_block(self, offset / bs, buf)
     }
 
     fn size_bytes(&self) -> u64 {
@@ -569,6 +596,9 @@ pub struct Filesystem {
     /// Read through [`Filesystem::allocation_groups`], which is what the
     /// planners must be given.
     uninit_cleared: Mutex<AllocationState>,
+    /// The blocks the volume's own structures hold, as sorted runs. Worked
+    /// out once, from the superblock and the descriptors in memory.
+    system_runs: std::sync::OnceLock<Vec<(u64, u64)>>,
     pub csum: Checksummer,
     /// Dialect detected at mount time from the superblock's feature flags.
     /// Drives runtime dispatch where ext2 / ext3 / ext4 differ — most
@@ -652,6 +682,36 @@ struct NewInodePlan {
     parent_inode: crate::inode::Inode,
     /// Staged write buffer (bitmap + counter deltas already applied).
     buf: BlockBuffer,
+}
+
+/// Where a write's blocks are: the file's extent tree as the open
+/// transaction has it, and what the last call to
+/// `Filesystem::buffer_map_pwrite` allocated.
+struct PwriteMap {
+    /// The 60-byte root in the inode.
+    root: Vec<u8>,
+    /// The tree nodes planned so far, staged here and in the buffer until
+    /// the commit; every lookup reads through them (#389).
+    tree_nodes: BTreeMap<u64, Vec<u8>>,
+    /// The nodes the write has read and not changed, each of which passed
+    /// its checksum.
+    checked_nodes: Mutex<BTreeMap<u64, Vec<u8>>>,
+    /// Logical blocks whose block held none of the file's data before.
+    newly_allocated: std::collections::BTreeSet<u64>,
+    /// Blocks allocated, tree nodes included.
+    allocated_blocks: u64,
+}
+
+impl PwriteMap {
+    fn new(inode: &Inode) -> Self {
+        Self {
+            root: inode.block.to_vec(),
+            tree_nodes: BTreeMap::new(),
+            checked_nodes: Mutex::default(),
+            newly_allocated: std::collections::BTreeSet::new(),
+            allocated_blocks: 0,
+        }
+    }
 }
 
 /// Which BGD "uninit" flag a bitmap-marking call is about — see
@@ -972,6 +1032,7 @@ impl Filesystem {
             sb,
             groups,
             uninit_cleared: Mutex::new(AllocationState::default()),
+            system_runs: std::sync::OnceLock::new(),
             csum,
             flavor,
             journal: None,
@@ -1089,6 +1150,7 @@ impl Filesystem {
     /// Mount read both before replaying the journal, which may carry newer
     /// copies of either (#72).
     fn reload_geometry(&mut self) -> Result<()> {
+        self.system_runs = std::sync::OnceLock::new();
         let sb = Superblock::read(self.dev.as_ref())?;
         features::check_mountable(sb.feature_incompat, sb.feature_ro_compat)?;
         let csum = Checksummer::from_superblock(&sb);
@@ -1545,12 +1607,28 @@ impl Filesystem {
         for (at, &orphan_ino) in chain.iter().enumerate() {
             let next = chain.get(at + 1).copied().unwrap_or(0);
             let mut buf = BlockBuffer::new(bs);
-            if let Some((ino, dtime)) = unstamped.take() {
+            let stamp = unstamped.take();
+            if let Some((ino, dtime)) = stamp {
                 self.buffer_stamp_dtime(&mut buf, ino, dtime)?;
             }
-            let Some((xattr_block, final_dtime, deleted)) =
-                self.buffer_recover_orphan(&mut buf, orphan_ino, next)?
-            else {
+            let recovered = match self.buffer_recover_orphan(&mut buf, orphan_ino, next) {
+                // Damage found after part of the member was staged, such as
+                // a bitmap that fails its checksum: nothing of it is kept.
+                Err(
+                    Error::NeedsCheck(_)
+                    | Error::BadChecksum { .. }
+                    | Error::Corrupt(_)
+                    | Error::InvalidBlock(_),
+                ) => {
+                    buf = BlockBuffer::new(bs);
+                    if let Some((ino, dtime)) = stamp {
+                        self.buffer_stamp_dtime(&mut buf, ino, dtime)?;
+                    }
+                    None
+                }
+                other => other?,
+            };
+            let Some((xattr_block, final_dtime, deleted)) = recovered else {
                 // AN ORPHAN THIS CANNOT RECLAIM STAYS AT THE HEAD (CodeRabbit
                 // on #201). Its inode and blocks are left untouched and the
                 // chain is not advanced past it, so nothing is freed without
@@ -1712,14 +1790,10 @@ impl Filesystem {
             ) else {
                 return Ok(None);
             };
-            let fs_blocks = self.sb.blocks_count;
-            let in_range = |start: u64, len: u64| {
-                start >= self.sb.first_data_block as u64
-                    && start.checked_add(len).is_some_and(|end| end <= fs_blocks)
-            };
-            // A pointer outside the filesystem is a corrupt tree; freeing
-            // around it would clear bits that belong to nothing. Leave the
-            // member whole, as for any member this cannot reclaim.
+            let in_range = |start: u64, len: u64| self.refuse_system_blocks(start, len).is_ok();
+            // A pointer outside the filesystem, or at its own structures, is
+            // a corrupt tree. Leave the member whole, as for any member this
+            // cannot reclaim.
             if !tree
                 .data_runs
                 .iter()
@@ -1728,6 +1802,9 @@ impl Filesystem {
             {
                 return Ok(None);
             }
+            let runs = tree.data_runs.iter().map(|run| (run.start, run.len as u64));
+            let nodes = tree.indirect_blocks.iter().map(|&b| (b, 1));
+            self.expect_frees(buf, orphan_ino, &parsed, runs.chain(nodes).collect());
             for run in &tree.data_runs {
                 self.buffer_free_block_run_and_bgd(buf, run.start, run.len as u64)?;
             }
@@ -1739,7 +1816,17 @@ impl Filesystem {
             let Ok(runs) = self.extent_tree_runs(orphan_ino, &parsed) else {
                 return Ok(None);
             };
+            if runs
+                .iter()
+                .any(|&(start, len)| self.refuse_system_blocks(start, len).is_err())
+            {
+                return Ok(None);
+            }
+            self.expect_frees(buf, orphan_ino, &parsed, runs.clone());
             self.buffer_free_runs(buf, &runs)?;
+        }
+        if buf.finishing.is_none() {
+            self.expect_frees(buf, orphan_ino, &parsed, Vec::new());
         }
         // Its xattr block: freed, or one reference fewer if shared. On a
         // retry the reference may already be gone, so the count is taken
@@ -1897,6 +1984,24 @@ impl Filesystem {
         Ok(())
     }
 
+    /// Say what `buf` is about to free, for [`Self::verify_bitmap`]. Only
+    /// without a journal, where a cut can fall inside a commit.
+    fn expect_frees(
+        &self,
+        buf: &mut BlockBuffer,
+        ino: u32,
+        inode: &Inode,
+        blocks: Vec<(u64, u64)>,
+    ) {
+        if self.journal.is_none() {
+            buf.finishing = Some(FinishedFrees {
+                blocks,
+                shared: inode.file_acl,
+                ino,
+            });
+        }
+    }
+
     /// Finish a `truncate()` that a crash interrupted, for an orphan that
     /// still has directory links.
     ///
@@ -1941,12 +2046,23 @@ impl Filesystem {
                 let Ok((_sc, muts)) = self.plan_inode_truncate(ino, parsed, parsed.size) else {
                     return Ok(None);
                 };
+                let mut runs = Vec::new();
+                for m in &muts {
+                    if let crate::extent_mut::ExtentMutation::FreePhysicalRun { start, len } = m {
+                        if self.refuse_system_blocks(*start, u64::from(*len)).is_err() {
+                            return Ok(None);
+                        }
+                        runs.push((*start, u64::from(*len)));
+                    }
+                }
+                self.expect_frees(buf, ino, parsed, runs);
                 for m in &muts {
                     match m {
                         crate::extent_mut::ExtentMutation::WriteRoot { bytes } => {
                             Self::patch_inode_block_area(&mut raw, bytes)?;
                         }
                         crate::extent_mut::ExtentMutation::WriteTreeBlock { block, bytes } => {
+                            self.refuse_system_blocks(*block, 1)?;
                             buf.put(*block, bytes.clone());
                         }
                         crate::extent_mut::ExtentMutation::FreePhysicalRun { start, len } => {
@@ -2698,7 +2814,7 @@ impl Filesystem {
 
     fn apply_truncate_shrink_locked(&self, ino: u32, new_size: u64) -> Result<()> {
         self.refuse_write()?;
-        let (inode, mut raw) = self.read_inode_verified(ino)?;
+        let (inode, mut raw) = self.live_inode(ino.into())?;
         Self::refuse_truncate_of(&inode)?;
         if new_size > inode.size {
             return Err(Error::InvalidArgument(
@@ -2728,6 +2844,7 @@ impl Filesystem {
                     Self::patch_inode_block_area(&mut raw, bytes)?;
                 }
                 crate::extent_mut::ExtentMutation::WriteTreeBlock { block, bytes } => {
+                    self.refuse_system_blocks(*block, 1)?;
                     buf.put(*block, bytes.clone());
                 }
                 crate::extent_mut::ExtentMutation::FreePhysicalRun { start, len } => {
@@ -2747,7 +2864,19 @@ impl Filesystem {
         // bytes beyond the new EOF. Holes and unwritten extents need no write.
         let tail = (new_size % bs) as usize;
         if tail != 0 {
-            if let Some(block) = self.map_inode_logical(&inode, new_size / bs)? {
+            let verify = crate::extent::ExtentVerifyCtx {
+                csum: &self.csum,
+                ino,
+                generation: inode.generation,
+            };
+            if let Some(block) = crate::extent::map_logical_verified(
+                &inode.block,
+                self.dev.as_ref(),
+                self.sb.block_size(),
+                new_size / bs,
+                Some(&verify),
+            )? {
+                self.refuse_system_blocks(block, 1)?;
                 buf.get_mut(self, block)?[tail..].fill(0);
             }
         }
@@ -3073,7 +3202,7 @@ impl Filesystem {
 
     fn apply_truncate_grow_locked(&self, ino: u32, new_size: u64) -> Result<()> {
         self.refuse_write()?;
-        let (inode, mut raw) = self.read_inode_verified(ino)?;
+        let (inode, mut raw) = self.live_inode(ino.into())?;
         Self::refuse_truncate_of(&inode)?;
         if new_size < inode.size {
             return Err(Error::InvalidArgument(
@@ -3141,8 +3270,14 @@ impl Filesystem {
             ));
         }
         let need_blocks = need_blocks_u64 as u32;
+        // Before the range is looked up block by block.
+        if need_blocks > 0x7FFF {
+            return Err(Error::InvalidArgument(
+                "fallocate: single-extent length > 32K blocks (split needed)",
+            ));
+        }
 
-        let (inode, mut raw) = self.read_inode_verified(ino)?;
+        let (inode, mut raw) = self.live_inode(ino.into())?;
         if !inode.is_file() {
             return Err(Error::InvalidArgument(
                 "fallocate: target is not a regular file",
@@ -3154,11 +3289,25 @@ impl Filesystem {
             ));
         }
 
+        let verify = crate::extent::ExtentVerifyCtx {
+            csum: &self.csum,
+            ino,
+            generation: inode.generation,
+        };
+
         // V1: refuse if any block in range is already mapped — handling
         // the partial-overlap case requires splitting existing extents
         // mid-range, deferred to a follow-up.
         for log in first_block..last_block_excl {
-            if crate::extent::map_logical(&inode.block, self.dev.as_ref(), bs_u32, log)?.is_some() {
+            if crate::extent::map_logical_verified(
+                &inode.block,
+                self.dev.as_ref(),
+                bs_u32,
+                log,
+                Some(&verify),
+            )?
+            .is_some()
+            {
                 return Err(Error::InvalidArgument(
                     "fallocate: range partially mapped (v1 limitation)",
                 ));
@@ -3177,13 +3326,7 @@ impl Filesystem {
         )?;
 
         // Insert as an uninitialized extent so reads see zeros without
-        // hitting disk. Clamp to u16 — the range check above already
-        // bounded need_blocks, but the on-disk extent length is u16.
-        if need_blocks > 0x7FFF {
-            return Err(Error::InvalidArgument(
-                "fallocate: single-extent length > 32K blocks (split needed)",
-            ));
-        }
+        // hitting disk. The length was checked against one extent above.
         let new_extent = crate::extent::Extent {
             logical_block: first_block as u32,
             length: need_blocks as u16,
@@ -3244,6 +3387,7 @@ impl Filesystem {
                     )?
                 };
                 for (block, mut bytes) in deep_plan.block_writes {
+                    self.refuse_system_blocks(block, 1)?;
                     self.stamp_extent_tail(ino, inode.generation, &mut bytes)?;
                     buf.put(block, bytes);
                 }
@@ -3317,6 +3461,13 @@ impl Filesystem {
         offset: u64,
         len: u64,
     ) -> Result<()> {
+        self.clear_range_locked(ino, offset, len, false)
+    }
+
+    /// Make a range read as zeros, in one transaction: its whole blocks
+    /// freed, or with `keep` held as unwritten extents, the holes among them
+    /// allocated.
+    fn clear_range_locked(&self, ino: u32, offset: u64, len: u64, keep: bool) -> Result<()> {
         self.refuse_write()?;
         if len == 0 {
             return Ok(());
@@ -3333,7 +3484,7 @@ impl Filesystem {
         let punch_first = offset.div_ceil(bs);
         let punch_last_excl = end / bs;
 
-        let (inode, mut raw) = self.read_inode_verified(ino)?;
+        let (inode, mut raw) = self.live_inode(ino.into())?;
         if !inode.is_file() {
             return Err(Error::InvalidArgument("punch_hole: not a regular file"));
         }
@@ -3343,6 +3494,8 @@ impl Filesystem {
             ));
         }
 
+        // A node that fails its checksum can name another file's blocks.
+        self.extent_tree_runs(ino, &inode)?;
         let (extents, tree_nodes) =
             crate::extent::collect_all_with_nodes(&inode.block, self.dev.as_ref(), bs_u32)?;
         let mut new_entries: Vec<crate::extent::Extent> = Vec::new();
@@ -3369,6 +3522,7 @@ impl Filesystem {
             else {
                 continue;
             };
+            self.refuse_system_blocks(phys, 1)?;
             let block = buf.get_mut(self, phys)?;
             let (from, to) = ((lo - lb * bs) as usize, (hi - lb * bs) as usize);
             block[from..to].fill(0);
@@ -3378,6 +3532,36 @@ impl Filesystem {
         // between, frees nothing: the tree is left exactly as it is.
         let frees_blocks = punch_first < punch_last_excl;
         for e in extents.iter().filter(|_| frees_blocks) {
+            if keep {
+                let el = e.logical_block as u64;
+                let er = el + e.length as u64;
+                if er <= punch_first || el >= punch_last_excl {
+                    new_entries.push(*e);
+                    continue;
+                }
+                let (from, to) = (el.max(punch_first), er.min(punch_last_excl));
+                self.refuse_system_blocks(e.physical_block + (from - el), to - from)?;
+                let pieces = [
+                    (el, from, e.uninitialized),
+                    (from, to, true),
+                    (to, er, e.uninitialized),
+                ];
+                for (mut at, stop, uninitialized) in pieces {
+                    while at < stop {
+                        // An unwritten extent is one block shorter at most.
+                        let most = if uninitialized { 0x7FFF } else { 0x8000 };
+                        let take = (stop - at).min(most);
+                        new_entries.push(crate::extent::Extent {
+                            logical_block: at as u32,
+                            length: take as u16,
+                            physical_block: e.physical_block + (at - el),
+                            uninitialized,
+                        });
+                        at += take;
+                    }
+                }
+                continue;
+            }
             match punch_survivors(e, punch_first, punch_last_excl) {
                 None => new_entries.push(*e),
                 Some(rest) => {
@@ -3408,10 +3592,23 @@ impl Filesystem {
             freed_blocks += self.buffer_free_runs(&mut buf, &punched_runs)?;
         }
         let mut allocated_blocks = 0;
+        if frees_blocks && keep {
+            if punch_last_excl > u64::from(u32::MAX) {
+                return Err(Error::FileTooLarge);
+            }
+            allocated_blocks += self.buffer_fill_holes(
+                &mut buf,
+                ino,
+                &extents,
+                punch_first..punch_last_excl,
+                &mut new_entries,
+            )?;
+            new_entries = crate::extent_mut::merge_adjacent(new_entries);
+        }
         let mut retired_blocks = 0;
         // A range that covers no extent leaves the tree as it is: laying it
         // out again would only move its nodes.
-        if frees_blocks && !punched_runs.is_empty() {
+        if frees_blocks && (keep || !punched_runs.is_empty()) {
             let gen = u32::from_le_bytes(inode.block[8..12].try_into().unwrap());
             // WITHOUT A JOURNAL THE NEW TREE GOES TO NEW BLOCKS (#710). Laid
             // out over the old nodes, one commit rewrote several leaves in
@@ -3442,7 +3639,7 @@ impl Filesystem {
             // space on a full volume is what a punch is for. A tree in the
             // inode, or a leaf a split extent would overflow, is laid out
             // again as below.
-            let copied = if self.journal.is_none() {
+            let copied = if !keep && self.journal.is_none() {
                 crate::extent_mut::plan_punch_copy_path(
                     &inode.block,
                     self.dev.as_ref(),
@@ -3473,8 +3670,9 @@ impl Filesystem {
                     &mut alloc,
                 )?,
             };
-            allocated_blocks = repacked.allocated_blocks.len() as u64;
+            allocated_blocks += repacked.allocated_blocks.len() as u64;
             for (block, mut bytes) in repacked.block_writes {
+                self.refuse_system_blocks(block, 1)?;
                 self.stamp_extent_tail(ino, inode.generation, &mut bytes)?;
                 buf.put(block, bytes);
             }
@@ -3530,8 +3728,7 @@ impl Filesystem {
     /// (uninitialized-extent semantics) and future writes don't need an
     /// allocation.
     ///
-    /// Two separate transactions today (punch then alloc); a future
-    /// optimization could fold them into one.
+    /// One transaction: a range whose holes do not fit keeps its data.
     pub fn apply_fallocate_zero_range(&self, ino: u32, offset: u64, len: u64) -> Result<()> {
         let _write_guard = self.lock_write()?;
         self.apply_fallocate_zero_range_locked(ino, offset, len)
@@ -3546,18 +3743,103 @@ impl Filesystem {
         if len == 0 {
             return Ok(());
         }
-        self.apply_fallocate_punch_hole_locked(ino, offset, len)?;
-        // Only the whole blocks the punch freed are preallocated again: the
-        // partial ones at the edges stay mapped, their range zeroed (#388).
-        let bs = self.sb.block_size() as u64;
-        let end = offset
-            .checked_add(len)
-            .ok_or(Error::InvalidArgument("zero_range: offset+len overflow"))?;
-        let (first, last) = (offset.div_ceil(bs) * bs, end / bs * bs);
-        if first >= last {
-            return Ok(());
+        self.clear_range_locked(ino, offset, len, true)
+    }
+
+    /// Allocate every block of `range` that no extent maps, adding the
+    /// unwritten extents to `entries`, which is left sorted. Returns the
+    /// blocks allocated.
+    fn buffer_fill_holes(
+        &self,
+        buf: &mut BlockBuffer,
+        ino: u32,
+        extents: &[crate::extent::Extent],
+        range: std::ops::Range<u64>,
+        entries: &mut Vec<crate::extent::Extent>,
+    ) -> Result<u64> {
+        // Counted before anything is allocated: filling a whole large volume
+        // only to run out takes minutes.
+        let held: u64 = extents
+            .iter()
+            .map(|e| {
+                let first = u64::from(e.logical_block);
+                let end = (first + u64::from(e.length)).min(range.end);
+                end.saturating_sub(first.max(range.start))
+            })
+            .sum();
+        if (range.end - range.start).saturating_sub(held) > self.buffered_free_blocks(buf)? {
+            return Err(Error::NoSpaceLeftOnDevice);
         }
-        self.apply_fallocate_keep_size_locked(ino, first, last - first)
+        let group = (ino - 1) / self.sb.inodes_per_group;
+        let mut allocated = 0;
+        let mut at = range.start;
+        let mapped = extents.iter().map(|e| {
+            let first = u64::from(e.logical_block);
+            (first, first + u64::from(e.length))
+        });
+        for (first, end) in mapped.chain(std::iter::once((range.end, range.end))) {
+            while at < first.min(range.end) {
+                let mut want = (first.min(range.end) - at).min(0x7FFF) as u32;
+                let plan = loop {
+                    match self.plan_buffered_block_allocation(buf, want, group) {
+                        Ok(plan) => break plan,
+                        Err(Error::Corrupt(msg)) if msg.contains("contiguous free run") => {
+                            if want == 1 {
+                                return Err(Error::NoSpaceLeftOnDevice);
+                            }
+                            want /= 2;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+                self.buffer_mark_block_run_used(buf, plan.first_block, u64::from(want))?;
+                self.buffer_patch_bgd_counters(
+                    buf,
+                    plan.bgd.group_idx as usize,
+                    plan.bgd.free_blocks_delta,
+                    plan.bgd.free_inodes_delta,
+                    plan.bgd.used_dirs_delta,
+                )?;
+                self.buffer_patch_sb_counters(
+                    buf,
+                    plan.sb.free_blocks_delta,
+                    plan.sb.free_inodes_delta,
+                )?;
+                entries.push(crate::extent::Extent {
+                    logical_block: at as u32,
+                    length: want as u16,
+                    physical_block: plan.first_block,
+                    uninitialized: true,
+                });
+                allocated += u64::from(want);
+                at += u64::from(want);
+            }
+            at = at.max(end);
+        }
+        entries.sort_by_key(|e| e.logical_block);
+        Ok(allocated)
+    }
+
+    /// The free blocks the group descriptors count, with `buf`'s changes.
+    fn buffered_free_blocks(&self, buf: &BlockBuffer) -> Result<u64> {
+        let mut free = 0;
+        let mut table: Option<(u64, Vec<u8>)> = None;
+        for gi in 0..self.groups.len() as u64 {
+            let (block, off) = self.sb.descriptor_location(gi);
+            let bytes = match &mut table {
+                Some((at, bytes)) if *at == block => bytes,
+                other => {
+                    let read = self.buffered_block(buf, block)?;
+                    &mut other.insert((block, read)).1
+                }
+            };
+            let half = |at: usize| u64::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
+            free += half(off + 0x0C);
+            if self.sb.desc_size >= 0x40 {
+                free += half(off + 0x2C) << 16;
+            }
+        }
+        Ok(free)
     }
 
     /// Change the permission bits on `path`. Only the low 12 bits of `mode`
@@ -3711,7 +3993,9 @@ impl Filesystem {
         start: u64,
         len: u64,
     ) -> Result<u64> {
+        self.refuse_system_blocks(start, len)?;
         for (gi, bit_start, chunk) in self.group_chunks(start, len)? {
+            self.verify_bitmap(buf, gi, false)?;
             let bitmap_block = self.groups[gi].block_bitmap;
             {
                 let bm = buf.get_mut(self, bitmap_block)?;
@@ -3728,6 +4012,121 @@ impl Filesystem {
             self.buffer_patch_bgd_counters(buf, gi, chunk as i32, 0, 0)?;
         }
         Ok(len)
+    }
+
+    /// The blocks of the files the volume keeps for itself: the resize
+    /// inode's double-indirect block (what it maps are the reserved
+    /// descriptor blocks, protected with the descriptors), the quota files
+    /// and the orphan file. One that cannot be read adds nothing.
+    fn push_system_file_runs(&self, runs: &mut Vec<(u64, u64)>) {
+        let sb = &self.sb;
+        let field = |at: usize| {
+            sb.raw
+                .get(at..at + 4)
+                .map_or(0, |f| u32::from_le_bytes(f.try_into().unwrap()))
+        };
+        if sb.feature_compat & features::Compat::RESIZE_INODE.bits() != 0 {
+            if let Ok((inode, _)) = self.read_inode_verified(7) {
+                let block = u32::from_le_bytes(inode.block[52..56].try_into().unwrap());
+                if block != 0 && !inode.has_extents() {
+                    runs.push((u64::from(block), u64::from(block) + 1));
+                }
+            }
+        }
+        let mut files = Vec::new();
+        if sb.feature_ro_compat & features::RoCompat::QUOTA.bits() != 0 {
+            files.extend([0x240, 0x244, 0x26C]);
+        }
+        if sb.feature_compat & features::Compat::ORPHAN_FILE.bits() != 0 {
+            files.push(0x280);
+        }
+        for ino in files.into_iter().map(field).filter(|&ino| ino != 0) {
+            let Ok((inode, _)) = self.read_inode_verified(ino) else {
+                continue;
+            };
+            if inode.has_extents() {
+                if let Ok(held) = self.extent_tree_runs(ino, &inode) {
+                    runs.extend(held.iter().map(|&(start, len)| (start, start + len)));
+                }
+            } else if let Ok(held) = crate::indirect_mut::collect_for_free(
+                &inode.block,
+                sb.block_size(),
+                self.blocks_held_at_most(&inode),
+                self.dev.as_ref(),
+            ) {
+                let data = held
+                    .data_runs
+                    .iter()
+                    .map(|r| (r.start, r.start + r.len as u64));
+                runs.extend(data.chain(held.indirect_blocks.iter().map(|&b| (b, b + 1))));
+            }
+        }
+    }
+
+    /// How many data blocks a block-mapped inode can hold: no more than its
+    /// size covers, `i_blocks` counts, or the volume has. A size alone lets
+    /// a damaged map send the walk through billions of pointers.
+    fn blocks_held_at_most(&self, inode: &Inode) -> u32 {
+        let bs = u64::from(self.sb.block_size());
+        let held = if inode.flags & crate::inode::InodeFlags::HUGE_FILE.bits() != 0 {
+            inode.blocks
+        } else {
+            inode.blocks / (bs / 512)
+        };
+        let most = inode.size.div_ceil(bs).min(held).min(self.sb.blocks_count);
+        u32::try_from(most).unwrap_or(u32::MAX)
+    }
+
+    /// The superblock and descriptor copies, the bitmaps, the inode tables,
+    /// the journal in use and the volume's own files, as sorted, merged
+    /// `[start, end)` runs.
+    fn system_runs(&self) -> &[(u64, u64)] {
+        self.system_runs.get_or_init(|| {
+            let sb = &self.sb;
+            let table_len = (u64::from(sb.inodes_per_group) * u64::from(sb.inode_size))
+                .div_ceil(u64::from(sb.block_size()));
+            let mut runs = Vec::with_capacity(self.groups.len() * 4 + 1);
+            // The boot sector's block, where the superblock is not in it.
+            runs.push((0, u64::from(sb.first_data_block)));
+            for (gi, group) in self.groups.iter().enumerate() {
+                let gi = gi as u64;
+                let first = u64::from(sb.first_data_block) + gi * u64::from(sb.blocks_per_group);
+                runs.push((first, first + sb.group_head_metadata_blocks(gi)));
+                runs.push((group.block_bitmap, group.block_bitmap + 1));
+                runs.push((group.inode_bitmap, group.inode_bitmap + 1));
+                runs.push((group.inode_table, group.inode_table + table_len));
+            }
+            self.push_system_file_runs(&mut runs);
+            if let Some(journal) = self.journal.as_ref().and_then(|j| j.lock().ok()) {
+                runs.extend(journal.blocks().iter().map(|&block| (block, block + 1)));
+            }
+            runs.retain(|(start, end)| start < end);
+            runs.sort_unstable();
+            let mut merged: Vec<(u64, u64)> = Vec::with_capacity(runs.len());
+            for (start, end) in runs {
+                match merged.last_mut() {
+                    Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                    _ => merged.push((start, end)),
+                }
+            }
+            merged
+        })
+    }
+
+    /// Refuse a run of blocks a file says it holds, or an allocation offers,
+    /// that leaves the volume or covers one of the volume's own structures.
+    /// Freeing or writing such a run destroys what every file depends on.
+    fn refuse_system_blocks(&self, start: u64, len: u64) -> Result<()> {
+        let end = start.checked_add(len).ok_or(Error::InvalidBlock(start))?;
+        if end > self.sb.blocks_count {
+            return Err(Error::InvalidBlock(self.sb.blocks_count));
+        }
+        let runs = self.system_runs();
+        let next = runs.partition_point(|run| run.1 <= start);
+        if runs.get(next).is_some_and(|run| run.0 < end) {
+            return Err(Error::Corrupt("a file's blocks cover system blocks"));
+        }
+        Ok(())
     }
 
     /// `[start, start + len)` split at block-group boundaries, as
@@ -3862,7 +4261,13 @@ impl Filesystem {
         count: u32,
         hint: u32,
     ) -> Result<crate::alloc::BlockAllocationPlan> {
-        self.plan_buffered_block_allocation_excluding(buf, count, hint, &[])
+        match self.plan_buffered_block_allocation_excluding(buf, count, hint, &[]) {
+            // Not one block free anywhere: the volume is full, not damaged.
+            Err(Error::Corrupt(msg)) if count == 1 && msg.contains("contiguous free run") => {
+                Err(Error::NoSpaceLeftOnDevice)
+            }
+            plan => plan,
+        }
     }
 
     /// [`Self::plan_buffered_block_allocation`], with `reserved` blocks --
@@ -3900,6 +4305,8 @@ impl Filesystem {
         start: u64,
         len: u64,
     ) -> Result<()> {
+        // A bitmap that calls a system block free would put a file there.
+        self.refuse_system_blocks(start, len)?;
         let bpg = self.sb.blocks_per_group as u64;
         let first_data = self.sb.first_data_block as u64;
         let gi = ((start - first_data) / bpg) as usize;
@@ -3924,6 +4331,7 @@ impl Filesystem {
         // Unlike an uninit inode bitmap, "all blocks free" is not the
         // starting point: the group keeps its own fixed metadata in use
         // (see the comment above `alloc::uninit_group_used_ranges`).
+        self.verify_bitmap(buf, gi, false)?;
         let was_uninit = self.clear_bgd_uninit_flag_if_set(buf, gi, BgdUninitFlag::Block)?;
         // The bitmap block of a group that was BLOCK_UNINIT holds nothing
         // meaningful: it starts from what the flag stood for, which is the
@@ -4018,6 +4426,90 @@ impl Filesystem {
         Ok(())
     }
 
+    /// Refuse a group's bitmap that fails its checksum, the first time `buf`
+    /// touches it. Changing one and stamping it again would make its wrong
+    /// bits look right, and the files they name would be given away.
+    fn verify_bitmap(&self, buf: &BlockBuffer, gi: usize, inode_bitmap: bool) -> Result<()> {
+        let (block, coverage, lo_off, hi_off, uninit) = if inode_bitmap {
+            (
+                self.groups[gi].inode_bitmap,
+                self.sb.inodes_per_group,
+                0x1A,
+                0x3A,
+                bgd::BgdFlags::INODE_UNINIT,
+            )
+        } else {
+            (
+                self.groups[gi].block_bitmap,
+                self.sb.blocks_per_group,
+                0x18,
+                0x38,
+                bgd::BgdFlags::BLOCK_UNINIT,
+            )
+        };
+        if !self.csum.enabled || buf.dirty.contains_key(&block) {
+            return Ok(());
+        }
+        let (bgt_block, off) = self.sb.descriptor_location(gi as u64);
+        let descriptors = self.buffered_block(buf, bgt_block)?;
+        let half =
+            |at: usize| u16::from_le_bytes([descriptors[off + at], descriptors[off + at + 1]]);
+        if half(0x12) & uninit.bits() != 0 {
+            return Ok(());
+        }
+        let bitmap = self.read_block(block)?;
+        let end = (coverage as usize).div_ceil(8).min(bitmap.len());
+        let matches = |bitmap: &[u8]| {
+            let csum = crate::checksum::linux_crc32c(self.csum.seed, &bitmap[..end]);
+            csum as u16 == half(lo_off)
+                && (self.sb.desc_size < 0x40 || (csum >> 16) as u16 == half(hi_off))
+        };
+        if matches(&bitmap) {
+            return Ok(());
+        }
+        // The commit a cut interrupted, seen from either side of it: every
+        // bit it freed still set, or all of them clear. Any other difference
+        // is damage.
+        let first = if inode_bitmap {
+            gi as u64 * u64::from(self.sb.inodes_per_group) + 1
+        } else {
+            u64::from(self.sb.first_data_block) + gi as u64 * u64::from(self.sb.blocks_per_group)
+        };
+        let group = first..first + u64::from(coverage);
+        let explained = buf.finishing.as_ref().is_some_and(|frees| {
+            let runs: Vec<(u64, u64)> = match inode_bitmap {
+                true => vec![(u64::from(frees.ino), 1)],
+                false => frees.blocks.clone(),
+            };
+            let shared = (!inode_bitmap && frees.shared != 0).then_some((frees.shared, 1));
+            let with = |runs: &mut dyn Iterator<Item = (u64, u64)>, set: bool| {
+                let mut bitmap = bitmap.clone();
+                for (start, len) in runs {
+                    for at in start.max(group.start)..(start + len).min(group.end) {
+                        let bit = (at - group.start) as usize;
+                        let Some(byte) = bitmap.get_mut(bit / 8) else {
+                            break;
+                        };
+                        let mask = 1u8 << (bit % 8);
+                        *byte = if set { *byte | mask } else { *byte & !mask };
+                    }
+                }
+                matches(&bitmap)
+            };
+            let own = || runs.iter().copied();
+            with(&mut own().chain(shared), true)
+                || with(&mut own().chain(shared), false)
+                || with(&mut own(), false)
+        });
+        if explained {
+            Ok(())
+        } else {
+            Err(Error::NeedsCheck(
+                "a group bitmap does not match its checksum",
+            ))
+        }
+    }
+
     /// Recompute a group's bitmap checksum (inode or block) after its bitmap
     /// block changed, then refresh the BGD checksum. metadata_csum stores the
     /// bitmap crc split lo + hi in the descriptor (inode: 0x1A/0x3A, block:
@@ -4081,6 +4573,7 @@ impl Filesystem {
             return Err(Error::InvalidInode(ino));
         }
         let bit = ((ino - 1) % ipg) as u64;
+        self.verify_bitmap(buf, gi, true)?;
         let bitmap_block = self.groups[gi].inode_bitmap;
         {
             let bm = buf.get_mut(self, bitmap_block)?;
@@ -4092,6 +4585,38 @@ impl Filesystem {
         }
         self.buffer_refresh_bitmap_csum(buf, gi, true)?;
         self.buffer_patch_bgd_counters(buf, gi, 0, 1, 0)
+    }
+
+    /// Refuse to give out an inode a file still has, though its bitmap bit
+    /// is clear. The slots a group has never used are not read: on a volume
+    /// that keeps `bg_itable_unused` they can hold anything.
+    fn refuse_inode_in_use(&self, buf: &BlockBuffer, ino: u32, was_uninit: bool) -> Result<()> {
+        let ipg = self.sb.inodes_per_group;
+        let gi = (ino - 1) / ipg;
+        if was_uninit {
+            return Ok(());
+        }
+        if self.csum.enabled || self.sb.feature_ro_compat & features::RoCompat::GDT_CSUM.bits() != 0
+        {
+            let (bgt_block, off) = self.sb.descriptor_location(u64::from(gi));
+            let d = self.buffered_block(buf, bgt_block)?;
+            let mut unused = u32::from(u16::from_le_bytes([d[off + 0x1C], d[off + 0x1D]]));
+            if self.sb.desc_size >= 0x40 {
+                unused |= u32::from(u16::from_le_bytes([d[off + 0x32], d[off + 0x33]])) << 16;
+            }
+            if (ino - 1) % ipg >= ipg.saturating_sub(unused) {
+                return Ok(());
+            }
+        }
+        // One that does not parse, or fails its checksum, is no file anyone
+        // can read: free as far as the volume can tell.
+        match self.buffered_inode_verified(buf, ino) {
+            Ok((inode, _)) if inode.links_count != 0 && inode.mode != 0 => Err(Error::NeedsCheck(
+                "the inode bitmap calls an inode in use free",
+            )),
+            Ok(_) | Err(Error::BadChecksum { .. }) | Err(Error::Corrupt(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Buffer-side equivalent of `mark_inode_used`: sets the inode
@@ -4123,7 +4648,9 @@ impl Filesystem {
         // hand: creating a file/directory whose parent lands in a
         // previously-untouched group corrupted the parent on the very next
         // allocation, every time, until this was fixed.
+        self.verify_bitmap(buf, gi, true)?;
         let was_uninit = self.clear_bgd_uninit_flag_if_set(buf, gi, BgdUninitFlag::Inode)?;
+        self.refuse_inode_in_use(buf, ino, was_uninit)?;
         let bm = buf.get_mut(self, bitmap_block)?;
         if was_uninit {
             bm.iter_mut().for_each(|byte| *byte = 0);
@@ -5201,7 +5728,7 @@ impl Filesystem {
         use crate::inode::{OFF_FLAGS, USER_MODIFIABLE_FLAGS};
         self.refuse_write()?;
         let ino = self.resolve(path)?;
-        let (inode, mut raw) = self.read_inode_verified(ino)?;
+        let (inode, mut raw) = self.live_inode(ino.into())?;
 
         if (flags ^ inode.flags) & !USER_MODIFIABLE_FLAGS != 0 {
             return Err(Error::InvalidArgument(
@@ -5244,7 +5771,7 @@ impl Filesystem {
         let _write_guard = self.lock_write()?;
         self.refuse_write()?;
         let ino = self.resolve(path)?;
-        let (inode, mut raw) = self.read_inode_verified(ino)?;
+        let (inode, mut raw) = self.live_inode(ino.into())?;
 
         // Locate the in-inode xattr region (starts at 128 + i_extra_isize).
         let inode_size = self.sb.inode_size as usize;
@@ -5364,7 +5891,7 @@ impl Filesystem {
         let _write_guard = self.lock_write()?;
         self.refuse_write()?;
         let ino = self.resolve(path)?;
-        let (inode, mut raw) = self.read_inode_verified(ino)?;
+        let (inode, mut raw) = self.live_inode(ino.into())?;
 
         let inode_size = self.sb.inode_size as usize;
         let mut i_extra_isize = if raw.len() >= 0x82 {
@@ -6515,7 +7042,7 @@ impl Filesystem {
         let _write_guard = self.lock_write()?;
         self.refuse_write()?;
         let ino = self.resolve(path)?;
-        let (inode, mut raw) = self.read_inode_verified(ino)?;
+        let (inode, mut raw) = self.live_inode(ino.into())?;
         if !inode.is_file() {
             return Err(Error::InvalidArgument(
                 "write_file target is not a regular file",
@@ -7017,6 +7544,9 @@ impl Filesystem {
             .ok_or(Error::InvalidArgument("pwrite: offset+len overflow"))?;
         let first_lb = offset / bs;
         let last_lb_excl = end.div_ceil(bs);
+        if last_lb_excl > u64::from(u32::MAX) {
+            return Err(Error::FileTooLarge);
+        }
 
         // A pwrite journals its data blocks and its metadata in ONE
         // transaction, and a transaction has to fit in the journal: the
@@ -7030,6 +7560,26 @@ impl Filesystem {
         let max_data_blocks = self.pwrite_chunk_blocks();
         let max_chunk = max_data_blocks * bs;
         if len > max_chunk {
+            // Every chunk is placed before the first is written, in the
+            // order and against the bitmaps the chunks will see, so a write
+            // that does not fit writes none of them.
+            {
+                let mut buf = BlockBuffer::new(self.sb.block_size());
+                let placed = if inode.has_inline_data() {
+                    self.buffer_convert_inline_file(&mut buf, ino, &inode, &raw, true)?
+                        .0
+                } else {
+                    inode.clone()
+                };
+                let mut map = PwriteMap::new(&placed);
+                let mut at = offset;
+                while at < end {
+                    let stop = at + max_chunk.min(end - at);
+                    let blocks = at / bs..stop.div_ceil(bs);
+                    self.buffer_map_pwrite(&mut buf, ino, &placed, blocks, &mut map)?;
+                    at = stop;
+                }
+            }
             let mut chunk_off = 0u64;
             while chunk_off < len {
                 let take = max_chunk.min(len - chunk_off);
@@ -7064,258 +7614,21 @@ impl Filesystem {
             (inode, raw)
         };
 
-        // Working copy of the 60-byte inline extent root. Updated in place
-        // as we insert extents for each unmapped run; patched into `raw`
-        // once at the end.
-        let mut root_bytes: Vec<u8> = inode.block.to_vec();
-        // The tree nodes this call has planned, staged here and in `buf`
-        // until the commit; every lookup below reads through them (#389).
-        let mut tree_nodes: std::collections::BTreeMap<u64, Vec<u8>> =
-            std::collections::BTreeMap::new();
-
-        let group_idx_of_inode = (ino - 1) / self.sb.inodes_per_group;
-
-        // Track which logical blocks were freshly allocated by this call.
-        // Phase-2 writes for these MUST NOT read from disk (the prior
-        // contents of those physical blocks are stale junk from whoever
-        // freed them last); they get a zero-init buffer instead.
-        let mut newly_alloc: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
-        let mut alloc_total_blocks: u64 = 0;
-
-        // A PREALLOCATED BLOCK IS NOT A HOLE. `map_logical` answers `None`
-        // for an uninitialized extent, so reads see zeros, and Phase 1
-        // below took that for a hole: it allocated a fresh block and was
-        // refused inserting an extent over the preallocated one. The
-        // blocks already belong to the file, so the write goes into them
-        // and the range it covers becomes initialized. They count as new
-        // in Phase 2: a zero-filled block holds the data, so whatever the
-        // preallocated block held never becomes readable.
-        let mut preallocated = false;
-        for lb in first_lb..last_lb_excl.min(u64::from(u32::MAX)) {
-            if let Some(e) = crate::extent::lookup(
-                &root_bytes,
-                &StagedTreeNodes {
-                    fs: self,
-                    nodes: &tree_nodes,
-                },
-                self.sb.block_size(),
-                lb,
-            )? {
-                if e.uninitialized {
-                    preallocated = true;
-                    break;
-                }
-            }
-        }
-        if preallocated {
-            let (new_root, converted) = crate::extent_mut::plan_initialize_range(
-                &root_bytes,
-                first_lb as u32,
-                last_lb_excl.min(u64::from(u32::MAX)) as u32,
-            )
-            .map_err(|e| match e {
-                Error::CorruptExtentTree(msg)
-                    if msg.contains("multi-level") || msg.contains("LEAF_FULL") =>
-                {
-                    Error::Unsupported(
-                        "pwrite: writing into a preallocated range needs its extent split \
-                         in a tree deeper than the inode's inline root",
-                    )
-                }
-                e => e,
-            })?;
-            root_bytes = new_root;
-            newly_alloc.extend(converted.into_iter().map(u64::from));
-        }
-
-        // Phase 1: walk affected logical blocks; allocate each contiguous
-        // unmapped run as one physical extent and stage the bitmap/BGD
-        // updates. Repeated `map_logical` calls re-parse `root_bytes` each
-        // time, so the in-progress inserts are visible to subsequent
-        // lookups in the same loop.
-        let mut lb = first_lb;
-        while lb < last_lb_excl {
-            let mapped = crate::extent::map_logical(
-                &root_bytes,
-                &StagedTreeNodes {
-                    fs: self,
-                    nodes: &tree_nodes,
-                },
-                self.sb.block_size(),
-                lb,
-            )?;
-            if mapped.is_some() {
-                lb += 1;
-                continue;
-            }
-            // Find the end of this unmapped run.
-            let mut run_end = lb + 1;
-            while run_end < last_lb_excl {
-                let p = crate::extent::map_logical(
-                    &root_bytes,
-                    &StagedTreeNodes {
-                        fs: self,
-                        nodes: &tree_nodes,
-                    },
-                    self.sb.block_size(),
-                    run_end,
-                )?;
-                if p.is_some() {
-                    break;
-                }
-                run_end += 1;
-            }
-            let run_len_u64 = run_end - lb;
-            if run_len_u64 > u32::MAX as u64 {
-                return Err(Error::InvalidArgument(
-                    "pwrite: unmapped run exceeds u32 block count",
-                ));
-            }
-
-            // Allocate physical blocks for this logical run, splitting
-            // across smaller contiguous physical runs when no single
-            // group has a free run that size. Each sub-allocation is
-            // staged into the buffer (bitmap + BGD) and inserted as its
-            // own extent. plan_insert_extent auto-merges adjacent extents
-            // so the *common* sequential-write case still produces one
-            // extent overall.
-            let mut remaining_in_run = run_len_u64 as u32;
-            let mut sub_lb = lb;
-            while remaining_in_run > 0 {
-                let mut want = remaining_in_run;
-                let plan = loop {
-                    let plan_result =
-                        self.plan_buffered_block_allocation(&buf, want, group_idx_of_inode);
-                    match plan_result {
-                        Ok(p) => break p,
-                        Err(Error::Corrupt(msg)) if msg.contains("contiguous free run") => {
-                            if want == 1 {
-                                // Even a single block isn't available
-                                // anywhere — true ENOSPC.
-                                return Err(Error::NoSpaceLeftOnDevice);
-                            }
-                            // Fragmented: halve the request and retry.
-                            // Each successful sub-run becomes its own
-                            // extent; the outer while loop keeps drawing
-                            // until the whole logical run is covered.
-                            want /= 2;
-                        }
-                        Err(e) => return Err(e),
-                    }
-                };
-
-                let got = want;
-                let got_u64 = got as u64;
-
-                self.buffer_mark_block_run_used(&mut buf, plan.first_block, got_u64)?;
-                self.buffer_patch_bgd_counters(
-                    &mut buf,
-                    plan.bgd.group_idx as usize,
-                    plan.bgd.free_blocks_delta,
-                    plan.bgd.free_inodes_delta,
-                    plan.bgd.used_dirs_delta,
-                )?;
-                alloc_total_blocks += got_u64;
-
-                let new_extent = crate::extent::Extent {
-                    logical_block: sub_lb as u32,
-                    length: got as u16,
-                    physical_block: plan.first_block,
-                    uninitialized: false,
-                };
-
-                // Try the inline-root insert first; on overflow fall back
-                // to the depth-promoting deep insert. Both paths produce a
-                // new 60-byte root that we splice into `raw` at the end.
-                match crate::extent_mut::plan_insert_extent(&root_bytes, new_extent) {
-                    Ok(muts) => {
-                        for m in &muts {
-                            if let crate::extent_mut::ExtentMutation::WriteRoot { bytes } = m {
-                                root_bytes = bytes.clone();
-                            }
-                        }
-                    }
-                    Err(Error::CorruptExtentTree(msg))
-                        if msg.contains("LEAF_FULL_NEEDS_PROMOTION")
-                            || msg.contains("multi-level tree mutation") =>
-                    {
-                        // Two distinct failures both route to the deep path:
-                        // 1. Inline leaf root has 4 entries already
-                        //    (LEAF_FULL_NEEDS_PROMOTION) → promote to depth 1.
-                        // 2. Root has *already* been promoted on a prior
-                        //    insert in this same call → root is an index
-                        //    node, so the inline-leaf-only `plan_insert_extent`
-                        //    bails with "multi-level tree mutation". The
-                        //    deep planner descends correctly.
-                        // Allocate tree-meta blocks one at a time via the
-                        // same buffer-aware allocator. Each call stages a
-                        // bitmap + BGD update so subsequent allocations
-                        // see the just-claimed bits.
-                        let reader = StagedTreeNodes {
-                            fs: self,
-                            nodes: &tree_nodes,
-                        };
-                        let mut meta_blocks_alloc: u64 = 0;
-                        let inode_generation = inode.generation;
-                        let (deep_plan, retired) = {
-                            let mut alloc_closure = || -> Result<u64> {
-                                let p = self.plan_buffered_block_allocation(
-                                    &buf,
-                                    1,
-                                    group_idx_of_inode,
-                                )?;
-                                self.buffer_mark_block_run_used(&mut buf, p.first_block, 1)?;
-                                self.buffer_patch_bgd_counters(
-                                    &mut buf,
-                                    p.bgd.group_idx as usize,
-                                    p.bgd.free_blocks_delta,
-                                    0,
-                                    0,
-                                )?;
-                                meta_blocks_alloc += 1;
-                                Ok(p.first_block)
-                            };
-                            crate::extent_mut::plan_insert_extent_deep_with_copy_on_write(
-                                &root_bytes,
-                                new_extent,
-                                self.sb.block_size(),
-                                &reader,
-                                &mut alloc_closure,
-                                self.journal.is_none(),
-                            )?
-                        };
-                        root_bytes = deep_plan.new_root;
-                        for (block, bytes) in deep_plan.block_writes {
-                            let mut bytes = bytes;
-                            self.stamp_extent_tail(ino, inode_generation, &mut bytes)?;
-                            // Staged, never written ahead of the commit: a
-                            // later sub-run's plan and every lookup read it
-                            // back through `tree_nodes` (#389).
-                            tree_nodes.insert(block, bytes.clone());
-                            buf.put(block, bytes);
-                        }
-                        for block in &retired {
-                            tree_nodes.remove(block);
-                        }
-                        alloc_total_blocks += meta_blocks_alloc;
-                        buf.retire_extent_nodes(retired);
-                    }
-                    Err(e) => return Err(e),
-                }
-
-                // Mark these logical blocks as freshly-allocated so Phase 2
-                // writes use put() (zero-init) instead of get_mut()
-                // (read-from-disk-and-modify).
-                for x in sub_lb..(sub_lb + got_u64) {
-                    newly_alloc.insert(x);
-                }
-
-                sub_lb += got_u64;
-                remaining_in_run -= got;
-            }
-
-            lb = run_end;
-        }
+        let mut map = PwriteMap::new(&inode);
+        self.buffer_map_pwrite(&mut buf, ino, &inode, first_lb..last_lb_excl, &mut map)?;
+        let verify = crate::extent::ExtentVerifyCtx {
+            csum: &self.csum,
+            ino,
+            generation: inode.generation,
+        };
+        let reader = StagedTreeNodes {
+            fs: self,
+            map: &map,
+            verify,
+        };
+        let root_bytes = &map.root;
+        let newly_alloc = &map.newly_allocated;
+        let alloc_total_blocks = map.allocated_blocks;
 
         // Phase 2: splice the chunk into each affected block.
         let mut data_off: usize = 0;
@@ -7327,16 +7640,18 @@ impl Filesystem {
             let in_block_off = (chunk_start - block_byte_start) as usize;
             let chunk_len = (chunk_end - chunk_start) as usize;
 
-            let phys = crate::extent::map_logical(
-                &root_bytes,
-                &StagedTreeNodes { fs: self, nodes: &tree_nodes },
+            let phys = crate::extent::map_logical_verified(
+                root_bytes,
+                &reader,
                 self.sb.block_size(),
                 cur_lb,
+                None,
             )?
             .ok_or(Error::Corrupt(
                 "pwrite Phase 2: logical block unmapped after Phase 1 (allocator/extent insert mismatch)",
             ))?;
 
+            self.refuse_system_blocks(phys, 1)?;
             if newly_alloc.contains(&cur_lb) {
                 // Fresh block: zero-init then splice. Avoids reading stale
                 // bytes from a previously-freed extent.
@@ -7363,7 +7678,7 @@ impl Filesystem {
 
         // Phase 3: patch the extent root onto `raw`, update size + sectors,
         // recompute the inode checksum, stage the inode write.
-        Self::patch_inode_block_area(&mut raw, &root_bytes)?;
+        Self::patch_inode_block_area(&mut raw, root_bytes)?;
         let new_size = inode.size.max(end);
         let added_blocks = alloc_total_blocks - buf.retired_extent_nodes.len() as u64;
         let new_sectors = inode
@@ -7381,6 +7696,344 @@ impl Filesystem {
         // Phase 5: commit everything atomically (journaled if available).
         self.commit_block_buffer(buf)?;
         Ok(new_size)
+    }
+
+    /// Find a block for every logical block of `blocks` in an extent-mapped
+    /// file, staging what it allocates in `buf` and the tree in `map`. No
+    /// data is staged, so a caller can ask whether a write fits.
+    fn buffer_map_pwrite(
+        &self,
+        buf: &mut BlockBuffer,
+        ino: u32,
+        inode: &Inode,
+        blocks: std::ops::Range<u64>,
+        map: &mut PwriteMap,
+    ) -> Result<()> {
+        let (first_lb, last_lb_excl) = (blocks.start, blocks.end);
+        let verify = crate::extent::ExtentVerifyCtx {
+            csum: &self.csum,
+            ino,
+            generation: inode.generation,
+        };
+        let group_idx_of_inode = (ino - 1) / self.sb.inodes_per_group;
+
+        // Track which logical blocks were freshly allocated by this call.
+        // Phase-2 writes for these MUST NOT read from disk (the prior
+        // contents of those physical blocks are stale junk from whoever
+        // freed them last); they get a zero-init buffer instead.
+        map.newly_allocated.clear();
+        map.allocated_blocks = 0;
+
+        // A PREALLOCATED BLOCK IS NOT A HOLE. `map_logical` answers `None`
+        // for an uninitialized extent, so reads see zeros, and Phase 1
+        // below took that for a hole: it allocated a fresh block and was
+        // refused inserting an extent over the preallocated one. The
+        // blocks already belong to the file, so the write goes into them
+        // and the range it covers becomes initialized. They count as new
+        // in Phase 2: a zero-filled block holds the data, so whatever the
+        // preallocated block held never becomes readable.
+        self.buffer_initialize_range(buf, ino, inode, first_lb..last_lb_excl, map)?;
+
+        // Phase 1: walk affected logical blocks; allocate each contiguous
+        // unmapped run as one physical extent and stage the bitmap/BGD
+        // updates. Repeated `map_logical` calls re-parse `map.root` each
+        // time, so the in-progress inserts are visible to subsequent
+        // lookups in the same loop.
+        let mut lb = first_lb;
+        while lb < last_lb_excl {
+            let mapped = crate::extent::map_logical_verified(
+                &map.root,
+                &StagedTreeNodes {
+                    fs: self,
+                    map,
+                    verify,
+                },
+                self.sb.block_size(),
+                lb,
+                None,
+            )?;
+            if let Some(block) = mapped {
+                self.refuse_system_blocks(block, 1)?;
+                lb += 1;
+                continue;
+            }
+            // Find the end of this unmapped run.
+            let mut run_end = lb + 1;
+            while run_end < last_lb_excl {
+                let p = crate::extent::map_logical_verified(
+                    &map.root,
+                    &StagedTreeNodes {
+                        fs: self,
+                        map,
+                        verify,
+                    },
+                    self.sb.block_size(),
+                    run_end,
+                    None,
+                )?;
+                if p.is_some() {
+                    break;
+                }
+                run_end += 1;
+            }
+            let run_len_u64 = run_end - lb;
+            if run_len_u64 > u32::MAX as u64 {
+                return Err(Error::InvalidArgument(
+                    "pwrite: unmapped run exceeds u32 block count",
+                ));
+            }
+
+            // Allocate physical blocks for this logical run, splitting
+            // across smaller contiguous physical runs when no single
+            // group has a free run that size. Each sub-allocation is
+            // staged into the buffer (bitmap + BGD) and inserted as its
+            // own extent. plan_insert_extent auto-merges adjacent extents
+            // so the *common* sequential-write case still produces one
+            // extent overall.
+            let mut remaining_in_run = run_len_u64 as u32;
+            let mut sub_lb = lb;
+            while remaining_in_run > 0 {
+                let mut want = remaining_in_run;
+                let plan = loop {
+                    let plan_result =
+                        self.plan_buffered_block_allocation(buf, want, group_idx_of_inode);
+                    match plan_result {
+                        Ok(p) => break p,
+                        Err(Error::Corrupt(msg)) if msg.contains("contiguous free run") => {
+                            if want == 1 {
+                                // Even a single block isn't available
+                                // anywhere — true ENOSPC.
+                                return Err(Error::NoSpaceLeftOnDevice);
+                            }
+                            // Fragmented: halve the request and retry.
+                            // Each successful sub-run becomes its own
+                            // extent; the outer while loop keeps drawing
+                            // until the whole logical run is covered.
+                            want /= 2;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+
+                let got = want;
+                let got_u64 = got as u64;
+
+                self.buffer_mark_block_run_used(buf, plan.first_block, got_u64)?;
+                self.buffer_patch_bgd_counters(
+                    buf,
+                    plan.bgd.group_idx as usize,
+                    plan.bgd.free_blocks_delta,
+                    plan.bgd.free_inodes_delta,
+                    plan.bgd.used_dirs_delta,
+                )?;
+                map.allocated_blocks += got_u64;
+
+                let new_extent = crate::extent::Extent {
+                    logical_block: sub_lb as u32,
+                    length: got as u16,
+                    physical_block: plan.first_block,
+                    uninitialized: false,
+                };
+
+                self.buffer_insert_extent(buf, ino, inode, new_extent, map)?;
+
+                // Mark these logical blocks as freshly-allocated so Phase 2
+                // writes use put() (zero-init) instead of get_mut()
+                // (read-from-disk-and-modify).
+                for x in sub_lb..(sub_lb + got_u64) {
+                    map.newly_allocated.insert(x);
+                }
+
+                sub_lb += got_u64;
+                remaining_in_run -= got;
+            }
+
+            lb = run_end;
+        }
+        Ok(())
+    }
+
+    /// Mark `blocks` initialized wherever an uninitialized extent covers
+    /// them, and count them as new in `map`. One leaf is changed at a time;
+    /// one with no room for the split pieces is split as any insert splits it.
+    fn buffer_initialize_range(
+        &self,
+        buf: &mut BlockBuffer,
+        ino: u32,
+        inode: &Inode,
+        blocks: std::ops::Range<u64>,
+        map: &mut PwriteMap,
+    ) -> Result<()> {
+        let verify = crate::extent::ExtentVerifyCtx {
+            csum: &self.csum,
+            ino,
+            generation: inode.generation,
+        };
+        let bs = self.sb.block_size();
+        let end = blocks.end.min(u64::from(u32::MAX));
+        let mut at = blocks.start;
+        while at < end {
+            let reader = StagedTreeNodes {
+                fs: self,
+                map,
+                verify,
+            };
+            let found = crate::extent::lookup(&map.root, &reader, bs, at)?;
+            let Some(e) = found else {
+                at += 1;
+                continue;
+            };
+            let first = u64::from(e.logical_block);
+            let next = first + u64::from(e.length);
+            if !e.uninitialized {
+                at = next;
+                continue;
+            }
+            let (leaf_block, leaf) =
+                crate::extent_mut::leaf_holding(&map.root, at as u32, bs, &reader)?;
+            match crate::extent_mut::plan_initialize_range(&leaf, at as u32, end as u32) {
+                Ok((bytes, converted)) => {
+                    self.buffer_put_leaf(buf, ino, inode, leaf_block, bytes, map)?;
+                    map.newly_allocated
+                        .extend(converted.into_iter().map(u64::from));
+                }
+                Err(Error::CorruptExtentTree(msg)) if msg.contains("LEAF_FULL") => {
+                    let stop = next.min(end);
+                    let mut pieces = [(first, at, true), (at, stop, false), (stop, next, true)]
+                        .into_iter()
+                        .filter(|(from, to, _)| from < to)
+                        .map(|(from, to, uninitialized)| crate::extent::Extent {
+                            logical_block: from as u32,
+                            length: (to - from) as u16,
+                            physical_block: e.physical_block + (from - first),
+                            uninitialized,
+                        });
+                    if let Some(head) = pieces.next() {
+                        let bytes = crate::extent_mut::shorten_extent(&leaf, head)?;
+                        self.buffer_put_leaf(buf, ino, inode, leaf_block, bytes, map)?;
+                    }
+                    for piece in pieces {
+                        self.buffer_insert_extent(buf, ino, inode, piece, map)?;
+                    }
+                    map.newly_allocated.extend(at..stop);
+                }
+                Err(e) => return Err(e),
+            }
+            at = next;
+        }
+        Ok(())
+    }
+
+    /// Stage a changed leaf of `map`'s tree; block 0 is the inline root.
+    fn buffer_put_leaf(
+        &self,
+        buf: &mut BlockBuffer,
+        ino: u32,
+        inode: &Inode,
+        block: u64,
+        mut bytes: Vec<u8>,
+        map: &mut PwriteMap,
+    ) -> Result<()> {
+        if block == 0 {
+            map.root = bytes;
+            return Ok(());
+        }
+        // A tree node the file names on a system block is not the file's.
+        self.refuse_system_blocks(block, 1)?;
+        self.stamp_extent_tail(ino, inode.generation, &mut bytes)?;
+        map.tree_nodes.insert(block, bytes.clone());
+        buf.put(block, bytes);
+        Ok(())
+    }
+
+    /// Add an extent to `map`'s tree, allocating the tree blocks it needs.
+    fn buffer_insert_extent(
+        &self,
+        buf: &mut BlockBuffer,
+        ino: u32,
+        inode: &Inode,
+        new_extent: crate::extent::Extent,
+        map: &mut PwriteMap,
+    ) -> Result<()> {
+        let verify = crate::extent::ExtentVerifyCtx {
+            csum: &self.csum,
+            ino,
+            generation: inode.generation,
+        };
+        let group = (ino - 1) / self.sb.inodes_per_group;
+        // Try the inline-root insert first; on overflow fall back
+        // to the depth-promoting deep insert. Both paths produce a
+        // new 60-byte root that we splice into `raw` at the end.
+        match crate::extent_mut::plan_insert_extent(&map.root, new_extent) {
+            Ok(muts) => {
+                for m in &muts {
+                    if let crate::extent_mut::ExtentMutation::WriteRoot { bytes } = m {
+                        map.root = bytes.clone();
+                    }
+                }
+            }
+            Err(Error::CorruptExtentTree(msg))
+                if msg.contains("LEAF_FULL_NEEDS_PROMOTION")
+                    || msg.contains("multi-level tree mutation") =>
+            {
+                // Two distinct failures both route to the deep path:
+                // 1. Inline leaf root has 4 entries already
+                //    (LEAF_FULL_NEEDS_PROMOTION) → promote to depth 1.
+                // 2. Root has *already* been promoted on a prior
+                //    insert in this same call → root is an index
+                //    node, so the inline-leaf-only `plan_insert_extent`
+                //    bails with "multi-level tree mutation". The
+                //    deep planner descends correctly.
+                // Allocate tree-meta blocks one at a time via the
+                // same buffer-aware allocator. Each call stages a
+                // bitmap + BGD update so subsequent allocations
+                // see the just-claimed bits.
+                let reader = StagedTreeNodes {
+                    fs: self,
+                    map,
+                    verify,
+                };
+                let mut meta_blocks_alloc: u64 = 0;
+                let (deep_plan, retired) = {
+                    let mut alloc_closure = || -> Result<u64> {
+                        let p = self.plan_buffered_block_allocation(buf, 1, group)?;
+                        self.buffer_mark_block_run_used(buf, p.first_block, 1)?;
+                        self.buffer_patch_bgd_counters(
+                            buf,
+                            p.bgd.group_idx as usize,
+                            p.bgd.free_blocks_delta,
+                            0,
+                            0,
+                        )?;
+                        meta_blocks_alloc += 1;
+                        Ok(p.first_block)
+                    };
+                    crate::extent_mut::plan_insert_extent_deep_with_copy_on_write(
+                        &map.root,
+                        new_extent,
+                        self.sb.block_size(),
+                        &reader,
+                        &mut alloc_closure,
+                        self.journal.is_none(),
+                    )?
+                };
+                map.root = deep_plan.new_root;
+                for (block, bytes) in deep_plan.block_writes {
+                    // Staged, never written ahead of the commit: a
+                    // later sub-run's plan and every lookup read it
+                    // back through `tree_nodes` (#389).
+                    self.buffer_put_leaf(buf, ino, inode, block, bytes, map)?;
+                }
+                for block in &retired {
+                    map.tree_nodes.remove(block);
+                }
+                map.allocated_blocks += meta_blocks_alloc;
+                buf.retire_extent_nodes(retired);
+            }
+            Err(e) => return Err(e),
+        }
+
+        Ok(())
     }
 
     /// Buffer-friendly variant of `finalize_inode_after_write`: patches
@@ -8136,7 +8789,7 @@ impl Filesystem {
                 return Ok(());
             }
 
-            let (dst_old_inode, mut dst_old_raw) = self.read_inode_verified(dst_old_ino)?;
+            let (dst_old_inode, mut dst_old_raw) = self.live_inode(dst_old_ino.into())?;
             let dst_is_dir = dst_old_inode.is_dir();
 
             // Type compatibility — rename(2) forbids crossing the
@@ -9315,6 +9968,9 @@ mod large_file_activation;
 
 #[cfg(test)]
 mod no_journal_write_order;
+
+#[cfg(test)]
+mod refused_changes;
 
 #[cfg(test)]
 mod tests {

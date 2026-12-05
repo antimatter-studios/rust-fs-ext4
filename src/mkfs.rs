@@ -974,7 +974,7 @@ pub(crate) use crate::superblock::classic_sparse_super as group_has_super;
 /// `block_size`, `max_len`, `first = 1` (block 0 is the JSB itself),
 /// `sequence = 1` (replay starts here on first mount), `start = 0`
 /// (journal is clean — nothing to replay), per-volume `uuid`.
-fn build_jbd2_superblock(block_size: u32, max_len: u32, uuid: &[u8; 16]) -> Vec<u8> {
+pub(crate) fn build_jbd2_superblock(block_size: u32, max_len: u32, uuid: &[u8; 16]) -> Vec<u8> {
     let mut buf = vec![0u8; block_size as usize];
     // Header: magic + block_type + h_sequence (big-endian).
     buf[0x00..0x04].copy_from_slice(&crate::jbd2::JBD2_MAGIC_NUMBER.to_be_bytes());
