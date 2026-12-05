@@ -340,7 +340,10 @@ vars:
   # grep check under pipefail no longer fails on its own match.
   # v0.11.0: guest test concurrency follows the resource profile, and each
   # guest run gets a private disk-backed temporary directory.
-  LINUX_HARNESS_REF: v0.12.0
+  # latest: follow the harness's moving `latest` tag, which each harness
+  # release moves to itself (owner policy, 2026-12-04). The install-virtiofsd
+  # action refs in .github/workflows say @latest too.
+  LINUX_HARNESS_REF: latest
 
 # The harness's consumer tasks, as `chore vm:<task>`. OPTIONAL because the
 # harness is a sibling that `chore siblings` itself checks out: without
