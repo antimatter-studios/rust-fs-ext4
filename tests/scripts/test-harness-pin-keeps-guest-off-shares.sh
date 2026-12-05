@@ -42,9 +42,13 @@ at_or_above v1.0.0 "$FLOOR" || fail "v1.0.0 reads as below the floor $FLOOR"
 if at_or_above v0.5.2 "$FLOOR"; then fail "v0.5.2 reads as at or above the floor $FLOOR"; fi
 if at_or_above v0.4.0 "$FLOOR"; then fail "v0.4.0 reads as at or above the floor $FLOOR"; fi
 
-pin="$(sed -nE 's/^ *LINUX_HARNESS_REF: *(v[0-9]+\.[0-9]+\.[0-9]+) *$/\1/p' "$CHORES")"
+# `latest` is the harness's moving tag, which only a release moves, to
+# itself; every release since v0.5.3 is above the floor.
+pin="$(sed -nE 's/^ *LINUX_HARNESS_REF: *(v[0-9]+\.[0-9]+\.[0-9]+|latest) *$/\1/p' "$CHORES")"
 if [ -z "$pin" ]; then
-    fail "chores.yml has no LINUX_HARNESS_REF of the form vX.Y.Z"
+    fail "chores.yml has no LINUX_HARNESS_REF of the form vX.Y.Z or latest"
+elif [ "$pin" = latest ]; then
+    :
 elif ! at_or_above "$pin" "$FLOOR"; then
     fail "LINUX_HARNESS_REF is $pin; below $FLOOR a Mac-hosted guest writes to the shares and can empty a test's file (#611)"
 fi
