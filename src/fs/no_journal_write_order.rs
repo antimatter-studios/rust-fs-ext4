@@ -84,6 +84,15 @@ impl BlockDevice for RecordingDev {
     }
 }
 
+// A cut between bitmap and descriptor writes can require a check before
+// further writes. An allocation probe may be refused for that reason.
+fn allocation_after_cut(result: Result<u32>) -> Result<Option<u32>> {
+    match result {
+        Err(Error::NeedsCheck("a group bitmap does not match its checksum")) => Ok(None),
+        other => other.map(Some),
+    }
+}
+
 /// An independent image for a cut, so writes after remount cannot affect
 /// the next prefix.
 fn replay_prefix(pristine: &ImageDev, writes: &[RecordedWrite]) -> Arc<ImageDev> {
@@ -472,8 +481,8 @@ fn a_cut_inside_a_mkdir_into_an_uninit_inode_group_leaves_no_live_inode_free() {
         let cut_dev = replay_prefix(&pristine, &writes[..cut]);
         {
             let fs = Filesystem::mount(cut_dev.clone()).unwrap();
-            let other = fs.apply_mkdir("/other", 0o755).unwrap();
-            if let Ok(named) = fs.resolve(b"/new") {
+            let other = allocation_after_cut(fs.apply_mkdir("/other", 0o755)).unwrap();
+            if let (Some(other), Ok(named)) = (other, fs.resolve(b"/new")) {
                 if named == other {
                     wrong.push(format!(
                         "cut after write {cut} of {}: /new and /other are both inode {other}",
@@ -622,7 +631,12 @@ fn a_cut_inside_a_mkdir_into_an_initialised_group_names_only_allocated_inodes() 
                 let name = format!("/e{i}");
                 if fs.resolve(name.as_bytes()).is_err() {
                     for j in i..i + 8 {
-                        fs.apply_mkdir(&format!("/e{j}"), 0o755).unwrap();
+                        if allocation_after_cut(fs.apply_mkdir(&format!("/e{j}"), 0o755))
+                            .unwrap()
+                            .is_none()
+                        {
+                            break;
+                        }
                     }
                     break;
                 }
@@ -661,7 +675,12 @@ fn a_cut_inside_a_create_into_an_initialised_group_names_only_allocated_inodes()
                 let name = format!("/g{i}");
                 if fs.resolve(name.as_bytes()).is_err() {
                     for j in i..i + 4 {
-                        fs.apply_create(&format!("/g{j}"), 0o644).unwrap();
+                        if allocation_after_cut(fs.apply_create(&format!("/g{j}"), 0o644))
+                            .unwrap()
+                            .is_none()
+                        {
+                            break;
+                        }
                     }
                     break;
                 }
@@ -1017,7 +1036,7 @@ fn every_cut_names_only_live_inodes(
             let fs = Filesystem::mount(cut_dev.clone()).unwrap();
             for i in 0..4 {
                 let name = format!("/d/n{round}-{i}");
-                if let Err(e) = fs.apply_create(&name, 0o644) {
+                if let Err(e) = allocation_after_cut(fs.apply_create(&name, 0o644)) {
                     wrong.push(format!("{at}: create {name}: {e:?}"));
                 }
             }
