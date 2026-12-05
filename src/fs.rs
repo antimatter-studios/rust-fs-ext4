@@ -1500,6 +1500,10 @@ impl Filesystem {
 
         if chain.is_empty() {
             let mut buf = BlockBuffer::new(bs);
+            // A cut after everything but the superblock leaves a head that
+            // is already reclaimed, and descriptors that already hold its
+            // credit: the superblock's totals are taken from them (#696).
+            self.buffer_derive_free_counts(&mut buf)?;
             self.buffer_patch_sb_last_orphan(&mut buf, 0)?;
             return self.commit_block_buffer(buf).map(|()| 0);
         }
@@ -1510,7 +1514,7 @@ impl Filesystem {
             if let Some((ino, dtime)) = unstamped.take() {
                 self.buffer_stamp_dtime(&mut buf, ino, dtime)?;
             }
-            let Some((blocks, final_dtime, deleted)) =
+            let Some((xattr_block, final_dtime, deleted)) =
                 self.buffer_recover_orphan(&mut buf, orphan_ino, next)?
             else {
                 // AN ORPHAN THIS CANNOT RECLAIM STAYS AT THE HEAD (CodeRabbit
@@ -1522,7 +1526,14 @@ impl Filesystem {
                 self.commit_block_buffer(buf)?;
                 break;
             };
-            self.buffer_patch_sb_counters(&mut buf, blocks as i64, i32::from(deleted))?;
+            // NOT A DELTA (#696). Without a journal this member may be a
+            // retry of a commit cut part way, whose descriptor already
+            // carries the credit while the superblock does not, or the other
+            // way round. Adding `blocks` again counted the same blocks free
+            // twice, and too high a free count lets a later allocation take
+            // blocks still in use. The counts are read off the bitmaps this
+            // commit leaves instead, which a retry reaches again unchanged.
+            self.buffer_derive_free_counts(&mut buf)?;
             reclaimed += usize::from(deleted);
             if next == 0 {
                 self.buffer_stamp_dtime(&mut buf, orphan_ino, final_dtime)?;
@@ -1530,9 +1541,65 @@ impl Filesystem {
                 unstamped = Some((orphan_ino, final_dtime));
             }
             self.buffer_patch_sb_last_orphan(&mut buf, next)?;
-            self.commit_block_buffer(buf)?;
+            // WITHOUT A JOURNAL, THE INODE GOES OUT AFTER WHAT IT FREES
+            // (#696, review of #703). The inode is the only record of which
+            // blocks the member held, and its table can sit before a later
+            // group's bitmap on disk. Written in one pass, a cut between
+            // them left that group's descriptor credited, its bits still set
+            // and the inode zeroed: the retry had nothing to free, and the
+            // blocks stayed allocated to nothing. So the bitmaps,
+            // descriptors and tree blocks are committed first, with the
+            // inode still whole, and the inode table and the superblock
+            // after; a cut in the first leaves a retry that frees the same
+            // blocks again and recounts.
+            //
+            // The xattr block goes in a commit of its own between them
+            // (#706). Lowering a shared block's `h_refcount` cannot be
+            // repeated safely, so a retry recounts it instead whenever the
+            // orphan's inode bit is already clear -- which the first commit
+            // guarantees is so before the count is ever written. Written
+            // before the inode, a cut after it leaves the inode still naming
+            // the block for the recount to see.
+            if self.journal.is_none() {
+                let naming = self.split_off_inode_tables_and_superblock(&mut buf);
+                let mut xattr = BlockBuffer::new(bs);
+                if let Some(bytes) = buf.dirty.remove(&xattr_block) {
+                    xattr.put(xattr_block, bytes);
+                }
+                self.commit_block_buffer(buf)?;
+                self.commit_block_buffer(xattr)?;
+                self.commit_block_buffer(naming)?;
+            } else {
+                self.commit_block_buffer(buf)?;
+            }
         }
         Ok(reclaimed)
+    }
+
+    /// Move the inode table blocks and the superblock out of `buf` into a
+    /// buffer of their own, to be committed after it. Everything else --
+    /// bitmaps, descriptors and the uninit flags they clear, tree and xattr
+    /// blocks -- stays in `buf`.
+    fn split_off_inode_tables_and_superblock(&self, buf: &mut BlockBuffer) -> BlockBuffer {
+        let bs = u64::from(self.sb.block_size());
+        let table_blocks =
+            (u64::from(self.sb.inodes_per_group) * u64::from(self.sb.inode_size)).div_ceil(bs);
+        let sb_block = crate::superblock::SUPERBLOCK_OFFSET / bs;
+        let names = |block: u64| {
+            block == sb_block
+                || self
+                    .groups
+                    .iter()
+                    .any(|g| block >= g.inode_table && block < g.inode_table + table_blocks)
+        };
+        let mut naming = BlockBuffer::new(self.sb.block_size());
+        let moved: Vec<u64> = buf.dirty.keys().copied().filter(|&b| names(b)).collect();
+        for block in moved {
+            if let Some(bytes) = buf.dirty.remove(&block) {
+                naming.put(block, bytes);
+            }
+        }
+        naming
     }
 
     /// Set `ino`'s `i_dtime` in `buf`, keeping its checksum right.
@@ -1552,8 +1619,9 @@ impl Filesystem {
     }
 
     /// Reclaim one chain member into `buf`, leaving `link` in its
-    /// `i_dtime`. Returns the blocks freed, the `i_dtime` the member ends
-    /// with, and whether the inode itself was freed; `None`, having touched
+    /// `i_dtime`. Returns the xattr block it released (0 for none), the
+    /// `i_dtime` the member ends with, and whether the inode itself was
+    /// freed; `None`, having touched
     /// nothing, for a member this cannot reclaim whole -- one that does not
     /// parse, one whose indirect tree cannot be read or points outside the
     /// filesystem, or one whose extent tree the truncate planner does not
@@ -1565,6 +1633,10 @@ impl Filesystem {
         link: u32,
     ) -> Result<Option<(u64, u32, bool)>> {
         let bs = self.sb.block_size();
+        // A first attempt finds the orphan still allocated. Its bit already
+        // clear means an earlier attempt was cut after its bitmaps, and may
+        // or may not have released the xattr block too (#706).
+        let retried = !self.inode_bit_is_set(orphan_ino)?;
         // Read the orphan's raw bytes (skip csum verify — orphan
         // inodes routinely carry stale csums by design).
         let mut raw = self.read_inode_raw(orphan_ino)?;
@@ -1577,16 +1649,14 @@ impl Filesystem {
         // truncate, not a deletion. Finish the truncate and leave
         // the file alone.
         if parsed.links_count != 0 {
-            let Some(freed) =
-                self.buffer_finish_interrupted_truncate(buf, orphan_ino, &parsed, raw)?
+            let Some(_) = self.buffer_finish_interrupted_truncate(buf, orphan_ino, &parsed, raw)?
             else {
                 return Ok(None);
             };
             self.buffer_stamp_dtime(buf, orphan_ino, link)?;
-            return Ok(Some((freed, 0, false)));
+            return Ok(Some((0, 0, false)));
         }
 
-        let mut freed = 0u64;
         // LEGACY INDIRECT: every ext2 and ext3 file. Its data blocks and
         // the indirect blocks that map them are freed with it, as far as
         // its size reaches -- the bound the kernel's truncate uses -- in
@@ -1625,24 +1695,39 @@ impl Filesystem {
                 return Ok(None);
             }
             for run in &tree.data_runs {
-                freed += self.buffer_free_block_run_and_bgd(buf, run.start, run.len as u64)?;
+                self.buffer_free_block_run_and_bgd(buf, run.start, run.len as u64)?;
             }
             for &block in &tree.indirect_blocks {
-                freed += self.buffer_free_block_run_and_bgd(buf, block, 1)?;
+                self.buffer_free_block_run_and_bgd(buf, block, 1)?;
             }
         }
         if parsed.has_extents() {
             let Ok(runs) = self.extent_tree_runs(orphan_ino, &parsed) else {
                 return Ok(None);
             };
-            freed += self.buffer_free_runs(buf, &runs)?;
+            self.buffer_free_runs(buf, &runs)?;
         }
-        // Its xattr block: freed, or one reference fewer if shared.
+        // Its xattr block: freed, or one reference fewer if shared. On a
+        // retry the reference may already be gone, so the count is taken
+        // from the inodes that still name the block instead.
         if parsed.file_acl != 0 {
-            freed += self.buffer_release_xattr_block(buf, parsed.file_acl)?;
+            if retried {
+                self.buffer_recount_xattr_block(buf, orphan_ino, parsed.file_acl)?;
+            } else {
+                self.buffer_release_xattr_block(buf, parsed.file_acl)?;
+            }
         }
         // Free the inode bitmap slot + BGD free_inodes++.
         self.buffer_free_inode_slot(buf, orphan_ino)?;
+        // A freed directory no longer contributes to its group's on-disk
+        // used directory count (#705). Recount from the inode bitmap because
+        // an interrupted write without a journal can leave the inode mode
+        // intact after the count has been updated. A retry could otherwise
+        // subtract the same directory twice.
+        if parsed.mode & 0xF000 == 0x4000 {
+            let ipg = self.sb.inodes_per_group;
+            self.buffer_recount_used_dirs(buf, ((orphan_ino - 1) / ipg) as usize)?;
+        }
 
         // Zero the inode body (preserve generation). i_blocks is moot
         // once zeroed; the freed extents are in the counters above.
@@ -1655,7 +1740,127 @@ impl Filesystem {
         raw[0x64..0x68].copy_from_slice(&old_gen.to_le_bytes());
         self.finalize_inode_raw(orphan_ino, old_gen, &mut raw)?;
         self.buffer_write_inode(buf, orphan_ino, &raw)?;
-        Ok(Some((freed, self.dtime_now(), true)))
+        Ok(Some((parsed.file_acl, self.dtime_now(), true)))
+    }
+
+    /// Set group `gi`'s `bg_used_dirs_count` to the directories its inode
+    /// bitmap, as staged in `buf`, holds (#705).
+    ///
+    /// The same however much of an earlier attempt reached the disk, where
+    /// a delta is not: it reads the bitmap this commit leaves and the modes
+    /// of the inodes it marks in use, as e2fsck's pass 5 counts them. One
+    /// group's inode table is read, and only for an orphan that is a
+    /// directory.
+    fn buffer_recount_used_dirs(&self, buf: &mut BlockBuffer, gi: usize) -> Result<()> {
+        let group = self
+            .groups
+            .get(gi)
+            .ok_or(Error::Corrupt("group out of range"))?;
+        let ipg = self.sb.inodes_per_group;
+        let bs = u64::from(self.sb.block_size());
+        let inode_size = u64::from(self.sb.inode_size);
+        let bitmap = buf.get_mut(self, group.inode_bitmap)?.clone();
+        let mut dirs = 0u32;
+        let mut table: Option<(u64, Vec<u8>)> = None;
+        for bit in 0..ipg {
+            let Some(byte) = bitmap.get((bit / 8) as usize) else {
+                break;
+            };
+            if byte & (1 << (bit % 8)) == 0 {
+                continue;
+            }
+            let at = u64::from(bit) * inode_size;
+            let block = group.inode_table + at / bs;
+            if table.as_ref().is_none_or(|(b, _)| *b != block) {
+                let bytes = match buf.dirty.get(&block) {
+                    Some(b) => b.clone(),
+                    None => self.read_block(block)?,
+                };
+                table = Some((block, bytes));
+            }
+            let bytes = &table.as_ref().unwrap().1;
+            let off = (at % bs) as usize;
+            let mode = bytes
+                .get(off..off + 2)
+                .ok_or(Error::Corrupt("inode slice exceeds block data"))?;
+            if u16::from_le_bytes([mode[0], mode[1]]) & 0xF000 == 0x4000 {
+                dirs += 1;
+            }
+        }
+        let (desc_block, off) = self.sb.descriptor_location(gi as u64);
+        let current = {
+            let block = buf.get_mut(self, desc_block)?;
+            let raw = block
+                .get(off..off + self.sb.desc_size as usize)
+                .ok_or(Error::Corrupt("group descriptor exceeds its block"))?;
+            BlockGroupDescriptor::parse(raw, self.sb.desc_size)?.used_dirs_count
+        };
+        let delta = i32::try_from(i64::from(dirs) - i64::from(current))
+            .map_err(|_| Error::Corrupt("group used directory count out of range"))?;
+        if delta != 0 {
+            self.buffer_patch_bgd_counters(buf, gi, 0, 0, delta)?;
+        }
+        Ok(())
+    }
+
+    /// Set the external xattr block `block_nr`'s `h_refcount` to the number
+    /// of allocated inodes other than `orphan` that name it, or free it when
+    /// none does (#706).
+    ///
+    /// For a recovery retried after a cut, which cannot tell whether the
+    /// earlier attempt already dropped the orphan's reference: lowering the
+    /// count again left it one below the files using it, and at one freed
+    /// the block under a live file. This walks every allocated inode, which
+    /// is costly, and runs only on that retry.
+    fn buffer_recount_xattr_block(
+        &self,
+        buf: &mut BlockBuffer,
+        orphan: u32,
+        block_nr: u64,
+    ) -> Result<()> {
+        let mut block = self.buffer_read_xattr_block(buf, block_nr)?;
+        let ipg = self.sb.inodes_per_group;
+        let groups = self.allocation_groups();
+        let mut names = 0u32;
+        for gi in 0..groups.len() {
+            let group = &groups[gi];
+            if group.flags().contains(bgd::BgdFlags::INODE_UNINIT) {
+                continue;
+            }
+            let bitmap = self.read_block(group.inode_bitmap)?;
+            for bit in 0..ipg {
+                let Some(byte) = bitmap.get((bit / 8) as usize) else {
+                    break;
+                };
+                if byte & (1 << (bit % 8)) == 0 {
+                    continue;
+                }
+                let ino = gi as u32 * ipg + bit + 1;
+                if ino == orphan {
+                    continue;
+                }
+                let raw = self.read_inode_raw(ino)?;
+                if raw.len() < 0x78 {
+                    continue;
+                }
+                let lo = u64::from(u32::from_le_bytes(raw[0x68..0x6C].try_into().unwrap()));
+                let hi = u64::from(u16::from_le_bytes(raw[0x76..0x78].try_into().unwrap()));
+                if (hi << 32) | lo == block_nr {
+                    names += 1;
+                }
+            }
+        }
+        if names == 0 {
+            buf.dirty.remove(&block_nr);
+            self.buffer_free_block_run_and_bgd(buf, block_nr, 1)?;
+            return Ok(());
+        }
+        block[4..8].copy_from_slice(&names.to_le_bytes());
+        if self.csum.enabled {
+            self.csum.patch_xattr_block(block_nr, &mut block);
+        }
+        buf.put(block_nr, block);
+        Ok(())
     }
 
     /// Finish a `truncate()` that a crash interrupted, for an orphan that
@@ -3870,6 +4075,99 @@ impl Filesystem {
             sb[0x3FC..0x400].copy_from_slice(&csum.to_le_bytes());
         }
         Ok(())
+    }
+
+    /// Set the free counts from the bitmaps: every group whose block or
+    /// inode bitmap `buf` stages gets the free counts that bitmap holds, and
+    /// the superblock gets the sum of every group's descriptor, as staged
+    /// in `buf` or as on disk.
+    ///
+    /// For a commit that may repeat one cut short (#696): the result is the
+    /// same however much of the earlier attempt reached the disk, where a
+    /// delta added to whatever the descriptors held counted it twice. A
+    /// group still flagged uninit for a bitmap keeps its count, since that
+    /// bitmap's bytes stand for nothing.
+    fn buffer_derive_free_counts(&self, buf: &mut BlockBuffer) -> Result<()> {
+        let bpg = u64::from(self.sb.blocks_per_group);
+        let ipg = self.sb.inodes_per_group;
+        let first_data = u64::from(self.sb.first_data_block);
+        let desc_size = self.sb.desc_size;
+        for (gi, group) in self.groups.iter().enumerate() {
+            let blocks_staged = buf.dirty.contains_key(&group.block_bitmap);
+            let inodes_staged = buf.dirty.contains_key(&group.inode_bitmap);
+            if !blocks_staged && !inodes_staged {
+                continue;
+            }
+            let (desc_block, off) = self.sb.descriptor_location(gi as u64);
+            let desc = {
+                let block = buf.get_mut(self, desc_block)?;
+                let raw = block
+                    .get(off..off + desc_size as usize)
+                    .ok_or(Error::Corrupt("group descriptor exceeds its block"))?;
+                BlockGroupDescriptor::parse(raw, desc_size)?
+            };
+            let flags = desc.flags();
+            let mut blocks_delta = 0i64;
+            if blocks_staged && !flags.contains(bgd::BgdFlags::BLOCK_UNINIT) {
+                let group_first = first_data + gi as u64 * bpg;
+                let bits = bpg.min(self.sb.blocks_count.saturating_sub(group_first)) as u32;
+                let free = crate::fsck::count_zero_bits_le(&buf.dirty[&group.block_bitmap], bits);
+                blocks_delta = i64::from(free) - i64::from(desc.free_blocks_count);
+            }
+            let mut inodes_delta = 0i64;
+            if inodes_staged && !flags.contains(bgd::BgdFlags::INODE_UNINIT) {
+                let free = crate::fsck::count_zero_bits_le(&buf.dirty[&group.inode_bitmap], ipg);
+                inodes_delta = i64::from(free) - i64::from(desc.free_inodes_count);
+            }
+            if blocks_delta != 0 || inodes_delta != 0 {
+                let to_i32 = |d: i64| {
+                    i32::try_from(d).map_err(|_| Error::Corrupt("group free count out of range"))
+                };
+                self.buffer_patch_bgd_counters(
+                    buf,
+                    gi,
+                    to_i32(blocks_delta)?,
+                    to_i32(inodes_delta)?,
+                    0,
+                )?;
+            }
+        }
+
+        // The superblock's totals: every descriptor, staged or on disk.
+        let mut read: HashMap<u64, Vec<u8>> = HashMap::new();
+        let (mut free_blocks, mut free_inodes) = (0u64, 0u64);
+        for gi in 0..self.groups.len() {
+            let (desc_block, off) = self.sb.descriptor_location(gi as u64);
+            let block = match buf.dirty.get(&desc_block) {
+                Some(b) => b,
+                None => {
+                    if let std::collections::hash_map::Entry::Vacant(e) = read.entry(desc_block) {
+                        e.insert(self.read_block(desc_block)?);
+                    }
+                    &read[&desc_block]
+                }
+            };
+            let raw = block
+                .get(off..off + desc_size as usize)
+                .ok_or(Error::Corrupt("group descriptor exceeds its block"))?;
+            let desc = BlockGroupDescriptor::parse(raw, desc_size)?;
+            free_blocks += u64::from(desc.free_blocks_count);
+            free_inodes += u64::from(desc.free_inodes_count);
+        }
+        let bs = u64::from(self.sb.block_size());
+        let sb_offset = crate::superblock::SUPERBLOCK_OFFSET;
+        let (cur_blocks, cur_inodes) = {
+            let block = buf.get_mut(self, sb_offset / bs)?;
+            let off = (sb_offset % bs) as usize;
+            let sb = &block[off..off + 1024];
+            let lo = u64::from(u32::from_le_bytes(sb[0x0C..0x10].try_into().unwrap()));
+            let hi = u64::from(u32::from_le_bytes(sb[0x158..0x15C].try_into().unwrap()));
+            let inodes = u32::from_le_bytes(sb[0x10..0x14].try_into().unwrap());
+            ((hi << 32) | lo, u64::from(inodes))
+        };
+        let inodes_delta = i32::try_from(free_inodes as i64 - cur_inodes as i64)
+            .map_err(|_| Error::Corrupt("superblock free inode count out of range"))?;
+        self.buffer_patch_sb_counters(buf, free_blocks as i64 - cur_blocks as i64, inodes_delta)
     }
 
     /// Buffer-side OR of `bits` into the SB's `s_feature_compat` (0x5C).
@@ -9554,6 +9852,18 @@ mod tests {
         assert_eq!(inode.size, 0, "its body is gone");
     }
 
+    /// fsck finds nothing after the retry of a cut recovery: every group's
+    /// free counts equal its bitmaps, and the superblock's equal their sum
+    /// (#696), as well as every structural check.
+    fn assert_audit_clean(fs: &Filesystem, cut: usize) {
+        let report = crate::fsck::audit(fs, u32::MAX, u32::MAX).expect("audit");
+        assert!(
+            report.anomalies.is_empty(),
+            "cut {cut}: after the retry, fsck finds {:?}",
+            report.anomalies
+        );
+    }
+
     /// A device that drops every write after the first `budget`, as power
     /// loss would, and reports success for them.
     struct CrashDev {
@@ -9664,25 +9974,11 @@ mod tests {
                         .is_empty(),
                     "cut {cut}: the next mount left the orphan on the chain"
                 );
-                // Free-count drift is allowed: a retry credits the counts a
-                // crashed attempt already credited, and `e2fsck -p` fixes
-                // "free blocks count wrong" silently. Anything else is not.
-                let report = crate::fsck::audit(&fs, u32::MAX, u32::MAX).expect("audit");
-                let serious: Vec<_> = report
-                    .anomalies
-                    .iter()
-                    .filter(|a| {
-                        !matches!(
-                            a,
-                            crate::fsck::Anomaly::BlockGroupFreeCountDrift { .. }
-                                | crate::fsck::Anomaly::SuperblockFreeCountDrift { .. }
-                        )
-                    })
-                    .collect();
-                assert!(
-                    serious.is_empty(),
-                    "cut {cut}: after the retry, fsck finds {serious:?}"
-                );
+                // Free-count drift included (#696): a retry that credited
+                // the counts a crashed attempt had already credited left
+                // them too high, and a later allocation could take blocks
+                // still in use.
+                assert_audit_clean(&fs, cut);
                 // Reclaimed means free in the inode bitmap. A crash between
                 // that bit and the inode table can leave the body unzeroed
                 // with no deletion time, which `e2fsck -p` stamps silently;
@@ -9700,6 +9996,375 @@ mod tests {
             total.unwrap_or(0) > 1,
             "the recovery commit must span several writes to cut"
         );
+    }
+
+    /// Unjournaled orphan recovery whose orphan sits in one group and its
+    /// blocks in another, cut after every write, leaves the free counts
+    /// equal to the bitmaps and no block held by nothing (#696, review of
+    /// #703).
+    ///
+    /// The commit went out in block order, so the first group's inode table
+    /// -- the only record of which blocks the orphan held -- could reach the
+    /// disk before the second group's block bitmap. A cut between them left
+    /// the second group's descriptor credited, its bitmap bits still set and
+    /// the inode zeroed: the retry freed nothing, and the blocks stayed
+    /// allocated to nothing with the counts too high. The orphan here also
+    /// has an extent tree leaf, since its extents do not fit in the inode.
+    #[test]
+    fn unjournaled_recovery_of_an_orphan_whose_blocks_are_in_another_group_survives_every_cut() {
+        const V: u64 = 64 * 1024 * 1024;
+        const SMALL: u64 = 2048;
+        let dev = ImageDev::new("fs", V);
+        crate::mkfs::format_filesystem(dev.as_ref(), Some("orphan"), None, V, SMALL as u32)
+            .expect("format");
+        let group1_free_bits = |fs: &Filesystem| {
+            let bpg = u64::from(fs.sb.blocks_per_group);
+            let first = u64::from(fs.sb.first_data_block) + bpg;
+            let bits = bpg.min(fs.sb.blocks_count - first) as u32;
+            let bitmap = fs.read_block(fs.groups[1].block_bitmap).expect("bitmap");
+            crate::fsck::count_zero_bits_le(&bitmap, bits)
+        };
+        let free1_before;
+        let planted = {
+            let fs = mount(&dev);
+            assert!(fs.journal.is_none(), "fixture: the unjournaled path");
+            assert!(fs.groups.len() >= 2, "fixture: two groups");
+            // Fill the first group, so the orphan's blocks land in the second.
+            fs.apply_create("/fill", 0o644).expect("create fill");
+            let live = crate::bgd::read_all(fs.dev.as_ref(), &fs.sb, &fs.csum).expect("bgds");
+            let free0 = u64::from(live[0].free_blocks_count);
+            fs.apply_pwrite("/fill", 0, &vec![0x11u8; ((free0 - 8) * SMALL) as usize])
+                .expect("fill");
+            free1_before = group1_free_bits(&mount(&dev));
+            let ino = fs.apply_create("/gone.txt", 0o644).expect("create");
+            // Eight runs with holes between them: more than the inode's
+            // four extents, so the tree has a leaf block.
+            for i in 0..8u64 {
+                fs.apply_pwrite("/gone.txt", i * 3 * SMALL, &[0xAB; 2 * SMALL as usize])
+                    .expect("write");
+            }
+            let (inode, _) = fs.read_inode_verified(ino).expect("inode");
+            let runs = fs.extent_tree_runs(ino, &inode).expect("runs");
+            let held: u64 = runs.iter().map(|r| r.1).sum();
+            assert_eq!(held, 17, "fixture: 16 data blocks and one extent leaf");
+            assert!(
+                ino <= fs.sb.inodes_per_group,
+                "fixture: the inode in group 0"
+            );
+            let group1 = u64::from(fs.sb.first_data_block) + u64::from(fs.sb.blocks_per_group);
+            assert!(
+                runs.iter().any(|r| r.0 >= group1),
+                "fixture: blocks in group 1, got {runs:?}"
+            );
+            ino
+        };
+        {
+            let fs = mount(&dev);
+            let (root, _) = fs.read_inode_verified(2).expect("root");
+            let mut buf = BlockBuffer::new(fs.sb.block_size());
+            fs.buffer_remove_dir_entry(&mut buf, 2, &root, b"gone.txt")
+                .expect("remove the name");
+            fs.commit_block_buffer(buf).expect("commit");
+            plant_orphan(&fs, planted, 0, None);
+        }
+        let snapshot = dev.snapshot();
+
+        let mut total = None;
+        let mut failures = Vec::new();
+        for cut in 0.. {
+            let image = snapshot.snapshot();
+            let crash = std::sync::Arc::new(CrashDev {
+                inner: image.clone(),
+                budget: cut,
+                writes: std::sync::atomic::AtomicUsize::new(0),
+            });
+            drop(Filesystem::mount(crash.clone()).expect("mount through the cut"));
+            let written = crash.writes.load(std::sync::atomic::Ordering::SeqCst);
+            total.get_or_insert(written);
+
+            drop(mount(&image));
+            let fs = mount(&image);
+            if !fs.orphan_list().expect("orphan_list").is_empty() {
+                failures.push(format!("cut {cut}: the orphan is still on the chain"));
+            }
+            if fs.inode_bit_is_set(planted).expect("inode bitmap") {
+                failures.push(format!("cut {cut}: the orphan is still allocated"));
+            }
+            let report = crate::fsck::audit(&fs, u32::MAX, u32::MAX).expect("audit");
+            if !report.anomalies.is_empty() {
+                failures.push(format!("cut {cut}: {:?}", report.anomalies));
+            }
+            // Every block the orphan held is free again in the bitmap, not
+            // left set with nothing naming it.
+            let free1 = group1_free_bits(&fs);
+            if free1 != free1_before {
+                failures.push(format!(
+                    "cut {cut}: group 1 has {free1} free blocks, {free1_before} before the orphan"
+                ));
+            }
+            if cut >= written {
+                break;
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(total.unwrap_or(0) > 2, "recovery must span several writes");
+    }
+
+    /// Unjournaled recovery of an orphan that shares its xattr block with a
+    /// live file, cut after every write, leaves the block's reference count
+    /// equal to the inodes that name it (#706).
+    ///
+    /// The reference is dropped by lowering `h_refcount`, which is not
+    /// idempotent: a cut after the xattr block was written and before the
+    /// orphan's inode was cleared made the retry lower it again, to a count
+    /// one below the files using it, and the next delete of the live file
+    /// would free a block still named. At a count of one the retry freed the
+    /// block outright under the live file.
+    #[test]
+    fn unjournaled_recovery_of_an_orphan_sharing_an_xattr_block_survives_every_cut() {
+        let dev = formatted();
+        let (planted, keep, shared) = {
+            let fs = mount(&dev);
+            assert!(fs.journal.is_none(), "fixture: the unjournaled path");
+            let keep = fs.apply_create("/keep", 0o644).expect("create keep");
+            // Too large for the inode, so it goes to an external block.
+            fs.apply_setxattr("/keep", "user.big", &[0x5A; 1500])
+                .expect("setxattr");
+            let ino = fs.apply_create("/gone.txt", 0o644).expect("create");
+            fs.apply_pwrite("/gone.txt", 0, &[0xAB; 3 * BS as usize])
+                .expect("write");
+            let (kept, _) = fs.read_inode_verified(keep).expect("keep");
+            assert_ne!(kept.file_acl, 0, "fixture: an external xattr block");
+            (ino, keep, kept.file_acl)
+        };
+        {
+            // Share it: the orphan names the same block, which counts two.
+            let fs = mount(&dev);
+            let mut buf = BlockBuffer::new(fs.sb.block_size());
+            let (inode, mut raw) = fs.read_inode_verified(planted).expect("orphan");
+            raw[0x68..0x6C].copy_from_slice(&(shared as u32).to_le_bytes());
+            raw[0x76..0x78].copy_from_slice(&((shared >> 32) as u16).to_le_bytes());
+            let sectors =
+                u32::from_le_bytes(raw[0x1C..0x20].try_into().unwrap()) + fs.sb.block_size() / 512;
+            raw[0x1C..0x20].copy_from_slice(&sectors.to_le_bytes());
+            fs.finalize_inode_raw(planted, inode.generation, &mut raw)
+                .expect("finalize");
+            fs.buffer_write_inode(&mut buf, planted, &raw)
+                .expect("write inode");
+            let block = buf.get_mut(&fs, shared).expect("xattr block");
+            block[4..8].copy_from_slice(&2u32.to_le_bytes());
+            fs.csum.patch_xattr_block(shared, block);
+            let (root, _) = fs.read_inode_verified(2).expect("root");
+            fs.buffer_remove_dir_entry(&mut buf, 2, &root, b"gone.txt")
+                .expect("remove the name");
+            fs.commit_block_buffer(buf).expect("commit");
+            plant_orphan(&fs, planted, 0, None);
+        }
+        let snapshot = dev.snapshot();
+
+        let mut total = None;
+        let mut failures = Vec::new();
+        for cut in 0.. {
+            let image = snapshot.snapshot();
+            let crash = std::sync::Arc::new(CrashDev {
+                inner: image.clone(),
+                budget: cut,
+                writes: std::sync::atomic::AtomicUsize::new(0),
+            });
+            drop(Filesystem::mount(crash.clone()).expect("mount through the cut"));
+            let written = crash.writes.load(std::sync::atomic::Ordering::SeqCst);
+            total.get_or_insert(written);
+
+            drop(mount(&image));
+            let fs = mount(&image);
+            if !fs.orphan_list().expect("orphan_list").is_empty() {
+                failures.push(format!("cut {cut}: the orphan is still on the chain"));
+            }
+            if fs.inode_bit_is_set(planted).expect("inode bitmap") {
+                failures.push(format!("cut {cut}: the orphan is still allocated"));
+            }
+            let block = fs.read_block(shared).expect("xattr block");
+            let refs = u32::from_le_bytes(block[4..8].try_into().unwrap());
+            if refs != 1 {
+                failures.push(format!(
+                    "cut {cut}: h_refcount {refs}, named by one inode (the live file)"
+                ));
+            }
+            let group = ((shared - u64::from(fs.sb.first_data_block))
+                / u64::from(fs.sb.blocks_per_group)) as usize;
+            let bit =
+                (shared - u64::from(fs.sb.first_data_block)) % u64::from(fs.sb.blocks_per_group);
+            let bitmap = fs
+                .read_block(fs.groups[group].block_bitmap)
+                .expect("bitmap");
+            if bitmap[(bit / 8) as usize] & (1 << (bit % 8)) == 0 {
+                failures.push(format!("cut {cut}: the live file's xattr block was freed"));
+            }
+            if let Err(e) = crate::xattr::check_external_block(&fs.csum, shared, &block) {
+                failures.push(format!("cut {cut}: the live file's xattr block: {e:?}"));
+            }
+            let (kept, _) = fs.read_inode_verified(keep).expect("keep");
+            if kept.file_acl != shared {
+                failures.push(format!("cut {cut}: the live file lost its xattr block"));
+            }
+            let report = crate::fsck::audit(&fs, u32::MAX, u32::MAX).expect("audit");
+            if !report.anomalies.is_empty() {
+                failures.push(format!("cut {cut}: {:?}", report.anomalies));
+            }
+            if cut >= written {
+                break;
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(total.unwrap_or(0) > 2, "recovery must span several writes");
+    }
+
+    /// `/d`, a directory holding a file, removed while still open: its name
+    /// gone from the root, the root's link for its `..` dropped, and itself
+    /// at the head of the orphan chain with no links, as rmdir leaves a
+    /// directory a process still has open. Returns its inode number.
+    fn plant_orphaned_directory(dev: &std::sync::Arc<ImageDev>) -> u32 {
+        let ino = mount(dev).apply_mkdir("/d", 0o755).expect("mkdir");
+        let fs = mount(dev);
+        let mut buf = BlockBuffer::new(fs.sb.block_size());
+        let (root, _) = fs.read_inode_verified(2).expect("root");
+        fs.buffer_remove_dir_entry(&mut buf, 2, &root, b"d")
+            .expect("remove the name");
+        let (root_now, mut raw) = fs.buffered_inode_verified(&buf, 2).expect("root");
+        fs.patch_inode_nlink(2, &mut raw, &root_now, -1)
+            .expect("drop the root's link");
+        fs.buffer_write_inode(&mut buf, 2, &raw)
+            .expect("write root");
+        fs.commit_block_buffer(buf).expect("commit");
+        plant_orphan(&fs, ino, 0, None);
+        ino
+    }
+
+    /// Every group whose `bg_used_dirs_count` differs from the directories
+    /// its inode bitmap holds, as e2fsck's pass 5 counts them.
+    fn used_dirs_mismatches(fs: &Filesystem) -> Vec<String> {
+        let ipg = fs.sb.inodes_per_group;
+        let mut wrong = Vec::new();
+        for (gi, group) in fs.groups.iter().enumerate() {
+            let mut dirs = 0u32;
+            if !group.flags().contains(bgd::BgdFlags::INODE_UNINIT) {
+                let bitmap = fs.read_block(group.inode_bitmap).expect("inode bitmap");
+                for bit in 0..ipg {
+                    if bitmap[(bit / 8) as usize] & (1 << (bit % 8)) == 0 {
+                        continue;
+                    }
+                    let raw = fs.read_inode_raw(gi as u32 * ipg + bit + 1).expect("inode");
+                    let mode = u16::from_le_bytes(raw[0..2].try_into().unwrap());
+                    if mode & 0xF000 == 0x4000 {
+                        dirs += 1;
+                    }
+                }
+            }
+            if group.used_dirs_count != dirs {
+                wrong.push(format!(
+                    "group {gi}: bg_used_dirs_count {}, {dirs} directories allocated",
+                    group.used_dirs_count
+                ));
+            }
+        }
+        wrong
+    }
+
+    /// Recover the orphaned directory on `snapshot` once per cut, after
+    /// every write the recovery makes, and return what each retry left
+    /// wrong: the orphan still on the chain or allocated, a group's used
+    /// directory count that is not its directories, or an fsck finding.
+    /// `judge` sees each retried image too.
+    fn recover_orphaned_directory_at_every_cut(
+        snapshot: &std::sync::Arc<ImageDev>,
+        planted: u32,
+        mut judge: impl FnMut(usize, &std::sync::Arc<ImageDev>),
+    ) -> (Vec<String>, usize) {
+        let mut total = None;
+        let mut failures = Vec::new();
+        for cut in 0.. {
+            let image = snapshot.snapshot();
+            let crash = std::sync::Arc::new(CrashDev {
+                inner: image.clone(),
+                budget: cut,
+                writes: std::sync::atomic::AtomicUsize::new(0),
+            });
+            drop(Filesystem::mount(crash.clone()).expect("mount through the cut"));
+            let written = crash.writes.load(std::sync::atomic::Ordering::SeqCst);
+            total.get_or_insert(written);
+
+            // The retry, then a mount that observes it.
+            drop(mount(&image));
+            let fs = mount(&image);
+            if !fs.orphan_list().expect("orphan_list").is_empty() {
+                failures.push(format!("cut {cut}: the orphan is still on the chain"));
+            }
+            if fs.inode_bit_is_set(planted).expect("inode bitmap") {
+                failures.push(format!("cut {cut}: the orphan is still allocated"));
+            }
+            for w in used_dirs_mismatches(&fs) {
+                failures.push(format!("cut {cut}: {w}"));
+            }
+            let report = crate::fsck::audit(&fs, u32::MAX, u32::MAX).expect("audit");
+            if !report.anomalies.is_empty() {
+                failures.push(format!("cut {cut}: {:?}", report.anomalies));
+            }
+            drop(fs);
+            judge(cut, &image);
+            if cut >= written {
+                break;
+            }
+        }
+        (failures, total.unwrap_or(0))
+    }
+
+    /// A journal-less volume, and this crate's ext3 flavour with a journal,
+    /// each holding an orphaned directory.
+    fn volumes_with_an_orphaned_directory() -> Vec<(&'static str, std::sync::Arc<ImageDev>, u32)> {
+        let plain = formatted();
+        assert!(mount(&plain).journal.is_none(), "fixture: unjournaled");
+        let planted = plant_orphaned_directory(&plain);
+
+        const JVOL: u64 = 64 * 1024 * 1024;
+        let journaled = ImageDev::new("fs", JVOL);
+        crate::mkfs::format_filesystem_with_flavor(
+            journaled.as_ref(),
+            Some("jorphan"),
+            None,
+            JVOL,
+            BS,
+            crate::features::FsFlavor::Ext3,
+        )
+        .expect("format");
+        assert!(mount(&journaled).journal.is_some(), "fixture: journaled");
+        let jplanted = plant_orphaned_directory(&journaled);
+        vec![
+            ("without a journal", plain.snapshot(), planted),
+            ("with a journal", journaled.snapshot(), jplanted),
+        ]
+    }
+
+    /// Recovering an orphaned directory, cut after every write and retried,
+    /// leaves each group's `bg_used_dirs_count` equal to the directories it
+    /// holds, with a journal and without (#705).
+    ///
+    /// Recovery freed the inode slot with a used-directories delta of 0, so
+    /// the count stayed one too high: e2fsck's "directories count wrong for
+    /// group". A plain `-1` is no answer without a journal: the bitmaps and
+    /// descriptors are committed before the inode table (#703), so a cut
+    /// between them leaves a retry that finds the inode still a directory
+    /// and would lower the count a second time. Every cut is retried here
+    /// to catch that.
+    #[test]
+    fn recovery_of_an_orphaned_directory_leaves_the_used_directory_count_right_after_every_cut() {
+        let mut failures = Vec::new();
+        for (name, snapshot, planted) in volumes_with_an_orphaned_directory() {
+            let (wrong, total) =
+                recover_orphaned_directory_at_every_cut(&snapshot, planted, |_, _| {});
+            assert!(total > 1, "{name}: recovery must span several writes");
+            failures.extend(wrong.into_iter().map(|w| format!("{name}, {w}")));
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// Journaled orphan recovery, cut after every write, leaves an image
@@ -9774,22 +10439,7 @@ mod tests {
                 !fs.inode_bit_is_set(planted).expect("inode bitmap"),
                 "cut {cut}: after the retry the orphan is still allocated"
             );
-            let report = crate::fsck::audit(&fs, u32::MAX, u32::MAX).expect("audit");
-            let serious: Vec<_> = report
-                .anomalies
-                .iter()
-                .filter(|a| {
-                    !matches!(
-                        a,
-                        crate::fsck::Anomaly::BlockGroupFreeCountDrift { .. }
-                            | crate::fsck::Anomaly::SuperblockFreeCountDrift { .. }
-                    )
-                })
-                .collect();
-            assert!(
-                serious.is_empty(),
-                "cut {cut}: after the retry, fsck finds {serious:?}"
-            );
+            assert_audit_clean(&fs, cut);
             // And the journal still takes a transaction after recovery.
             fs.apply_create("/after.txt", 0o644)
                 .unwrap_or_else(|e| panic!("cut {cut}: a write after recovery failed: {e:?}"));
@@ -9899,22 +10549,7 @@ mod tests {
                     "cut {cut}: orphan {ino} is still allocated and named by nothing"
                 );
             }
-            let report = crate::fsck::audit(&fs, u32::MAX, u32::MAX).expect("audit");
-            let serious: Vec<_> = report
-                .anomalies
-                .iter()
-                .filter(|a| {
-                    !matches!(
-                        a,
-                        crate::fsck::Anomaly::BlockGroupFreeCountDrift { .. }
-                            | crate::fsck::Anomaly::SuperblockFreeCountDrift { .. }
-                    )
-                })
-                .collect();
-            assert!(
-                serious.is_empty(),
-                "cut {cut}: after the retry, fsck finds {serious:?}"
-            );
+            assert_audit_clean(&fs, cut);
             if cut >= written {
                 break;
             }
@@ -11721,6 +12356,24 @@ mod tests {
     /// Tests that run an oracle tool (they run in the harness VM): mkfs.ext4, e2fsck.
     mod needs_host {
         use super::*;
+
+        /// #705, judged by e2fsck: recovering an orphaned directory, cut
+        /// after every write and retried, with a journal and without, leaves
+        /// no "directories count wrong for group" or any other finding.
+        #[test]
+        fn recovering_an_orphaned_directory_after_every_cut_leaves_e2fsck_clean() {
+            for (name, snapshot, planted) in volumes_with_an_orphaned_directory() {
+                let (wrong, _) =
+                    recover_orphaned_directory_at_every_cut(&snapshot, planted, |cut, image| {
+                        fs_ext4_test_support::oracle("e2fsck")
+                            .arg("-fn")
+                            .arg(image.path())
+                            .judged()
+                            .clean(&format!("{name}: an orphaned directory, cut {cut}"));
+                    });
+                assert!(wrong.is_empty(), "{name}: {}", wrong.join("\n"));
+            }
+        }
 
         /// #384, judged by e2fsck: recovering an orphaned fast symlink that
         /// holds an xattr block frees the inode and the xattr block and
