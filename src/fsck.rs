@@ -170,6 +170,15 @@ pub enum Anomaly {
     /// end, must hold and its header must be sound, and it is then stamped where the
     /// format puts it. Only on `metadata_csum` volumes.
     ExtentBlockChecksumMisplaced { ino: u32, block: u64 },
+    /// An inode's `i_blocks` does not count the blocks it holds: its data blocks, the
+    /// index and leaf blocks of its extent tree (or its indirect blocks), its external
+    /// xattr block, and the blocks of each xattr value it owns in an EA inode. e2fsck
+    /// reports it as "i_blocks is X, should be Y".
+    ///
+    /// `stored` and `held` are in the inode's own `i_blocks` units: 512-byte sectors, or
+    /// filesystem blocks for an inode flagged `HUGE_FILE` on a `huge_file` volume (the
+    /// format documentation's `i_blocks_lo` entry). Reported, not repaired.
+    BlocksCountWrong { ino: u32, stored: u64, held: u64 },
 }
 
 /// Summary returned by [`audit`]. Empty `anomalies` means the subset
@@ -532,8 +541,9 @@ fn audit_inner(
     let tick = Duration::from_millis(500);
     for (&ino, &count) in observed.iter() {
         match fs.read_inode_verified(ino) {
-            Ok((inode, _)) => {
+            Ok((inode, raw)) => {
                 audit_extent_blocks(fs, ino, &inode, on_finding, report);
+                audit_blocks_count(fs, ino, &inode, &raw, on_finding, report);
                 let stored = inode.links_count;
                 if stored == 0 {
                     let a = Anomaly::DanglingEntry {
@@ -700,6 +710,111 @@ fn audit_extent_blocks(
             report.anomalies_count += 1;
         }
     }
+}
+
+/// Report `inode` when its `i_blocks` is not the count of the blocks it holds. A tree
+/// that cannot be walked is not this finding's to say. When its xattrs cannot be read,
+/// so the EA-inode charge is not known, what the tree and the xattr block hold is still
+/// a floor: an `i_blocks` below it is reported, with `held` that floor.
+fn audit_blocks_count(
+    fs: &Filesystem,
+    ino: u32,
+    inode: &Inode,
+    raw: &[u8],
+    on_finding: &mut dyn FnMut(&Anomaly),
+    report: &mut AuditReport,
+) {
+    let charge = ea_inode_charge(fs.dev.as_ref(), &fs.sb, inode, raw).ok();
+    let Ok(held) = blocks_held(fs.dev.as_ref(), &fs.sb, inode, charge.unwrap_or(0)) else {
+        return;
+    };
+    let held = i_blocks_for(&fs.sb, inode, held);
+    let wrong = match charge {
+        Some(_) => held != inode.blocks,
+        None => inode.blocks < held,
+    };
+    if wrong {
+        on_finding(&Anomaly::BlocksCountWrong {
+            ino,
+            stored: inode.blocks,
+            held,
+        });
+        report.anomalies_count += 1;
+    }
+}
+
+/// `blocks` filesystem blocks in `inode`'s `i_blocks` units: filesystem blocks when the
+/// inode is flagged `HUGE_FILE` on a `huge_file` volume, 512-byte sectors otherwise
+/// (the format documentation's `i_blocks_lo` entry).
+pub(crate) fn i_blocks_for(sb: &Superblock, inode: &Inode, blocks: u64) -> u64 {
+    let huge = sb.feature_ro_compat & features::RoCompat::HUGE_FILE.bits() != 0
+        && inode.flags & crate::inode::InodeFlags::HUGE_FILE.bits() != 0;
+    if huge {
+        blocks
+    } else {
+        blocks.saturating_mul(u64::from(sb.block_size()) / 512)
+    }
+}
+
+/// How many filesystem blocks `inode` holds, as `i_blocks` counts them: the data
+/// blocks its extent tree or block map points at, the tree's index and leaf blocks or
+/// the map's indirect blocks, its external xattr block, and `ea_charge`, the blocks of
+/// the xattr values it owns in EA inodes ([`ea_inode_charge`]). An inode whose data
+/// lives in `i_block` -- inline data, a fast symlink, a device -- holds no data blocks.
+pub(crate) fn blocks_held(
+    dev: &dyn crate::block_io::BlockDevice,
+    sb: &Superblock,
+    inode: &Inode,
+    ea_charge: u64,
+) -> Result<u64> {
+    let block_size = sb.block_size();
+    // A symlink target shorter than `i_block` is held in it (the format
+    // documentation, "Symbolic Links"). One of no length is not: e2fsck reads
+    // such a symlink's `i_block` as a block map.
+    let fast_symlink =
+        inode.is_symlink() && !inode.has_extents() && inode.size > 0 && inode.size < 60;
+    let mapped = (inode.is_file() || inode.is_dir() || inode.is_symlink())
+        && !inode.has_inline_data()
+        && !fast_symlink;
+    let data = if !mapped {
+        0
+    } else if inode.has_extents() {
+        let (extents, nodes) =
+            crate::extent::collect_all_with_nodes(&inode.block, dev, block_size)?;
+        extents.iter().map(|e| u64::from(e.length)).sum::<u64>() + nodes.len() as u64
+    } else {
+        let map = crate::indirect_mut::collect_for_free(&inode.block, block_size, u32::MAX, dev)?;
+        map.data_runs.iter().map(|r| u64::from(r.len)).sum::<u64>()
+            + map.indirect_blocks.len() as u64
+    };
+    Ok(data + u64::from(inode.file_acl != 0) + ea_charge)
+}
+
+/// The blocks `inode`'s `i_blocks` is charged for the xattr values it owns in EA
+/// inodes, on an `ea_inode` volume: each value's length rounded up to whole blocks.
+/// Zero on any other volume. An error when its in-inode xattrs or its xattr block
+/// cannot be read. `raw` is the inode's bytes, for its in-inode xattrs.
+///
+/// The charge was observed, not documented: on an `ea_inode` volume e2fsprogs made,
+/// `e2fsck -fn` accepts an owner's `i_blocks` only with each such value counted this
+/// way (review of #715).
+pub(crate) fn ea_inode_charge(
+    dev: &dyn crate::block_io::BlockDevice,
+    sb: &Superblock,
+    inode: &Inode,
+    raw: &[u8],
+) -> Result<u64> {
+    if sb.feature_incompat & features::Incompat::EA_INODE.bits() == 0 {
+        return Ok(0);
+    }
+    let block_size = u64::from(sb.block_size());
+    Ok(
+        crate::xattr::read_all(dev, inode, raw, sb.inode_size, sb.block_size())?
+            .iter()
+            .filter(|e| e.value_inum != 0)
+            .map(|e| u64::from(e.value_size).div_ceil(block_size))
+            .sum(),
+    )
 }
 
 /// Whether an extent block's header and entries are sound: its magic, its entry count
@@ -1434,6 +1549,7 @@ where
             Anomaly::DirBlockChecksumMismatch { .. }
             | Anomaly::ExtentBlockChecksumMisplaced { .. }
             | Anomaly::UnreadableDirectory { .. }
+            | Anomaly::BlocksCountWrong { .. }
             | Anomaly::DuplicateDirentForDirInode { .. }
             | Anomaly::WrongDotDot { .. }
             | Anomaly::BogusEntry { .. } => {}
