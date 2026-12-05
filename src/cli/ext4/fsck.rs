@@ -425,6 +425,18 @@ fn finding(a: &Anomaly) -> Json {
                     .into(),
             ),
         ],
+        Anomaly::BlocksCountWrong { ino, stored, held } => vec![
+            ("kind", "blocks_count".into()),
+            ("inode", (*ino).into()),
+            ("stored", (*stored).into()),
+            ("held", (*held).into()),
+            (
+                "reason",
+                "i_blocks does not count the blocks the inode holds; both numbers are in \
+                 its i_blocks units"
+                    .into(),
+            ),
+        ],
         // The enum is non_exhaustive: a finding this tool does not name
         // yet is still reported, with the library's own description.
         other => vec![
