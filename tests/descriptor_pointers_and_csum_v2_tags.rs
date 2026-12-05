@@ -88,7 +88,7 @@ fn every_descriptor_pointer_is_bounded_including_the_high_halves() {
 
     let case = |name: &str, field: (u64, u64), value: u64, refused: bool| {
         let path = format!("{base}.{}", name.replace(' ', "_"));
-        std::fs::copy(&base, &path).unwrap();
+        fs_ext4_test_support::copy_file_sparse(&base, &path).unwrap();
         set_descriptor(&path, field, value);
         match (mount_result(&path), refused) {
             (Err(why), true) => {

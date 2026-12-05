@@ -368,7 +368,7 @@ fn a_revoke_count_reaching_the_checksum_tail_is_refused() {
     let image = debugfs_journal("rcount");
     revoke_count_into_the_tail(&image);
     let copy = format!("{image}.e2fsck");
-    std::fs::copy(&image, &copy).unwrap();
+    fs_ext4_test_support::copy_file_sparse(&image, &copy).unwrap();
 
     let out = oracle("e2fsck")
         .args(["-fy", &copy])

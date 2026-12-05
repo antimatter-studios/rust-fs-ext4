@@ -38,6 +38,12 @@ ci_only = {
     ("test", "Make the runner's own e2fsprogs unusable"),  # Poison system binaries on CI only.
     ("ci-ok", "Every job ran and succeeded"),  # Aggregate GitHub job results.
     ("semver", "pin"),  # Read the pinned toolchain for the Rust install step (#676).
+    # Fixtures travel between CI jobs as one sparse tarball (#733); a local
+    # run builds them in place with `chore fixtures`, which prove runs.
+    ("fixtures", "Pack fixtures with their sparse extents"),
+    ("test", "Unpack sparse fixtures"),
+    ("test-arm64", "Unpack sparse fixtures"),
+    ("suite-in-vm", "Unpack sparse fixtures"),
 }
 verdict = "scripts/test-verdict.sh unit oracle kernel lwext4 suite cli"
 

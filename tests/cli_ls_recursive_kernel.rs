@@ -11,11 +11,14 @@
 //! entered again, and a directory whose contents cannot be found stops the
 //! walk with status 1, the entries before it still on stdout.
 
+// test-disk-waits: real
+
 use crate::cli_support;
 
 use cli_support::*;
-use fs_ext4_test_support::{guest_kernel_write, oracle};
+use fs_ext4_test_support::{guest_kernel_write_replaceable, oracle};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 /// The guest's `find` type letter, as `ls` names the type.
 fn kind(letter: &[u8]) -> &'static str {
@@ -98,10 +101,9 @@ ln -s ../.. a/deep/up
 ln -s absent dangling
 mkfifo fifo
 printf zz > z/inner
-sync
 find . -mindepth 1 -printf '/%P\0%y\0%s\0%i\0'
 "#;
-    let out = guest_kernel_write(&img, script);
+    let out = guest_kernel_write_replaceable(&img, script);
     assert!(
         out.status.success(),
         "the kernel could not fill or walk the volume:\n{}{}",
@@ -178,7 +180,7 @@ find . -mindepth 1 -printf '/%P\0%y\0%s\0%i\0'
         ("cycle", "ln / /a/deep/root", "/a/deep/root"),
     ] {
         let damaged = image_path(&format!("ls-recursive-{fault}"));
-        std::fs::copy(&img, &damaged).unwrap();
+        fs_ext4_test_support::copy_file_sparse(&img, &damaged).unwrap();
         oracle("debugfs")
             .args(["-w", "-R", request, &damaged])
             .output();
@@ -217,12 +219,13 @@ find . -mindepth 1 -printf '/%P\0%y\0%s\0%i\0'
             "{fault}: everything else is listed once"
         );
         fs_ext4_test_support::assert_files_equal(&damaged, &before);
+        discard_files([Path::new(&damaged), before.as_path()]);
     }
 
     // A directory whose contents cannot be found: listed, then the walk
     // stops on it, keeping what came before.
     let unreadable = image_path("ls-recursive-unreadable");
-    std::fs::copy(&img, &unreadable).unwrap();
+    fs_ext4_test_support::copy_file_sparse(&img, &unreadable).unwrap();
     destroy_extent_header(&unreadable, a);
     let before = fs_ext4_test_support::snapshot_file(&unreadable).unwrap();
     let out = bounded(&unreadable);
@@ -240,6 +243,7 @@ find . -mindepth 1 -printf '/%P\0%y\0%s\0%i\0'
         "the entries before the stop stay on stdout"
     );
     fs_ext4_test_support::assert_files_equal(&unreadable, &before);
+    discard_files([Path::new(&unreadable), before.as_path(), Path::new(&img)]);
 }
 
 fn show(bytes: &[u8]) -> String {

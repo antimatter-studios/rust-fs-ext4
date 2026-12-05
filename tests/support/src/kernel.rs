@@ -17,19 +17,16 @@
 //! mount, walk, hash, read xattrs, unmount — and prints what it found,
 //! rather than paying a round trip per question.
 //!
-//! THE IMAGE IS COPIED INTO THE GUEST'S OWN DISK for the mount, and
-//! copied back afterwards when the test asked for a writable mount. A
-//! loop mount reads through the page cache and writes back at its own
-//! pace; pointing that at a file on the 9p share mixes two caches over
-//! one file, and the host would be reading bytes the guest has not
-//! written yet. The copy costs a fraction of a second for these images
-//! and removes the question.
+//! Shared files are staged on the guest disk before attaching a loop.
+//! The kernel can read a guest-local image directly through a read-only
+//! loop. Writable calls stage their changes and publish them after
+//! successful unmount, so a failed call leaves the input intact.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::process::Output;
 
-use crate::oracle::{guest_quote, guest_shell, repo, session, Run};
+use crate::oracle::{guest_quote, guest_shell, in_guest, repo, session, Run};
 
 /// Mount `image` read-only in the guest and run `script` against it —
 /// the primitive [`guest_kernel_report`] is built from.
@@ -44,7 +41,7 @@ use crate::oracle::{guest_quote, guest_shell, repo, session, Run};
 /// the image behind the test's back.
 #[track_caller]
 fn guest_kernel_read(image: &str, script: &str) -> Output {
-    run(image, script, Mount::ReadOnly)
+    run(image, script, Mount::ReadOnly { direct: true })
 }
 
 /// Mount `image` read-write in the guest, run `script`, and bring the
@@ -54,6 +51,14 @@ fn guest_kernel_read(image: &str, script: &str) -> Output {
 #[track_caller]
 pub fn guest_kernel_write(image: &str, script: &str) -> Output {
     run(image, script, Mount::ReadWrite)
+}
+
+/// Like [`guest_kernel_write`], for a private image owned by this test.
+/// The caller uses the image by pathname and holds no open handles or aliases.
+/// In guest scratch, publish the staged image by renaming it after unmount.
+#[track_caller]
+pub fn guest_kernel_write_replaceable(image: &str, script: &str) -> Output {
+    run(image, script, Mount::Replaceable)
 }
 
 /// Run a small write workload and capture the backing image after a log-only
@@ -67,16 +72,17 @@ pub fn guest_kernel_capture_crash(image: &str, crash: &str, script: &str) -> Out
 
 #[derive(Clone, Copy)]
 enum Mount<'a> {
-    ReadOnly,
+    ReadOnly { direct: bool },
     ReadWrite,
+    Replaceable,
     CaptureCrash(&'a str),
 }
 
 impl Mount<'_> {
     fn options(self) -> &'static str {
         match self {
-            Self::ReadOnly => "ro",
-            Self::ReadWrite => "rw",
+            Self::ReadOnly { .. } => "ro",
+            Self::ReadWrite | Self::Replaceable => "rw",
             // Journal the payload as well as the metadata. The workload fits
             // in one transaction, which shutdown commits before the timer.
             Self::CaptureCrash(_) => "rw,data=journal,commit=3600",
@@ -112,7 +118,7 @@ fn try_run(image: &str, script: &str, mount: Mount<'_>) -> Result<Output, String
     assert_guest_image_path(image);
 
     let run = Run::new();
-    let guest = guest_script(image, script, mount, &run);
+    let guest = guest_script(GuestImage::Repository(image), script, mount, &run);
     let out = guest_shell(&guest)
         .unwrap_or_else(|error| panic!("cannot run the kernel oracle in the guest: {error}"));
     let options = mount.options();
@@ -148,21 +154,39 @@ fn assert_guest_image_path(image: &str) {
     );
 }
 
-/// The guest side: copy in, mount, run, capture if requested, then unmount.
-///
-/// Every step is checked, and the unmount happens on every path — a
-/// loop device left attached to an image the next test rewrites is a
-/// failure that lands somewhere else entirely. That includes a call
-/// ended by a signal: `tests/kernel_oracle_stopped.rs` holds it to
-/// leaving no mount, loop device or work directory behind.
-fn guest_script(image: &str, script: &str, mount: Mount<'_>, run: &Run) -> String {
+enum GuestImage<'a> {
+    Repository(&'a str),
+    // The signal tests make a guest-local image and pass its scratch root
+    // and pathname as arguments to the same script used by the oracle.
+    SignalTest,
+}
+
+/// The guest side stages the image if needed, mounts it, runs the check,
+/// captures if requested, then unmounts and publishes the result.
+fn guest_script(image: GuestImage<'_>, script: &str, mount: Mount<'_>, run: &Run) -> String {
+    let (image, scratch, local) = match image {
+        GuestImage::Repository(path) => (
+            guest_quote(path),
+            guest_quote(&repo().join("tmp").to_string_lossy()),
+            in_guest(),
+        ),
+        GuestImage::SignalTest => (r#""$1""#.into(), r#""$2""#.into(), true),
+    };
     let options = mount.options();
-    let losetup = match mount {
-        Mount::ReadOnly => "--read-only",
-        _ => "",
+    let local_action = match mount {
+        Mount::ReadOnly { direct: true } if local => "read",
+        Mount::Replaceable if local => "replace",
+        _ => "stage",
     };
     let copy_back = match mount {
-        Mount::ReadWrite => r#"cp --sparse=always "$work/image" "$IMG""#,
+        Mount::ReadWrite | Mount::Replaceable => {
+            r#"if [ -n "$staged" ]; then
+        mv -fT -- "$staged" "$IMG"
+        staged=""
+    else
+        cp --sparse=always -- "$backing" "$IMG"
+    fi"#
+        }
         _ => "true",
     };
     let (prepare_capture, capture) = match mount {
@@ -171,7 +195,7 @@ fn guest_script(image: &str, script: &str, mount: Mount<'_>, run: &Run) -> Strin
             format!(
                 r#"if [ "$status" = 0 ]; then
     "$work/shutdown" "$mnt"
-    cp --sparse=always "$work/image" {}
+    cp --sparse=always -- "$backing" {}
 fi"#,
                 guest_quote(crash)
             ),
@@ -182,9 +206,10 @@ fi"#,
         r#"set -euo pipefail
 mkdir -p {dir}
 IMG={image}
+scratch={scratch}
 work=""
 mnt=""
-loop=""
+staged=""
 script=""
 # A SIGNAL ENDS THE CALL THROUGH THE EXIT TRAP, which undoes whatever the
 # call has made so far (#623). Each variable is set once its step has
@@ -208,24 +233,53 @@ cleanup() {{
             umount "$mnt" 2>/dev/null && break
             sleep 0.2
         done
-        ! mountpoint -q "$mnt" || umount -l "$mnt" || true
+        if mountpoint -q "$mnt" && ! umount -l "$mnt"; then
+            echo "kernel oracle could not unmount $mnt" >&2
+            exit 1
+        fi
     fi
-    [ -z "$loop" ] || losetup -d "$loop" 2>/dev/null || true
-    [ -z "$work" ] || rm -rf "$work"
+    [ -z "$staged" ] || rm -f -- "$staged"
+    [ -z "$work" ] || rm -rf -- "$work"
     exit "$code"
 }}
 trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+# The mountpoint always lives outside the directory scripts/test.sh
+# recursively deletes. Only a replaceable image's temporary file lives
+# beside the input, so publishing it stays a rename on the same mount.
 work="$(mktemp -d /var/tmp/fs-ext4-kernel.XXXXXX)"
+backing="$work/image"
+if [ {local_action} != stage ] && [ -f "$IMG" ] && [ ! -L "$IMG" ]; then
+    real="$(realpath -e -- "$IMG")"
+    case "$real" in
+        "$scratch"/*)
+            # /repo is normally virtiofs. Check that the input is on the
+            # guest disk before using it as a loop backing file.
+            if [ "$(findmnt -n -o FSTYPE --target "$real")" = ext4 ]; then
+                if [ {local_action} = read ]; then
+                    backing="$real"
+                elif [ "$(stat -c %h -- "$real")" = 1 ]; then
+                    staged="$(mktemp "$(dirname -- "$real")/.fs-ext4-kernel.XXXXXX")"
+                    backing="$staged"
+                fi
+            fi
+            ;;
+    esac
+fi
 {prepare_capture}
-mkdir -p "$work/mnt"
-cp --sparse=always "$IMG" "$work/image"
-loop="$(losetup --find --show {losetup} "$work/image")"
-# Named before the mount, so a signal the mount returns into finds it.
+if [ -n "$staged" ]; then
+    cp --reflink=auto --sparse=always --preserve=mode,ownership -- "$IMG" "$staged"
+elif [ "$backing" = "$work/image" ]; then
+    cp --reflink=auto --sparse=always -- "$IMG" "$backing"
+fi
+# Let mount create an autoclearing loop. If the shell is killed and the
+# backing pathname disappears, the last mount namespace still releases
+# the device. Read-only mount options also make the loop read-only.
 mnt="$work/mnt"
-mount -t ext4 -o {options} "$loop" "$mnt"
+mkdir -- "$mnt"
+mount -t ext4 -o loop,{options} "$backing" "$mnt"
 # IN THE BACKGROUND, IN A PROCESS GROUP OF ITS OWN. Bash runs a trap only
 # once its foreground child has ended, so a foreground script would keep
 # the mount until it finished. The group holds everything the script
@@ -242,17 +296,11 @@ script=""
 # captures above are copied after shutdown, before unmount can change them.
 umount "$mnt"
 mnt=""
-losetup -d "$loop"
-loop=""
 if [ "$status" = 0 ]; then
     {copy_back}
 fi
-printf %s "$status" > {status}
-rm -rf "$work"
-work=""
-trap - EXIT"#,
+printf %s "$status" > {status}"#,
         dir = guest_quote(&run.dir.to_string_lossy()),
-        image = guest_quote(image),
         script = guest_quote(script),
         stdout = guest_quote(&run.stdout.to_string_lossy()),
         stderr = guest_quote(&run.stderr.to_string_lossy()),
@@ -334,9 +382,9 @@ pub fn guest_kernel_stopped(image: &str, signal: &str, who: Stopped) -> String {
     // The script names its mount, then waits in it: `sleep` holds the
     // mount busy for as long as it runs.
     let call = guest_script(
-        image,
+        GuestImage::Repository(image),
         r#"cd "$MNT"; echo "$MNT"; sleep 600"#,
-        Mount::ReadOnly,
+        Mount::ReadOnly { direct: false },
         &run,
     );
     let target = match who {
@@ -407,6 +455,150 @@ exit 0"#,
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Which guest-local kernel oracle path the interrupted-call test exercises.
+#[derive(Clone, Copy, Debug)]
+pub enum StoppedLocal {
+    DirectRead,
+    ReplaceableWrite,
+}
+
+/// Stop a guest-local oracle after unlinking its loop backing file.
+///
+/// Keep the wrapper outside the oracle's mount namespace. For KILL, the
+/// namespace is released when the oracle and its last workload process
+/// exit, as in harness teardown. The loop must go with it.
+#[track_caller]
+pub fn guest_kernel_stopped_local(image: &str, signal: &str, mode: StoppedLocal) {
+    session();
+    assert_guest_image_path(image);
+    let status = match signal {
+        "TERM" => 143,
+        "KILL" => 137,
+        _ => panic!("unsupported test signal: {signal}"),
+    };
+    let (mount, backing_check, read_only) = match mode {
+        StoppedLocal::DirectRead => (Mount::ReadOnly { direct: true }, r#""$image""#, 1),
+        StoppedLocal::ReplaceableWrite => {
+            (Mount::Replaceable, r#""$scratch"/.fs-ext4-kernel.*"#, 0)
+        }
+    };
+    let run = Run::new();
+    let call = guest_script(
+        GuestImage::SignalTest,
+        r#"cd "$MNT"; printf '%s\t%s\n' "$MNT" "$BASHPID"; exec sleep 600"#,
+        mount,
+        &run,
+    );
+    let wrapper = format!(
+        r#"set -euo pipefail
+scratch="$(mktemp -d /var/tmp/fs-ext4-kernel-stop.XXXXXX)"
+image="$scratch/input.img"
+call=""
+workload=""
+mnt=""
+loop=""
+identity=""
+loop_identity() {{
+    losetup --list --noheadings --raw --output BACK-MAJ:MIN,BACK-INO "$1" 2>/dev/null || true
+}}
+finish() {{
+    code=$?
+    trap - EXIT
+    if [ "$code" != 0 ]; then
+        cat "$scratch/call.log" {stderr} >&2 || true
+    fi
+    if [ -n "$call" ]; then
+        kill -KILL "$call" 2>/dev/null || true
+        wait "$call" 2>/dev/null || true
+    fi
+    [ -z "$workload" ] || kill -KILL "$workload" 2>/dev/null || true
+    # Failing a regression test must not accumulate loop devices. Check
+    # the recorded identity first: that loop number may already be reused.
+    if [ -n "$identity" ] && [ "$(loop_identity "$loop")" = "$identity" ]; then
+        losetup -d "$loop" 2>/dev/null || true
+    fi
+    if [ -n "$mnt" ]; then
+        rmdir -- "$mnt" "$(dirname -- "$mnt")" 2>/dev/null || true
+    fi
+    rm -rf -- "$scratch"
+    exit "$code"
+}}
+fail() {{
+    echo "$*" >&2
+    exit 1
+}}
+trap finish EXIT
+cp --sparse=always -- {fixture} "$image"
+mkdir -p {dir}
+unshare --mount --propagation private bash -c {call} kernel-call "$image" "$scratch" > "$scratch/call.log" 2>&1 &
+call=$!
+for _ in $(seq 300); do
+    if IFS=$'\t' read -r mnt workload 2>/dev/null < {stdout}; then break; fi
+    kill -0 "$call" 2>/dev/null || fail "oracle stopped before the mount"
+    sleep 0.1
+done
+[ -n "$mnt" ] && [ -n "$workload" ] || fail "oracle never reported its mount and workload PID"
+loop="$(nsenter --target "$call" --mount findmnt -rn -o SOURCE --mountpoint "$mnt")"
+case "$loop" in
+    /dev/loop[0-9]*) ;;
+    *) fail "oracle mount has no loop device: $loop" ;;
+esac
+identity="$(loop_identity "$loop")"
+[ -n "$identity" ] || fail "oracle loop identity is missing"
+case "$mnt" in
+    "$scratch"/*) fail "the mountpoint is inside the recursive cleanup tree" ;;
+esac
+backing="$(losetup --list --noheadings --raw --output BACK-FILE "$loop")"
+case "$backing" in
+    {backing_check}) ;;
+    *) fail "unexpected loop backing file: $backing" ;;
+esac
+[ "$(losetup --list --noheadings --raw --output RO "$loop")" = {read_only} ] ||
+    fail "oracle loop has the wrong access mode"
+# Remove both paths a recursive test cleanup would have unlinked.
+rm -f -- "$image" "$backing"
+[ ! -e "$backing" ] || fail "oracle backing file is still named"
+kill -s {signal} "$call"
+for _ in $(seq 600); do
+    kill -0 "$call" 2>/dev/null || break
+    sleep 0.1
+done
+! kill -0 "$call" 2>/dev/null || fail "oracle call did not stop"
+status=0
+wait "$call" || status=$?
+call=""
+[ "$status" = {status} ] || fail "oracle exited with unexpected status $status"
+if [ {signal} = KILL ]; then
+    # The dead oracle shell cannot stop its workload. Releasing this
+    # process mimics the harness killing the last member of the run.
+    kill -KILL "$workload"
+else
+    [ ! -e "$(dirname -- "$mnt")" ] || fail "oracle work directory survived TERM"
+fi
+workload=""
+for _ in $(seq 50); do
+    [ "$(loop_identity "$loop")" = "$identity" ] || exit 0
+    sleep 0.1
+done
+fail "oracle left $loop attached after its backing file and namespace were gone""#,
+        fixture = guest_quote(image),
+        signal = guest_quote(signal),
+        call = guest_quote(&call),
+        dir = guest_quote(&run.dir.to_string_lossy()),
+        stdout = guest_quote(&run.stdout.to_string_lossy()),
+        stderr = guest_quote(&run.stderr.to_string_lossy()),
+    );
+    let out = guest_shell(&wrapper)
+        .unwrap_or_else(|error| panic!("cannot test kernel-oracle cleanup in the guest: {error}"));
+    assert!(
+        out.status.success(),
+        "{mode:?} after {signal} with its backing file removed:\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = run.streams();
 }
 
 /// `guest_kernel_read`, with the script's output as text and a failure

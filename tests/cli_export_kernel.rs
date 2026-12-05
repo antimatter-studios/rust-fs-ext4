@@ -2,13 +2,15 @@
 //! harness VM. The damaged copy keeps a readable inode but no readable
 //! extent tree, so a failed transfer must leave no published destination.
 
+// test-disk-waits: real
+
 use crate::cli_support;
 
 use cli_support::*;
 use fs_ext4::block_io::FileDevice;
 use fs_ext4::Filesystem;
 use fs_ext4_test_support::{
-    assert_e2fsck_clean, guest_kernel_write, oracle, sha256_file, sha256_hex,
+    assert_e2fsck_clean, guest_kernel_write_replaceable, oracle, sha256_file, sha256_hex,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -19,7 +21,7 @@ fn kernel_image(tag: &str) -> (String, String) {
         .args(["-q", "-F", "-b", "4096", &img])
         .output();
     assert!(made.status.success(), "mkfs.ext4: {}", stderr(&made));
-    let out = guest_kernel_write(
+    let out = guest_kernel_write_replaceable(
         &img,
         "cd \"$MNT\"\n\
          : > empty\n\
@@ -27,8 +29,7 @@ fn kernel_image(tag: &str) -> (String, String) {
          mkdir dir\n\
          ln -s big link\n\
          mkfifo pipe\n\
-         sha256sum empty big\n\
-         sync\n",
+         sha256sum empty big\n",
     );
     assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
     assert_e2fsck_clean(&img, "the kernel-written export source");
@@ -77,6 +78,7 @@ fn export_matches_kernel_digests_and_shared_publication_rules() {
         ])));
         assert_eq!(json_field(&replaced, "replaced"), "true");
         assert_eq!(sha256_file(&dest).unwrap(), want);
+        discard_files([&dest]);
     }
 
     for path in ["/dir", "/link", "/pipe", "/missing"] {
@@ -107,13 +109,7 @@ fn export_matches_kernel_digests_and_shared_publication_rules() {
     assert!(help.contains("fs.ext4 disk.img export"), "{help}");
 
     let embedded = image_path("export-offset");
-    {
-        use std::io::Write;
-
-        let mut file = std::fs::File::create(&embedded).unwrap();
-        file.write_all(&[0; 4096]).unwrap();
-        std::io::copy(&mut std::fs::File::open(&img).unwrap(), &mut file).unwrap();
-    }
+    fs_ext4_test_support::copy_file_sparse_at(&img, &embedded, 4096).unwrap();
     let offset = ok(tool("fs.ext4").args(["--offset", "4096", &embedded, "export", "/big", "-"]));
     let original = ok(tool("fs.ext4").args([&img, "read", "/big"]));
     assert_eq!(offset.stdout, original.stdout);
@@ -122,6 +118,7 @@ fn export_matches_kernel_digests_and_shared_publication_rules() {
         None,
         "export wrote the source"
     );
+    discard_files([Path::new(&img), before.as_path(), Path::new(&embedded)]);
 }
 
 #[test]
@@ -157,4 +154,5 @@ fn unreadable_export_never_publishes_or_replaces_a_destination() {
         let name = entry.unwrap().file_name().to_string_lossy().into_owned();
         assert!(!name.starts_with(&stem), "staging file remained: {name}");
     }
+    discard_files([&img, &dest]);
 }

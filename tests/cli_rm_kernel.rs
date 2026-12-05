@@ -12,6 +12,8 @@
 //! names, try each one on the kernel's mount, and `fs.ext4` must refuse
 //! the same paths for the same reason, leaving the image byte-identical.
 
+// test-disk-waits: real
+
 use crate::cli_support;
 
 use cli_support::*;
@@ -85,7 +87,6 @@ fn rm_and_rmdir_remove_names_the_kernel_then_does_not_see() {
          ln kept twin\n\
          ln -s full dirlink\n\
          printf x > small\n\
-         sync\n\
          {LISTING}"
     );
     let before = listing(&guest_kernel_write(&img, &fill));
@@ -176,7 +177,6 @@ fn rm_and_rmdir_refuse_what_the_kernel_refuses() {
          printf x > full/inner\n\
          printf y > file\n\
          ln -s full dirlink\n\
-         sync\n\
          refuse() {\n\
          \x20   label=\"$1\"\n\
          \x20   shift\n\

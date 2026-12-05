@@ -1,5 +1,5 @@
 //! `fsck.ext4`'s verdicts and fsck(8) exit statuses, on images our own
-//! `mkfs.ext4` makes and then damages: clean (0), a wrong free-blocks
+//! `mkfs.ext4` makes and the tests fork and damage: clean (0), a wrong free-blocks
 //! count in a group descriptor found (4) and repaired (1, then 0), an
 //! image that cannot be opened (8), and a wrong command line (16). A
 //! destroyed root-directory extent header is found (4), and a repair pass
@@ -13,8 +13,18 @@ use crate::cli_support;
 use cli_support::*;
 
 fn fresh(tag: &str) -> String {
+    static BASE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let base = BASE.get_or_init(|| {
+        // The seed must outlive the test that first creates it.
+        let path = fs_ext4_test_support::process_temp_dir()
+            .join(format!("fsck-base-{}.img", std::process::id()));
+        ok(tool("mkfs.ext4")
+            .args(["-q", "--size", "32M", "--text"])
+            .arg(&path));
+        path
+    });
     let img = image_path(tag);
-    ok(tool("mkfs.ext4").args(["-q", "--size", "32M", "--text", &img]));
+    fs_ext4_test_support::copy_file_sparse(base, &img).expect("fork the fsck seed");
     img
 }
 

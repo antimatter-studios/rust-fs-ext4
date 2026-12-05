@@ -12,9 +12,8 @@
 # against the same sources, with the same pinned toolchain.
 #
 # The toolchain and the build directory live on the VM's own disk
-# (/var/lib, /var/cache), which outlives `vm:down` and is thrown away by
-# `vm:destroy`: the first run pays a full build, later runs are
-# incremental. The repository is shared, but guest-scratch.sh binds a fresh
+# (/var/lib, /var/cache). The two test tiers reuse one guest build.
+# The repository is shared, but guest-scratch.sh binds a fresh
 # guest-disk directory over tmp/ for the tests: share-backed hard links and
 # FIFOs do not have the same semantics on every host (#613).
 set -euo pipefail
@@ -66,6 +65,9 @@ command -v cargo >/dev/null ||
 echo "== in-guest suite: $(uname -srm), $(cargo --version)"
 started=$(date +%s)
 if [ "$#" -eq 0 ]; then
+    # Routine guest runs need the test verdicts and logs. Custom runs keep
+    # the profile's line tables, and an explicit Cargo override works here.
+    export CARGO_PROFILE_TEST_OPT_DEBUG="${CARGO_PROFILE_TEST_OPT_DEBUG:-0}"
     # shellcheck source=scripts/guest-test-tiers.sh
     source scripts/guest-test-tiers.sh
     run_guest_test_tiers

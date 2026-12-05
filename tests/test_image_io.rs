@@ -1,5 +1,5 @@
 use fs_ext4_test_support::{
-    assert_files_equal, copy_file_sparse, first_different_offset,
+    assert_files_equal, copy_file_sparse, copy_file_sparse_at, first_different_offset,
     first_different_offset_from_bytes, read_file_range, read_small_file, sha256_file, sha256_hex,
     snapshot_file,
 };
@@ -91,6 +91,24 @@ fn sparse_copy_truncates_an_existing_destination_and_preserves_trailing_holes() 
         first_different_offset(&source, &destination).unwrap(),
         Some(chunk - 1)
     );
+}
+
+#[test]
+fn sparse_embedded_copy_keeps_zero_prefix_and_exact_payload() {
+    let source = image("embed-source", 8192 + 7);
+    write_at(&source, 4094, b"crosses a block");
+    let destination = image("embed-destination", 32768);
+    write_at(&destination, 0, b"stale prefix");
+    copy_file_sparse_at(&source, &destination, 4096).unwrap();
+
+    assert_eq!(fs::metadata(&destination).unwrap().len(), 4096 + 8192 + 7);
+    assert_eq!(read_file_range(&destination, 0, 4096).unwrap(), [0; 4096]);
+    assert_eq!(
+        read_file_range(&destination, 4096, 8192 + 7).unwrap(),
+        read_file_range(&source, 0, 8192 + 7).unwrap()
+    );
+    write_at(&destination, 4096 + 4094, b"X");
+    assert_eq!(read_file_range(&source, 4094, 1).unwrap(), b"c");
 }
 
 #[test]

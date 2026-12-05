@@ -23,6 +23,8 @@
 //! The tools and the kernel run in the harness VM; the test fails without
 //! it.
 
+// test-disk-waits: real
+
 use fs_core::{BlockRead, FileDevice};
 use fs_ext4::salvage::{
     Candidate, CandidateKind, CandidateState, Ext4Salvage, Extent, Parent, Severity, Tree,
@@ -42,7 +44,6 @@ head -c 4096 /dev/urandom | dd of=other/sparse bs=4096 seek=300 conv=notrunc sta
 head -c 9000 /dev/urandom > doomed
 echo "removed $(stat -c %i doomed)"
 rm doomed
-sync
 find . -path ./lost+found -prune -o -type f -printf 'file %i %P\n'
 find . -path ./lost+found -prune -o -type f -exec sha256sum {} +
 "#;
@@ -211,7 +212,7 @@ fn pristine(tag: &str, image: &str, kernel: &Kernel) {
 /// `top/mid`'s directory block zeroed on a copy.
 fn directory_destroyed(tag: &str, image: &str, kernel: &Kernel) {
     let copy = format!("{image}.dir");
-    std::fs::copy(image, &copy).unwrap();
+    fs_ext4_test_support::copy_file_sparse(image, &copy).unwrap();
     let recovery = Recovery::open(&copy);
     let mid = recovery
         .tree
@@ -236,7 +237,7 @@ fn directory_destroyed(tag: &str, image: &str, kernel: &Kernel) {
     drop(file);
 
     let repaired = format!("{copy}.fsck");
-    std::fs::copy(&copy, &repaired).unwrap();
+    fs_ext4_test_support::copy_file_sparse(&copy, &repaired).unwrap();
     oracle("e2fsck")
         .args(["-fy"])
         .arg(&repaired)

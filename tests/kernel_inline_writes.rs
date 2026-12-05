@@ -9,6 +9,8 @@
 //! mounts it and hashes every file, the converted and the still-inline
 //! alike.
 
+// test-disk-waits: real
+
 use fs_ext4::block_io::FileDevice;
 use fs_ext4::Filesystem;
 use fs_ext4_test_support::{guest_kernel_report, guest_kernel_write, oracle, sha256_hex};
@@ -134,7 +136,7 @@ fn volume(tag: &str, script: &str) -> String {
         "mkfs.ext4: {}",
         String::from_utf8_lossy(&made.stderr)
     );
-    let out = guest_kernel_write(&image, &format!("cd \"$MNT\"\n{script}sync\n"));
+    let out = guest_kernel_write(&image, &format!("cd \"$MNT\"\n{script}"));
     assert!(
         out.status.success(),
         "the kernel could not populate the volume:\n{}{}",

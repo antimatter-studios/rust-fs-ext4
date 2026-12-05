@@ -24,7 +24,7 @@ use fs_ext4::bgd::BgdFlags;
 use fs_ext4::block_io::FileDevice;
 use fs_ext4::fs::Filesystem;
 use fs_ext4_test_support::oracle;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 const BS: u64 = 4096;
 /// 32 MiB groups, so a 256 MiB volume has eight and filling one is quick.
@@ -146,8 +146,12 @@ fn fill(i: u64) -> u8 {
 /// The root directory rather than a new one, because a new directory is
 /// placed away from its parent — perhaps in the uninit group, which would
 /// then no longer be — while the root's blocks are hinted at group 0.
-fn base(tag: &str) -> (String, u32) {
-    let path = image(tag);
+fn build_extent_base() -> (String, u32) {
+    // Both consumers need the seed after the test that built it exits.
+    let path = fs_ext4_test_support::process_temp_dir()
+        .join("fs_ext4_291_extent-base.img")
+        .to_string_lossy()
+        .into_owned();
     mkfs(&path, None);
     let file = {
         let fs = mount(&path);
@@ -178,8 +182,16 @@ fn base(tag: &str) -> (String, u32) {
     }
     let target = first_uninit(&mount(&path));
     fill_groups_before(&path, target);
-    e2fsck_clean(&path, "the base volume");
     (path, file)
+}
+
+fn extent_base() -> (&'static str, u32) {
+    // Libtest can run both consumers concurrently. Publish the disk seed
+    // only after setup has closed it, then give each consumer its own fork.
+    static BASE: OnceLock<(String, u32)> = OnceLock::new();
+    let (path, file) = BASE.get_or_init(build_extent_base);
+    e2fsck_clean(path, "the base volume");
+    (path, *file)
 }
 
 const ROOT: u32 = 2;
@@ -226,7 +238,7 @@ fn uninit_groups(fs: &Filesystem) -> Vec<usize> {
 /// that was uninit and left a volume e2fsck accepts.
 fn case(base: &str, tag: &str, op: impl FnOnce(&Filesystem)) {
     let path = image(tag);
-    std::fs::copy(base, &path).unwrap();
+    fs_ext4_test_support::copy_file_sparse(base, &path).unwrap();
     let before = {
         let fs = mount(&path);
         let before = uninit_groups(&fs);
@@ -247,9 +259,9 @@ fn case(base: &str, tag: &str, op: impl FnOnce(&Filesystem)) {
 /// leaves: a fifth leaf, and an index node above five.
 #[test]
 fn a_splitting_punch_needs_two_blocks_from_an_uninit_group() {
-    let (base, file) = base("punch-base");
+    let (base, file) = extent_base();
     let path = image("punch");
-    std::fs::copy(&base, &path).unwrap();
+    fs_ext4_test_support::copy_file_sparse(base, &path).unwrap();
     let uninit_before = {
         let fs = mount(&path);
         let before = uninit_groups(&fs).len();
@@ -288,39 +300,38 @@ fn a_splitting_punch_needs_two_blocks_from_an_uninit_group() {
     assert!(buf.iter().all(|&b| b == fill(last)), "the last stripe");
     drop(fs);
     let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(&base);
 }
 
 /// The paths that plan once per transaction, or commit between plans.
 #[test]
 fn every_other_extent_mapped_path_allocates_from_an_uninit_group_once() {
-    let (base, _) = base("paths-base");
+    let (base, _) = extent_base();
 
-    case(&base, "fallocate", |fs| {
+    case(base, "fallocate", |fs| {
         let ino = fs.apply_create("/prealloc", 0o644).unwrap();
         fs.apply_fallocate_keep_size(ino, 0, 8 * BS).unwrap();
     });
-    case(&base, "setxattr", |fs| {
+    case(base, "setxattr", |fs| {
         fs.apply_create("/attrs", 0o644).unwrap();
         fs.apply_setxattr("/attrs", "user.big", &[0xA5; 2000])
             .unwrap();
     });
-    case(&base, "symlink", |fs| {
+    case(base, "symlink", |fs| {
         fs.apply_symlink(&"t".repeat(200), "/slow-link").unwrap();
     });
-    case(&base, "replace", |fs| {
+    case(base, "replace", |fs| {
         fs.apply_create("/replaced", 0o644).unwrap();
         fs.apply_replace_file_content("/replaced", &vec![0x3C; 5 * BS as usize])
             .unwrap();
     });
-    case(&base, "mkdir", |fs| {
+    case(base, "mkdir", |fs| {
         // Orlov places it away from the root; its block goes to its group
         // or, that being full, to the next one with room.
         fs.apply_mkdir("/made", 0o755).unwrap();
     });
     // The fifth extent promotes the directory's root to a leaf block: the
     // data block is committed first, then the leaf block is planned.
-    case(&base, "dir-promote", |fs| {
+    case(base, "dir-promote", |fs| {
         grow_dir(fs, "p");
         assert_eq!(
             root_shape(fs, ROOT).0,
@@ -330,7 +341,6 @@ fn every_other_extent_mapped_path_allocates_from_an_uninit_group_once() {
         // And once more, through the depth-1 path.
         grow_dir(fs, "q");
     });
-    let _ = std::fs::remove_file(&base);
 }
 
 /// The block-mapped paths, on an ext4 volume without extents: still

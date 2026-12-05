@@ -2,12 +2,16 @@
 //! more than 32 directories deep, every regular file digested by the
 //! guest's `sha256sum` before the image comes back.
 
+// test-disk-waits: real
+
 use crate::cli_support;
 
 use cli_support::*;
 use fs_ext4::block_io::FileDevice;
 use fs_ext4::Filesystem;
-use fs_ext4_test_support::{assert_e2fsck_clean, guest_kernel_write, oracle, sha256_file};
+use fs_ext4_test_support::{
+    assert_e2fsck_clean, guest_kernel_write_replaceable, oracle, sha256_file,
+};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -21,7 +25,7 @@ fn kernel_tree(tag: &str, with_fifo: bool) -> (String, Vec<(String, String)>) {
         .output();
     assert!(made.status.success(), "mkfs.ext4: {}", stderr(&made));
     let fifo = if with_fifo { "mkfifo d1/pipe\n" } else { "" };
-    let out = guest_kernel_write(
+    let out = guest_kernel_write_replaceable(
         &img,
         &format!(
             "cd \"$MNT\"\n\
@@ -36,7 +40,6 @@ fn kernel_tree(tag: &str, with_fifo: bool) -> (String, Vec<(String, String)>) {
                head -c $((i * 4099 + 1)) /dev/urandom > \"$p/f$i\"\n\
              done\n\
              {fifo}\
-             sync\n\
              find . -type f -exec sha256sum {{}} +\n"
         ),
     );
@@ -125,6 +128,7 @@ fn recursive_export_matches_every_kernel_digest_and_reports_each_item() {
         b"keep me"
     );
     fs_ext4_test_support::assert_files_equal(&img, &before);
+    discard_files([Path::new(&img), before.as_path()]);
     std::fs::remove_dir_all(&dest).unwrap();
 }
 
@@ -135,7 +139,7 @@ fn recursive_export_reports_a_damaged_file_and_keeps_exporting_the_tree() {
     let (source, sums) = kernel_tree("export-tree-damaged-source", false);
     let original = fs_ext4_test_support::snapshot_file(&source).unwrap();
     let damaged = image_path("export-tree-damaged-copy");
-    std::fs::copy(&source, &damaged).unwrap();
+    fs_ext4_test_support::copy_file_sparse(&source, &damaged).unwrap();
     let bad_path = "/tree/big";
     let ino = {
         let fs = Filesystem::mount(Arc::new(FileDevice::open(&damaged).unwrap())).unwrap();
@@ -201,6 +205,12 @@ fn recursive_export_reports_a_damaged_file_and_keeps_exporting_the_tree() {
     assert_eq!(files, sums.len() - 1, "a staging file remained");
     fs_ext4_test_support::assert_files_equal(&damaged, &before);
     fs_ext4_test_support::assert_files_equal(&source, &original);
+    discard_files([
+        Path::new(&damaged),
+        before.as_path(),
+        Path::new(&source),
+        original.as_path(),
+    ]);
     std::fs::remove_dir_all(&dest).unwrap();
 }
 
@@ -224,7 +234,7 @@ fn kernel_link_tree(tag: &str) -> LinkTree {
         .args(["-q", "-F", "-b", "4096", "-I", "256", &img])
         .output();
     assert!(made.status.success(), "mkfs.ext4: {}", stderr(&made));
-    let out = guest_kernel_write(
+    let out = guest_kernel_write_replaceable(
         &img,
         "cd \"$MNT\"\n\
          mkdir -p tree/sub tree/timed-dir\n\
@@ -239,7 +249,6 @@ fn kernel_link_tree(tag: &str) -> LinkTree {
          touch -m -d @1234567890.987654321 timed-dir/timed\n\
          touch -a -d @1000000000.5 timed-dir\n\
          touch -m -d @1100000000.25 timed-dir\n\
-         sync\n\
          for f in file hard sub/hard2; do echo \"I $f $(stat -c '%i %h' $f)\"; done\n\
          for f in fast slow; do echo \"L $f $(readlink $f)\"; done\n\
          for f in timed-dir/timed timed-dir; do\n\
@@ -376,6 +385,7 @@ fn recursive_export_preserves_kernel_links_and_times() {
         );
     }
     fs_ext4_test_support::assert_files_equal(&tree.img, &before);
+    discard_files([Path::new(&tree.img), before.as_path()]);
     std::fs::remove_dir_all(&dest).unwrap();
 }
 
@@ -431,4 +441,5 @@ fn single_file_export_refuses_preserve_without_recursive() {
         stdout(&help)
     );
     fs_ext4_test_support::assert_files_equal(&tree.img, &before);
+    discard_files([Path::new(&tree.img), before.as_path()]);
 }

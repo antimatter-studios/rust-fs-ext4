@@ -11,8 +11,9 @@ pub mod verdict;
 
 pub use image::ScratchImage;
 pub use kernel::{
-    guest_kernel_capture_crash, guest_kernel_report, guest_kernel_stopped, guest_kernel_try_write,
-    guest_kernel_write, sha256_file, sha256_hex, Stopped,
+    guest_kernel_capture_crash, guest_kernel_report, guest_kernel_stopped,
+    guest_kernel_stopped_local, guest_kernel_try_write, guest_kernel_write,
+    guest_kernel_write_replaceable, sha256_file, sha256_hex, Stopped, StoppedLocal,
 };
 pub use lwext4::{
     lwext4_refusal, lwext4_report, lwext4_write, Report, PATCH as LWEXT4_PATCH, PIN as LWEXT4_PIN,
@@ -100,8 +101,87 @@ pub fn materialize_temp_dir(explicit: Option<&OsStr>, root: &Path) -> io::Result
     }
 }
 
-/// Return the shared scratch directory for this integration-test process.
+/// The scratch directory of the test that is running: a directory of its
+/// own inside [`process_temp_dir`], removed with everything in it when the
+/// test ends.
+///
+/// WHAT A TEST WROTE GOES WHEN IT DOES. Every image, snapshot and tool
+/// output a test makes lands here, and before this all of it stayed until
+/// the test process exited. The guest suite runs some twelve hundred tests
+/// in one process, so its scratch held every image the run had made and
+/// grew past a gigabyte; now it holds only those of the tests running.
+///
+/// libtest runs each test on a thread named after it, and the directory is
+/// that thread's: a thread-local whose destructor removes it when the
+/// thread ends, passed or failed. A thread a test starts itself has no
+/// test's name, and gets [`process_temp_dir`], so what it writes cannot
+/// vanish while the test still reads it. `RFE_KEEP_IMAGES` keeps every
+/// test's directory, as it keeps the process's.
 pub fn temp_dir() -> &'static Path {
+    per_test::temp_dir().unwrap_or_else(process_temp_dir)
+}
+
+mod per_test {
+    use super::process_temp_dir;
+    use std::cell::OnceCell;
+    use std::fs;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Removes the directory when the thread that made it ends.
+    struct Owned(&'static Path);
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            if std::env::var_os("RFE_KEEP_IMAGES").is_none() {
+                let _ = fs::remove_dir_all(self.0);
+            }
+        }
+    }
+
+    thread_local! {
+        static DIR: OnceCell<Option<Owned>> = const { OnceCell::new() };
+    }
+
+    /// The directory for a thread libtest named after a test, which is
+    /// always a module path, or `None` for any other thread.
+    pub(super) fn temp_dir() -> Option<&'static Path> {
+        DIR.try_with(|cell| {
+            cell.get_or_init(|| {
+                let thread = std::thread::current();
+                thread.name().filter(|name| name.contains("::"))?;
+                // A number, never the test's name: a tool prints the paths it
+                // was given, and a test that asserts a word is absent from
+                // what e2fsck said would find it in its own name.
+                static NEXT: AtomicU64 = AtomicU64::new(0);
+                let leaf = format!(
+                    "test.{}.{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                );
+                // One small path per test, for the life of the process: the
+                // callers hold `&'static Path`.
+                let dir: &'static Path = Box::leak(process_temp_dir().join(leaf).into_boxed_path());
+                fs::create_dir_all(dir).unwrap_or_else(|error| {
+                    panic!(
+                        "cannot create the test scratch directory {}: {error}",
+                        dir.display()
+                    )
+                });
+                Some(Owned(dir))
+            })
+            .as_ref()
+            .map(|owned| owned.0)
+        })
+        .ok()
+        .flatten()
+    }
+}
+
+/// The scratch directory of this test process, which every test's
+/// [`temp_dir`] lies within. What outlives one test goes here: a file
+/// built once and shared by every test in the process.
+pub fn process_temp_dir() -> &'static Path {
     TEST_TEMP_DIR
         .get_or_init(|| {
             let support_crate = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -223,38 +303,84 @@ pub fn snapshot_file(path: impl AsRef<Path>) -> io::Result<PathBuf> {
 
 /// Makes a writable image copy, sharing extents on Linux when supported.
 pub fn copy_file_sparse(source: impl AsRef<Path>, destination: impl AsRef<Path>) -> io::Result<()> {
+    copy_file_sparse_at(source, destination, 0)
+}
+
+/// Copies an image after a zero-filled prefix in a new or truncated file.
+pub fn copy_file_sparse_at(
+    source: impl AsRef<Path>,
+    destination: impl AsRef<Path>,
+    destination_offset: u64,
+) -> io::Result<()> {
     let mut source = fs::File::open(source)?;
     let length = source.metadata()?.len();
+    let destination_length = destination_offset
+        .checked_add(length)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "embedded image is too long"))?;
     let mut destination = fs::File::create(destination)?;
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
 
-        // SAFETY: Both descriptors stay open for the call. FICLONE takes
-        // the writable destination fd and the readable source fd by value.
-        let result =
-            unsafe { libc::ioctl(destination.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) };
+        // SAFETY: Both descriptors stay open. FICLONE takes the source
+        // fd by value, and FICLONERANGE takes a pointer to a live range.
+        let result = unsafe {
+            if destination_offset == 0 {
+                libc::ioctl(destination.as_raw_fd(), libc::FICLONE, source.as_raw_fd())
+            } else {
+                let range = libc::file_clone_range {
+                    src_fd: i64::from(source.as_raw_fd()),
+                    src_offset: 0,
+                    src_length: length,
+                    dest_offset: destination_offset,
+                };
+                libc::ioctl(destination.as_raw_fd(), libc::FICLONERANGE, &range)
+            }
+        };
         if result == 0 {
-            return Ok(());
+            return destination.set_len(destination_length);
         }
         // Start the sparse copy with an empty file even if cloning failed partway.
         destination.set_len(0)?;
     }
+    const SPARSE_BLOCK: usize = 4096;
+    const ZERO_BLOCK: [u8; SPARSE_BLOCK] = [0; SPARSE_BLOCK];
     let mut buffer = vec![0; IMAGE_COMPARE_BUFFER_SIZE];
     let mut offset = 0u64;
-    loop {
-        let count = source.read(&mut buffer)?;
-        if count == 0 {
-            break;
+    while offset < length {
+        // Fill each buffer completely so a short read can't shift block boundaries.
+        let count = (length - offset).min(buffer.len() as u64) as usize;
+        let chunk = &mut buffer[..count];
+        source.read_exact(chunk)?;
+
+        // Write consecutive data blocks together. A single metadata block
+        // should not turn its surrounding 1 MiB buffer into disk writes.
+        let mut data_start = 0;
+        let mut data_end = 0;
+        for (index, block) in chunk.chunks(SPARSE_BLOCK).enumerate() {
+            let start = index * SPARSE_BLOCK;
+            if block != &ZERO_BLOCK[..block.len()] {
+                if data_start == data_end {
+                    data_start = start;
+                }
+                data_end = start + block.len();
+            } else if data_start != data_end {
+                destination.seek(SeekFrom::Start(
+                    destination_offset + offset + data_start as u64,
+                ))?;
+                destination.write_all(&chunk[data_start..data_end])?;
+                data_start = data_end;
+            }
         }
-        let chunk = &buffer[..count];
-        if chunk.iter().any(|byte| *byte != 0) {
-            destination.seek(SeekFrom::Start(offset))?;
-            destination.write_all(chunk)?;
+        if data_start != data_end {
+            destination.seek(SeekFrom::Start(
+                destination_offset + offset + data_start as u64,
+            ))?;
+            destination.write_all(&chunk[data_start..data_end])?;
         }
         offset += count as u64;
     }
-    destination.set_len(length)
+    destination.set_len(destination_length)
 }
 
 pub fn first_different_offset(

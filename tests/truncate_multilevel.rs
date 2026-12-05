@@ -19,7 +19,7 @@ fn scratch(label: &str) -> PathBuf {
         "ext4-deep-{label}-{}.img",
         std::process::id()
     ));
-    std::fs::copy(source, &path).unwrap();
+    fs_ext4_test_support::copy_file_sparse(source, &path).unwrap();
     path
 }
 fn inode(fs: &Filesystem, name: &str) -> u32 {

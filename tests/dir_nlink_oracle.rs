@@ -15,6 +15,8 @@
 //! adds and removes subdirectories, and `e2fsck -fn` must still find
 //! nothing. Fails without the VM, where the kernel and e2fsprogs run.
 
+// test-disk-waits: real
+
 use fs_ext4::block_io::FileDevice;
 use fs_ext4::fs::Filesystem;
 use std::sync::Arc;
@@ -67,7 +69,6 @@ fn uncountable_parent_volume() -> String {
 mkdir "$MNT/many"
 cd "$MNT/many"
 seq -f 'd%05g' 0 {last} | xargs mkdir
-sync
 "#,
             last = SUBDIRS - 1
         ),

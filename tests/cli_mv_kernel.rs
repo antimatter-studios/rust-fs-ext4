@@ -18,6 +18,8 @@
 //! image byte-identical. Where two reasons apply, the kernel's choice of one
 //! is part of what is compared.
 
+// test-disk-waits: real
+
 use crate::cli_support;
 
 use cli_support::*;
@@ -105,7 +107,6 @@ fn mv_moves_names_the_kernel_then_sees_at_their_new_place() {
          head -c 2000 /dev/urandom > keep\n\
          ln keep twin\n\
          ln -s a link\n\
-         sync\n\
          {LISTING}"
     );
     let before = listing(&guest_kernel_write(&img, &fill));
@@ -271,7 +272,6 @@ fn mv_refuses_what_the_kernel_refuses() {
          printf x > full/x\n\
          printf y > d/sub/y\n\
          ln -s d dl\n\
-         sync\n\
          build=\"$(mktemp -d)\"\n\
          cat > \"$build/rename.c\" <<'EOF'\n\
          {RENAME_C}\

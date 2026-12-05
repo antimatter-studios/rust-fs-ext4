@@ -394,7 +394,7 @@ cp '{source}' "$MNT/from-kernel/deeper/written.bin"
 ln -s ../deeper/written.bin "$MNT/from-kernel/link"
 setfattr -n user.written-by -v kernel "$MNT/from-kernel/deeper/written.bin"
 chmod 640 "$MNT/from-kernel/deeper/written.bin"
-sync
+sync -f "$MNT"
 "#
         ),
     );
