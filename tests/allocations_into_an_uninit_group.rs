@@ -147,7 +147,11 @@ fn fill(i: u64) -> u8 {
 /// placed away from its parent — perhaps in the uninit group, which would
 /// then no longer be — while the root's blocks are hinted at group 0.
 fn build_extent_base() -> (String, u32) {
-    let path = image("extent-base");
+    // Both consumers need the seed after the test that built it exits.
+    let path = fs_ext4_test_support::process_temp_dir()
+        .join("fs_ext4_291_extent-base.img")
+        .to_string_lossy()
+        .into_owned();
     mkfs(&path, None);
     let file = {
         let fs = mount(&path);
