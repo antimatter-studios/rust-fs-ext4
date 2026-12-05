@@ -953,7 +953,10 @@ typedef void (*fs_ext4_fsck_progress_fn)(void *context,
  * "superblock_free_count_drift", "dir_block_checksum",
  * "unreadable_directory", "extent_block_checksum" (the file's extent block
  * has its checksum at the block's end, where Linux does not look for it; the
- * detail names the block, and a repair rewrites it). `inode` is the
+ * detail names the block, and a repair rewrites it), "blocks_count" (the
+ * inode's i_blocks does not count the data, tree and xattr blocks it holds;
+ * the detail gives both in its i_blocks units, and no repair changes it).
+ * `inode` is the
  * most relevant inode (affected inode for link-count cases; child for
  * dangling_entry and bogus_entry; directory for wrong_dotdot and
  * dir_block_checksum, whose detail names the logical block and whether
