@@ -2,6 +2,7 @@ name: QEMU runner benchmark (pilot)
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - .github/workflows/qemu-benchmark.yml
       - .github/actions/qemu-benchmark/**
@@ -39,6 +40,7 @@ jobs:
   # compares no placements.
   x64-gate:
     if: >-
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
       github.actor == 'christhomas' && github.triggering_actor == 'christhomas' &&
       (github.event.sender.login == 'christhomas' || github.event.sender.login == '') &&
       (github.event.pull_request.user.login == 'christhomas' || github.event.pull_request.user.login == '')
@@ -52,6 +54,7 @@ jobs:
 
   x64:
     if: >-
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
       github.actor == 'christhomas' && github.triggering_actor == 'christhomas' &&
       (github.event.sender.login == 'christhomas' || github.event.sender.login == '') &&
       (github.event.pull_request.user.login == 'christhomas' || github.event.pull_request.user.login == '')
@@ -72,6 +75,7 @@ jobs:
 
   arm64-gate:
     if: >-
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
       github.actor == 'christhomas' && github.triggering_actor == 'christhomas' &&
       (github.event.sender.login == 'christhomas' || github.event.sender.login == '') &&
       (github.event.pull_request.user.login == 'christhomas' || github.event.pull_request.user.login == '')
@@ -85,6 +89,7 @@ jobs:
 
   arm64:
     if: >-
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
       github.actor == 'christhomas' && github.triggering_actor == 'christhomas' &&
       (github.event.sender.login == 'christhomas' || github.event.sender.login == '') &&
       (github.event.pull_request.user.login == 'christhomas' || github.event.pull_request.user.login == '')
@@ -106,6 +111,7 @@ jobs:
   report-gate:
     needs: [x64, arm64]
     if: >-
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
       always() && github.actor == 'christhomas' && github.triggering_actor == 'christhomas' &&
       (github.event.sender.login == 'christhomas' || github.event.sender.login == '') &&
       (github.event.pull_request.user.login == 'christhomas' || github.event.pull_request.user.login == '')
@@ -119,6 +125,7 @@ jobs:
 
   report:
     if: >-
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
       always() && github.actor == 'christhomas' && github.triggering_actor == 'christhomas' &&
       (github.event.sender.login == 'christhomas' || github.event.sender.login == '') &&
       (github.event.pull_request.user.login == 'christhomas' || github.event.pull_request.user.login == '')

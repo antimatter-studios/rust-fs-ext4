@@ -2,6 +2,7 @@ name: QEMU guest preparation (pilot)
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - .github/workflows/qemu-prepare.yml
       - .github/actions/qemu-benchmark/**
@@ -37,6 +38,7 @@ env:
 jobs:
   environment-gate:
     if: >-
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
       github.actor == 'christhomas' && github.triggering_actor == 'christhomas' &&
       (github.event.sender.login == 'christhomas' || github.event.sender.login == '') &&
       (github.event.pull_request.user.login == 'christhomas' || github.event.pull_request.user.login == '')
@@ -51,6 +53,7 @@ jobs:
   environment:
     name: publish-runner-x86_64
     if: >-
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
       github.actor == 'christhomas' && github.triggering_actor == 'christhomas' &&
       (github.event.sender.login == 'christhomas' || github.event.sender.login == '') &&
       (github.event.pull_request.user.login == 'christhomas' || github.event.pull_request.user.login == '')
