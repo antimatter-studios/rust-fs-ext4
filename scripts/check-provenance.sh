@@ -322,33 +322,32 @@ for path in files:
     if not os.path.isfile(full):
         continue          # a tracked file deleted in the work tree
     with open(full, "rb") as fh:
-        data = fh.read()
-    if b"\0" in data[:8192]:
-        continue          # binary: disk images and the like
-    text = data.decode("utf-8", "replace")
+        if b"\0" in fh.read(8192):
+            continue      # binary: disk images and the like
     markdown = path.endswith(".md")
     fence = None          # None outside a code block, else "c" or "other"
-    for n, line in enumerate(text.splitlines(), 1):
-        if scope is None:
-            scan_names(path, n, line)
-        if path.endswith(C_SOURCE):
-            continue
-        if markdown:
-            if FENCE.match(line):
-                if fence is None:
-                    fence = "c" if C_FENCE.match(line) else "other"
-                    if fence == "c" and path not in C_DOCS:
-                        report(path, n, "c-code", "a C code block", line)
-                else:
-                    fence = None
+    with open(full, encoding="utf-8", errors="replace") as fh:
+        for n, line in enumerate((part for chunk in fh for part in chunk.splitlines()), 1):
+            if scope is None:
+                scan_names(path, n, line)
+            if path.endswith(C_SOURCE):
                 continue
-            if fence == "c" and path in C_DOCS:
-                continue
-            scan_c(path, n, line, line)
-        else:
-            prose = commentary(path, line)
-            if prose is not None:
-                scan_c(path, n, prose, line)
+            if markdown:
+                if FENCE.match(line):
+                    if fence is None:
+                        fence = "c" if C_FENCE.match(line) else "other"
+                        if fence == "c" and path not in C_DOCS:
+                            report(path, n, "c-code", "a C code block", line)
+                    else:
+                        fence = None
+                    continue
+                if fence == "c" and path in C_DOCS:
+                    continue
+                scan_c(path, n, line, line)
+            else:
+                prose = commentary(path, line)
+                if prose is not None:
+                    scan_c(path, n, prose, line)
 
 status = 0
 if hits:

@@ -112,6 +112,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CHORE_VERSION: "0.11.0"
+  CI_APT_WRAPPER: sudo
   FLTH_RESOURCE_PROFILE: low
   # The jobs gated by the full profile (`if: needs.changes.outputs.profile
   # == 'full'`), declared to rust-fs-core's ci-gate.sh, which `chore lint`
@@ -160,6 +161,12 @@ jobs:
         run: scripts/ci-install-chore.sh
       - name: chore siblings
         run: chore siblings
+      - name: Ensure the prove guard's YAML parser
+        run: python3 -c 'import yaml' 2>/dev/null || bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" python3-yaml
+      - name: Check that prove covers Linux CI
+        run: chore check:prove
+      - name: Check prove failure and output budgets
+        run: chore test:prove
       - name: Grade the profile planner and verdict
         run: bash scripts/test-ci-plan.sh
       - name: Plan the profile
@@ -224,7 +231,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Ensure C toolchain packages
-        run: bash scripts/ci-ensure-packages.sh --via sudo build-essential
+        run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
         # Pinned (CHORE_VERSION) and checked against the release's
         # checksums: the siblings, the tools and the tests all come
@@ -241,7 +248,7 @@ jobs:
       # compile into the tier log -- 714 lines against the unit budget of
       # 700, measured on #370, where a warm run prints about 645.
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: ./.github/actions/cargo-cache
         with:
           path: |
             ~/.cargo/registry
@@ -278,8 +285,14 @@ jobs:
             echo "::error::test-disks/ has images; this job must prove the unit tier needs none"
             exit 1
           fi
+      # ONE COMPILER AT A TIME. The test program peaks at about 850 MB and the
+      # library's tests at 600 MB; cargo compiled both together (1.2 GB with
+      # three jobs, 0.8 GB with one), and the runner host's memory guard killed
+      # the job during this step (run 47124099125).
       - name: chore test:unit
         id: tier
+        env:
+          CARGO_BUILD_JOBS: "1"
         run: chore test:unit
       - name: chore lint
         # Runs for every pull request, alongside test and test-arm64.
@@ -332,7 +345,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Ensure C toolchain packages
-        run: bash scripts/ci-ensure-packages.sh --via sudo build-essential
+        run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
         run: scripts/ci-install-chore.sh
       - name: chore siblings
@@ -345,8 +358,8 @@ jobs:
       - name: KVM, QEMU and Vagrant
         id: vm-host
         run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
-      - name: Cache the Vagrant box
-        uses: actions/cache@v4
+      - name: Restore the Vagrant box
+        uses: actions/cache/restore@v4
         with:
           path: ~/.vagrant.d/boxes
           key: ${{ steps.vm-host.outputs.box-cache-key }}
@@ -377,7 +390,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Ensure C toolchain packages
-        run: bash scripts/ci-ensure-packages.sh --via sudo build-essential
+        run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
         run: scripts/ci-install-chore.sh
       - name: chore siblings
@@ -385,7 +398,7 @@ jobs:
       - name: Install pinned Rust
         run: scripts/ci-install-rust.sh --component rustfmt --component clippy
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: ./.github/actions/cargo-cache
         with:
           path: |
             ~/.cargo/registry
@@ -401,8 +414,8 @@ jobs:
       - name: KVM, QEMU and Vagrant
         id: vm-host
         run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
-      - name: Cache the Vagrant box
-        uses: actions/cache@v4
+      - name: Restore the Vagrant box
+        uses: actions/cache/restore@v4
         with:
           path: ~/.vagrant.d/boxes
           key: ${{ steps.vm-host.outputs.box-cache-key }}
@@ -467,7 +480,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Ensure C toolchain packages
-        run: bash scripts/ci-ensure-packages.sh --via sudo build-essential
+        run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
         run: scripts/ci-install-chore.sh
       - name: chore siblings
@@ -475,7 +488,7 @@ jobs:
       - name: Install pinned Rust
         run: scripts/ci-install-rust.sh --component rustfmt --component clippy
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: ./.github/actions/cargo-cache
         with:
           path: |
             ~/.cargo/registry
@@ -530,7 +543,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Ensure C toolchain packages
-        run: bash scripts/ci-ensure-packages.sh --via sudo build-essential
+        run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
         run: scripts/ci-install-chore.sh
       - name: chore siblings
@@ -543,8 +556,8 @@ jobs:
       - name: KVM, QEMU and Vagrant
         id: vm-host
         run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
-      - name: Cache the Vagrant box
-        uses: actions/cache@v4
+      - name: Restore the Vagrant box
+        uses: actions/cache/restore@v4
         with:
           path: ~/.vagrant.d/boxes
           key: ${{ steps.vm-host.outputs.box-cache-key }}
@@ -593,7 +606,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Ensure C toolchain packages
-        run: bash scripts/ci-ensure-packages.sh --via sudo build-essential
+        run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
         run: scripts/ci-install-chore.sh
       - name: chore siblings
@@ -605,7 +618,7 @@ jobs:
         with:
           node-version: '22'
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: ./.github/actions/cargo-cache
         with:
           path: |
             ~/.cargo/registry
@@ -659,26 +672,36 @@ jobs:
       - uses: actions/checkout@v4
       - name: C toolchain for the gated runner
         if: runner.environment == 'self-hosted'
-        run: bash scripts/ci-ensure-packages.sh --via sudo build-essential
+        run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
         run: scripts/ci-install-chore.sh
       - name: chore siblings
         run: chore siblings
+      - name: Read the pinned toolchain
+        id: pin
+        run: sed -n 's/^channel = "\(.*\)"$/toolchain=\1/p' rust-toolchain.toml >> "$GITHUB_OUTPUT"
+      # THE PINNED TOOLCHAIN ONLY, minimal profile. Installing `stable` here
+      # left rust-toolchain.toml to fetch a second toolchain on the first
+      # cargo call, with rustup's default profile (rust-docs included): the
+      # job's page cache held both.
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.pin.outputs.toolchain }}
       - name: Install cargo-semver-checks
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-semver-checks@${{ env.CARGO_SEMVER_CHECKS_VERSION }}
-      - name: Cache cargo
+      # DOWNLOADS ONLY, never target/: the check builds in seconds, and a
+      # restored build directory is more disk and page cache than it saves.
+      - name: Cache cargo's downloads
         uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-          key: ${{ runner.os }}-semver-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-semver-cargo-
+          key: ${{ runner.os }}-semver-cargo-deps-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-semver-cargo-deps-
       - name: chore check:semver
         id: tier
         run: chore check:semver
@@ -709,7 +732,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Ensure C toolchain packages
-        run: bash scripts/ci-ensure-packages.sh --via sudo build-essential
+        run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
         run: scripts/ci-install-chore.sh
       - name: chore siblings
@@ -717,7 +740,7 @@ jobs:
       - name: Ensure rustup for the MSRV check
         run: scripts/ci-install-rust.sh --rustup-only
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: ./.github/actions/cargo-cache
         with:
           path: |
             ~/.cargo/registry
@@ -750,7 +773,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Ensure C toolchain packages
-        run: bash scripts/ci-ensure-packages.sh --via sudo build-essential
+        run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
         run: scripts/ci-install-chore.sh
       - name: chore siblings
@@ -758,7 +781,7 @@ jobs:
       - name: Install pinned Rust
         run: scripts/ci-install-rust.sh
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: ./.github/actions/cargo-cache
         with:
           path: |
             ~/.cargo/registry
@@ -768,13 +791,9 @@ jobs:
           restore-keys: ${{ runner.os }}-cli-cargo-
       - name: chore cli:install
         run: chore cli:install
-      # FIRST on PATH, ahead of the runner's own /usr/sbin/mkfs.ext4 and
-      # fsck.ext4 -- which doctor then reports as present and not run.
-      - name: The staged tools first on PATH
-        run: scripts/cli-install.sh --print-bin-dir >> "$GITHUB_PATH"
-      - name: chore test:cli
+      - name: chore test:staged-cli
         id: tier
-        run: chore test:cli
+        run: chore test:staged-cli
       # THE RELEASE TARBALL, built here so a release is not the first time
       # it is put together: rust-fs-core's package-cli, run in place from
       # ../rust-fs-core as release.yml's called workflow runs it, stages the
@@ -785,13 +804,7 @@ jobs:
       # CAVEATS is at most four lines, and every name answers --version as
       # this crate at Cargo.toml's version.
       - name: The release tarball has the install layout
-        run: |
-          set -euo pipefail
-          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
-          mkdir -p tmp/package
-          cd tmp/package
-          tarball="$(bash ../../../rust-fs-core/scripts/package-cli.sh "$version" linux-x86_64 "${CARGO_TARGET_DIR:-$GITHUB_WORKSPACE/target}/release" | tail -n 1)"
-          tar -tzvf "$tarball"
+        run: chore cli:package
       - name: Keep the tier logs
         # Not before the tier ran: there is no log then, and this step's red
         # would hide the real one (#306).
@@ -820,7 +833,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Ensure C toolchain packages
-        run: bash scripts/ci-ensure-packages.sh --via sudo build-essential
+        run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
         run: scripts/ci-install-chore.sh
       - name: chore check:provenance

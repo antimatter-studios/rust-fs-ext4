@@ -11,7 +11,9 @@ from pathlib import Path
 
 import yaml
 
-jobs = yaml.safe_load(Path(".github/workflows/ci.yml").read_text())["jobs"]
+workflow = yaml.safe_load(Path(".github/workflows/ci.yml").read_text())
+jobs = workflow["jobs"]
+package_wrapper = workflow["env"]["CI_APT_WRAPPER"]
 rust_args = {
     "unit": "--component rustfmt --component clippy",
     "test": "--component rustfmt --component clippy",
@@ -24,9 +26,12 @@ faults = []
 for name in sorted(c_jobs):
     steps = jobs[name]["steps"]
     runs = [step.get("run", "") for step in steps]
-    if sum(re.fullmatch(r"bash scripts/ci-ensure-packages\.sh --via [a-z]+ build-essential$", step.get("run", ""))
-           is not None and "if" not in step
-           for step in steps) != 1 or any("apt-get" in run for run in runs):
+    package_steps = [
+        run.replace('"$CI_APT_WRAPPER"', package_wrapper)
+        for step, run in zip(steps, runs) if "if" not in step
+    ]
+    if sum(re.fullmatch(r"bash scripts/ci-ensure-packages\.sh --via [a-z]+ build-essential$", run)
+           is not None for run in package_steps) != 1 or any("apt-get" in run for run in runs):
         faults.append(f"{name}: use the package guard once before building")
     if any(str(step.get("uses", "")).startswith("dtolnay/rust-toolchain@")
            for step in steps):
@@ -101,5 +106,15 @@ chmod +x "$work/bootstrap/curl"
 [[ "$(cat "$CALLS")" = 'rustup-init --default-toolchain none --no-modify-path -y' ]] ||
     fail "bootstrapping rustup installed a default compiler"
 grep -Fxq "$CARGO_HOME/bin" "$GITHUB_PATH" || fail "bootstrapping rustup did not update PATH"
+
+# The unit job compiles the two largest test programs side by side unless cargo
+# is held to one job, and the runner host kills what reclaims the most memory.
+python3 - .github/workflows/ci.yml <<'PY' || fail "the unit job does not hold cargo to one compiler at a time"
+import sys, yaml
+unit = yaml.safe_load(open(sys.argv[1]))["jobs"]["unit"]
+tier = [s for s in unit["steps"] if s.get("run", "").strip() == "chore test:unit"]
+sys.exit(not tier or any(
+    {**unit.get("env", {}), **s.get("env", {})}.get("CARGO_BUILD_JOBS") != "1" for s in tier))
+PY
 
 echo "PASS  CI uses the package helper and installs one Rust compiler"
