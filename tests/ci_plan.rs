@@ -21,7 +21,7 @@ const ALL: [&str; 11] = [
     "fixtures",
     "test",
     "test-arm64",
-    "suite-in-vm",
+    "guest-smoke",
     "wasm",
     "semver",
     "msrv",
@@ -32,11 +32,11 @@ const FULL_ONLY: [&str; 6] = [
     "fixtures",
     "test",
     "test-arm64",
-    "suite-in-vm",
+    "guest-smoke",
     "wasm",
     "cli",
 ];
-const VM_ONLY: [&str; 4] = ["fixtures", "test", "test-arm64", "suite-in-vm"];
+const VM_ONLY: [&str; 4] = ["fixtures", "test", "test-arm64", "guest-smoke"];
 
 fn read(relative: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative);

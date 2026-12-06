@@ -636,6 +636,7 @@ chore test:oracle   # the driver writes, e2fsprogs reads back — in the VM
 chore test:kernel   # the driver writes, the real kernel reads back — in the VM
 chore test:lwext4   # a third implementation reads ours, and we read its — in the VM
 chore test:wasm     # the browser build (wasm32-unknown-unknown), run under Node
+chore guest-smoke   # the guest boots and its guest tooling answers (CI's smoke)
 chore test:vm       # the whole suite, compiled and run INSIDE the VM
 chore test          # everything, as CI runs it
 ```
@@ -679,6 +680,12 @@ suite is built and run in there with the toolchain
 the VM's disk, so the first in-guest run pays a full build and later runs
 are incremental. What runs natively on a Mac is what is genuinely
 macOS-targeted: the crate compiled for macOS.
+
+CI does not run that in-guest suite (`chore test:vm`): every test it runs
+already runs in CI's own jobs, so a second in-guest run repeated them. Its
+`guest-smoke` job runs `chore guest-smoke`, which boots the guest and
+checks that the guest tooling answers; a developer on a Mac runs the whole
+suite in the guest themselves.
 
 **No test skips.** A test that needs a fixture, a tool or the VM fails,
 naming the task that provides it — a skipped test reads exactly like a

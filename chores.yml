@@ -379,7 +379,7 @@ tasks:
         check:ci-plan check:prove test:prove check:provenance lint:rules fmt clippy test:unit
         tools fixtures check:native test:oracle test:kernel-read test:kernel-saves
         test:lwext4 test:suite test:scripts cli:install test:staged-cli cli:package
-        test:images test:vm tools:wasm test:wasm check:semver check:msrv
+        test:images guest-smoke tools:wasm test:wasm check:semver check:msrv
 
   check:ci-plan:
     desc: Check the CI profile planner and verdict
@@ -568,7 +568,7 @@ tasks:
   #   kernel        4        3    `test (x86_64, oracles in the VM)`
   #   lwext4        8        7    `test (x86_64, oracles in the VM)`
   #   suite      1115     1060    `test (x86_64, oracles in the VM)`
-  #   vm         1115     1060    `suite in the guest (the macOS path)`
+  #   vm         1115     1060    `suite in the guest`, a CI job since removed
   #
   # About 95% of the measurement (one below it for the two small tiers),
   # so merging two tests is not a failure and losing a test binary is.
@@ -736,8 +736,25 @@ tasks:
       - 'CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner ../rust-fs-core/scripts/tier.sh test:wasm wasm 170 8000 -- cargo test --locked --target wasm32-unknown-unknown --test wasm'
       - 'bash ../rust-fs-core/scripts/test-floor.sh wasm 4'
 
+  guest-smoke:
+    desc: 'The harness guest boots, and this repo''s guest tooling answers (CI''s guest smoke)'
+    # CI runs this in its `guest-smoke` job, and it is the thin check that
+    # the in-guest path works: the guest boots, the e2fsprogs tools are
+    # installed, the share is writable, a loop device can be allocated, and a
+    # command's exit status comes back. NOT the suite (see `test:vm` below):
+    # every test it runs already runs in CI's own jobs.
+    # scripts/guest-smoke.sh writes tmp/logs/guest-smoke.log and prints the
+    # verdict naming it, like a tier.
+    cmds:
+      - scripts/guest-smoke.sh
+
   test:vm:
     desc: 'The whole suite, compiled and run INSIDE the harness VM (how a Mac runs the Linux tests)'
+    # LOCAL, AND NOT A CI JOB. The whole suite used to run in CI's `suite-in-vm`
+    # job, and every test it ran already runs in CI's own jobs, so it repeated
+    # them; a developer on a Mac runs it themselves. CI's `guest smoke` job
+    # (scripts/guest-smoke.sh) is the thin check that the guest boots and this
+    # path's tooling answers, and it is not this task.
     # scripts/guest-suite.sh, through the harness's [test] guest_command.
     # The toolchain and the build directory live on the VM's own disk, so
     # the first run pays a full build and later runs are incremental.

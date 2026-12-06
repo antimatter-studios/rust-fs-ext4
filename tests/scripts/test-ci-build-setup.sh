@@ -21,7 +21,7 @@ rust_args = {
     "wasm": "--target wasm32-unknown-unknown",
     "cli": "",
 }
-c_jobs = {*rust_args, "fixtures", "suite-in-vm", "msrv", "provenance"}
+c_jobs = {*rust_args, "fixtures", "msrv", "provenance"}
 faults = []
 for name in sorted(c_jobs):
     steps = jobs[name]["steps"]

@@ -28,9 +28,14 @@ name: CI
 #                oracles are architecture-independent (they read the same
 #                images) and are covered by `test`; so are the script
 #                tests, which check the tree rather than the machine.
-#   suite-in-vm  `chore test:vm`: the whole suite COMPILED AND RUN INSIDE
-#                the guest. That is how a macOS host runs a Linux suite,
-#                and this job is what keeps that path working.
+#   guest-smoke  the harness guest boots and this repository's guest tooling
+#                answers: its tools are installed, the share is writable, a
+#                loop device can be allocated, and a command's exit status
+#                comes back. The whole suite is NOT compiled and run in the
+#                guest any more (`chore test:vm`): every test it ran already
+#                runs in the jobs above, so a second in-guest run repeated
+#                them. A developer on a Mac runs it themselves, and this one
+#                job is what notices the in-guest path itself rotting.
 #   wasm         `chore test:wasm`: the browser build (wasm32-unknown-
 #                unknown) RUN under wasm-bindgen-test in Node, because std
 #                there compiles clock and process-ID calls that panic at
@@ -123,7 +128,7 @@ env:
   # or cancellation still fails ci-ok.
   # The gate jobs that carry the same `if:` as their job, and ci-ok-gate (it only
   # picks ci-ok's runner and carries `if: always()` like ci-ok), are named too.
-  CI_GATE_NON_GATING: fixtures wasm cli fixtures-gate wasm-gate cli-gate ci-ok-gate
+  CI_GATE_NON_GATING: fixtures wasm cli guest-smoke fixtures-gate wasm-gate cli-gate guest-smoke-gate ci-ok-gate
 
 jobs:
   # Is this change documentation-only? rust-fs-core's
@@ -132,7 +137,7 @@ jobs:
   # merge queue group's (its base_sha to its head_sha: what the queue is about
   # to land), or a push to main's (before to after); a tag or a push it cannot
   # diff runs everything. The jobs that boot the VM or read its fixtures
-  # (test, test-arm64, suite-in-vm) run only when the answer is true, and
+  # (test, test-arm64, guest-smoke) run only when the answer is true, and
   # ci-ok accepts their skip when, and only when, it is false.
   changes-gate:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
@@ -536,8 +541,9 @@ jobs:
           path: tmp/logs/*.log
           if-no-files-found: error
 
-  suite-in-vm-gate:
-    needs: fixtures
+  guest-smoke-gate:
+    needs: changes
+    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.code == 'true'
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -546,15 +552,14 @@ jobs:
       - id: pick
         run: runner-gate pick linux-x64-kvm
 
-  suite-in-vm:
-    name: suite in the guest (the macOS path)
-    needs: [fixtures, suite-in-vm-gate]
-    runs-on: ${{ needs.suite-in-vm-gate.outputs.runner }}
-    timeout-minutes: 120
+  guest-smoke:
+    name: guest smoke (the guest boots and the guest tooling answers)
+    needs: [changes, guest-smoke-gate]
+    if: needs.changes.outputs.profile == 'full' && needs.changes.outputs.code == 'true'
+    runs-on: ${{ needs.guest-smoke-gate.outputs.runner }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Ensure C toolchain packages
-        run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
         run: scripts/ci-install-chore.sh
       - name: chore siblings
@@ -572,32 +577,22 @@ jobs:
         with:
           path: ~/.vagrant.d/boxes
           key: ${{ steps.vm-host.outputs.box-cache-key }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: fixtures
-          path: ${{ runner.temp }}
-      - name: Unpack sparse fixtures
-        run: |
-          tar -xzf "$RUNNER_TEMP/fixtures.tar.gz"
-          rm -- "$RUNNER_TEMP/fixtures.tar.gz"
-      # No Rust on the runner: the toolchain that matters is the one the
-      # guest installs from rust-toolchain.toml. That is the point of the
-      # job — on a Mac there is no usable host toolchain for these tests
-      # either.
-      - name: chore test:vm
-        id: tier
-        run: chore test:vm
+      # THE WHOLE SUITE IS NOT RUN IN THE GUEST HERE. It runs in the
+      # jobs above, and `chore test:vm` would repeat every test they run.
+      # This is the thin check that the path itself still works.
+      - name: The guest boots, and its tooling answers
+        id: smoke
+        run: chore guest-smoke
       - name: Keep the tier logs
-        # A quiet tier writes its detail to tmp/logs/<tier>.log and prints a
-        # verdict; without this the detail dies with the runner and the only
-        # record left is the one line the terminal got. `if: always()` because
-        # the run worth reading is the one that failed; not before the tier
-        # ran, though, or there is no log and this step's red hides the real
-        # one (#306).
-        if: always() && steps.tier.outcome != 'skipped'
+        # The smoke writes its detail to tmp/logs/guest-smoke.log and prints
+        # a verdict, like every other tier. `if: always()` because the run
+        # worth reading is the one that failed; not before the smoke ran,
+        # though, or there is no log and this step's red hides the real one
+        # (#306).
+        if: always() && steps.smoke.outcome != 'skipped'
         uses: actions/upload-artifact@v4
         with:
-          name: tier-logs-suite-in-vm
+          name: tier-logs-guest-smoke
           path: tmp/logs/*.log
           if-no-files-found: error
 
@@ -856,7 +851,7 @@ jobs:
 
   ci-ok-gate:
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()
-    needs: [changes-gate, changes, unit-gate, unit, fixtures-gate, fixtures, test-gate, test, test-arm64-gate, test-arm64, suite-in-vm-gate, suite-in-vm, wasm-gate, wasm, semver-gate, semver, msrv-gate, msrv, cli-gate, cli, provenance-gate, provenance]
+    needs: [changes-gate, changes, unit-gate, unit, fixtures-gate, fixtures, test-gate, test, test-arm64-gate, test-arm64, guest-smoke-gate, guest-smoke, wasm-gate, wasm, semver-gate, semver, msrv-gate, msrv, cli-gate, cli, provenance-gate, provenance]
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -868,7 +863,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()
-    needs: [changes-gate, changes, unit-gate, unit, fixtures-gate, fixtures, test-gate, test, test-arm64-gate, test-arm64, suite-in-vm-gate, suite-in-vm, wasm-gate, wasm, semver-gate, semver, msrv-gate, msrv, cli-gate, cli, provenance-gate, provenance, ci-ok-gate]
+    needs: [changes-gate, changes, unit-gate, unit, fixtures-gate, fixtures, test-gate, test, test-arm64-gate, test-arm64, guest-smoke-gate, guest-smoke, wasm-gate, wasm, semver-gate, semver, msrv-gate, msrv, cli-gate, cli, provenance-gate, provenance, ci-ok-gate]
     runs-on: ${{ needs.ci-ok-gate.outputs.runner || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4

@@ -43,7 +43,6 @@ ci_only = {
     ("fixtures", "Pack fixtures with their sparse extents"),
     ("test", "Unpack sparse fixtures"),
     ("test-arm64", "Unpack sparse fixtures"),
-    ("suite-in-vm", "Unpack sparse fixtures"),
 }
 verdict = "scripts/test-verdict.sh unit oracle kernel lwext4 suite cli"
 
