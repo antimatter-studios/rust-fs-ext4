@@ -3415,6 +3415,9 @@ fn anomaly_to_capi(a: &crate::fsck::Anomaly) -> (&'static str, u32, String) {
         &Anomaly::ExtentBlockChecksumMisplaced { ino, block } => {
             ("extent_block_checksum", ino, format!("block={block}"))
         }
+        &Anomaly::BlocksCountWrong { ino, stored, held } => {
+            ("blocks_count", ino, format!("stored={stored} held={held}"))
+        }
     }
 }
 
