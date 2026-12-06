@@ -131,14 +131,18 @@ env:
   CI_GATE_NON_GATING: fixtures wasm cli guest-smoke fixtures-gate wasm-gate cli-gate guest-smoke-gate ci-ok-gate
 
 jobs:
-  # Is this change documentation-only? rust-fs-core's
-  # scripts/code-changed.sh reads the change's paths and says false only when
-  # every one is documentation. The change is the pull request's diff, the
-  # merge queue group's (its base_sha to its head_sha: what the queue is about
-  # to land), or a push to main's (before to after); a tag or a push it cannot
-  # diff runs everything. The jobs that boot the VM or read its fixtures
-  # (test, test-arm64, guest-smoke) run only when the answer is true, and
-  # ci-ok accepts their skip when, and only when, it is false.
+  # Is this change documentation-only, and did the merge queue already run
+  # it? rust-fs-core's scripts/code-changed.sh reads the change's paths and
+  # says false only when every one is documentation. The change is the pull
+  # request's diff, the merge queue group's (its base_sha to its head_sha:
+  # what the queue is about to land), or a push to main's (before to after);
+  # a tag or a push it cannot diff runs everything. A push to main whose
+  # commit the queue already passed also answers false (scripts/ci-code.sh):
+  # GitHub fast-forwards main to the commit it tested, so the push would run
+  # the same pipeline on the same bytes again. The jobs that boot the VM or
+  # read its fixtures (test, test-arm64, guest-smoke) run only when the
+  # answer is true, and ci-ok accepts their skip when, and only when, it is
+  # false.
   changes-gate:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: antimatter-vps-gate
@@ -174,6 +178,11 @@ jobs:
         run: chore test:prove
       - name: Grade the profile planner and verdict
         run: bash scripts/test-ci-plan.sh
+      - name: Grade the queue skip
+        # Here because the shell tier runs only in the full profile, after
+        # every tier. This guard needs no fixture, no sibling and no network:
+        # it answers from a stub proof, so it is graded on every event.
+        run: bash tests/scripts/test-ci-code.sh
       - name: Plan the profile
         id: plan
         env:
@@ -216,6 +225,17 @@ jobs:
           else
             code=true
           fi
+          echo "code=$code ($EVENT${range:+ $range})"
+          # THE QUEUE ALREADY PASSED THIS TREE. With a merge queue, GitHub
+          # fast-forwards main to the exact merge_group commit it tested, so
+          # the push that follows is usually a tree the full pipeline has just
+          # run. scripts/ci-code.sh asks rust-fs-core's
+          # scripts/merge-queue-passed.sh whether that is so: true only for a
+          # successful merge_group run on this commit, false on every doubt, so
+          # the pipeline is never skipped without proof. A pull request, a merge
+          # group, a tag and a dispatch keep their plan, and a pinned
+          # rust-fs-core without that script changes nothing.
+          code="$(CODE="$code" bash scripts/ci-code.sh)"
           echo "code=$code ($EVENT${range:+ $range})"
           echo "code=$code" >> "$GITHUB_OUTPUT"
 
@@ -870,8 +890,10 @@ jobs:
       - name: Every job ran and succeeded
         env:
           NEEDS: ${{ toJSON(needs) }}
-          # The plan is full for every event; false means documentation-only.
-          # scripts/ci-ok.sh accepts only fixture/VM skips in that case.
+          # The plan is full for every event; false means documentation-only,
+          # or a push to main whose commit the merge queue already passed
+          # (scripts/ci-code.sh). scripts/ci-ok.sh accepts only fixture/VM
+          # skips in that case.
           PROFILE: ${{ needs.changes.outputs.profile }}
           CODE: ${{ needs.changes.outputs.code }}
         run: |

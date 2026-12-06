@@ -987,8 +987,10 @@ fn assert_unconditional(job: &Yaml, name: &str, workflow: &str) {
 /// As `assert_unconditional`, but the job may carry the one condition
 /// rust-fs-core's ci-gate accepts: `if: needs.changes.outputs.code ==
 /// 'true'`, needing `changes`. It is skipped, with the jobs after it, for a
-/// change to documentation alone, and ci-ok accepts that skip only then.
-/// Any other condition, and `continue-on-error`, is still refused.
+/// change to documentation alone, and for a push to main whose commit the
+/// merge queue already passed (scripts/ci-code.sh), and ci-ok accepts that
+/// skip only then. Any other condition, and `continue-on-error`, is still
+/// refused.
 fn assert_unconditional_or_skipped_for_documentation(job: &Yaml, name: &str, workflow: &str) {
     let keys = keys_of(job);
     assert!(

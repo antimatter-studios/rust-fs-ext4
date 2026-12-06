@@ -5,7 +5,9 @@
 # Fails on a missing or invalid plan, on a needed job that is absent, and on
 # any job that failed, was cancelled, or was skipped where the plan did not
 # skip it. A skip is accepted only for a full-only job under the quick
-# profile, or for a VM job when the change is documentation alone.
+# profile, or for a fixture/VM job when the change is documentation alone or
+# a push to main whose commit the merge queue already passed (the changes
+# job's code=false, scripts/ci-code.sh).
 set -uo pipefail
 
 all="changes unit fixtures test test-arm64 guest-smoke wasm semver msrv cli provenance"

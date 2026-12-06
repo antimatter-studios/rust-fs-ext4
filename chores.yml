@@ -934,9 +934,10 @@ tasks:
 
   test:scripts:
     desc: The shell tests (tests/scripts/*.sh), every one by glob
-    # BUDGET: all script tests, including the whole-image-read guard and the
-    # copy-sparse test, measured 55 lines and 3131 bytes in PR #664's CI run
-    # 45678627358 with every test passing; the row allows about 14% over that.
+    # BUDGET: all script tests, including the whole-image-read guard, the
+    # copy-sparse test and the queue-skip guard (tests/scripts/test-ci-code.sh),
+    # measured 84 lines and 4466 bytes in PR #738's CI run 47704115507 with
+    # every test passing; the row allows about 14% over that.
     # The v0.11.0 pin verdict is one byte longer than v0.9.1.
     # By glob, so a test added later needs no edit here -- a guard that
     # has to be registered somewhere else is a guard that gets silently
@@ -944,7 +945,7 @@ tasks:
     cmds:
       - |
         set -eu
-        bash ../rust-fs-core/scripts/tier.sh test:scripts scripts 63 3570 -- bash -c '
+        bash ../rust-fs-core/scripts/tier.sh test:scripts scripts 96 5091 -- bash -c '
           set -eu
           for t in tests/scripts/*.sh; do
             echo "== $t"
