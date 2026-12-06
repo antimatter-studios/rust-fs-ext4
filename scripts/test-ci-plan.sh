@@ -98,6 +98,13 @@ for job in wasm cli; do
   expect fail "documentation-only full run with $job skipped" full false full false "$job" skipped
 done
 
+# a push to main whose commit the merge queue already passed: the changes
+# job answers false, and ci-ok accepts exactly the fixture/VM jobs' skip
+expect pass "a main push the merge queue passed" full false full false
+for job in "${VM_ONLY[@]}"; do
+  expect pass "the queue passed this push: $job skipped" full false full false "$job" skipped
+done
+
 # a full run never accepts a skipped quick-tier job
 for job in "${QUICK[@]}"; do
   expect fail "full run with $job skipped" full true full true "$job" skipped

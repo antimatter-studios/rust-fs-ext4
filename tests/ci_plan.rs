@@ -4,7 +4,10 @@
 //! and every other event uses the full profile, regardless of PR title.
 //! `scripts/ci-ok.sh` is the `ci-ok` verdict: it accepts a skipped job
 //! only where that plan skipped it, and refuses a missing or invalid
-//! plan, a missing job, and any failure or cancellation.
+//! plan, a missing job, and any failure or cancellation. A push to main
+//! whose commit the merge queue already passed is one of those skips: the
+//! changes job answers false (scripts/ci-code.sh), and the fixture and VM
+//! jobs skip, which the verdict accepts. Every other event keeps its plan.
 //!
 //! A test here spawns no shell (tests/test_contract.rs), so the rows are
 //! executed by `scripts/test-ci-plan.sh`, which the `changes` job runs on
@@ -149,6 +152,14 @@ fn a_full_run_that_skips_a_full_only_job_fails() {
     assert_guard_grades(&[
         "for job in \"${FULL_ONLY[@]}\"; do\n  expect fail \"full run with $job skipped\" full true full true \"$job\" skipped",
         "for job in wasm cli; do\n  expect fail \"documentation-only full run with $job skipped\" full false full false \"$job\" skipped",
+    ]);
+}
+
+#[test]
+fn a_main_push_the_merge_queue_passed_skips_only_the_vm_jobs() {
+    assert_guard_grades(&[
+        "expect pass \"a main push the merge queue passed\" full false full false",
+        "for job in \"${VM_ONLY[@]}\"; do\n  expect pass \"the queue passed this push: $job skipped\" full false full false \"$job\" skipped",
     ]);
 }
 
