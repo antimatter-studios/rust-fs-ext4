@@ -48,6 +48,10 @@ ci_only = {
     ("test", "Unpack sparse fixtures"),
     ("test-arm64", "Unpack sparse fixtures"),
 }
+# The memory probe (btrfs#855) is not a check: it samples the job's own
+# cgroup before and after the checks, so it has nothing prove could compare
+# it with, and a developer's host has no job cgroup to sample at all.
+memory = {"Sample the memory the job holds", "Memory the job held"}
 verdict = "scripts/test-verdict.sh unit oracle kernel lwext4 suite cli"
 
 
@@ -125,7 +129,7 @@ def coverage(jobs, tasks):
         checked = 0
         for step in steps:
             run = step.get("run", "").strip()
-            if not run or run in setup or (name, step.get("id", step.get("name"))) in ci_only:
+            if not run or run in setup or step.get("name") in memory or (name, step.get("id", step.get("name"))) in ci_only:
                 continue
             checked += 1
             call = chore.fullmatch(run)
