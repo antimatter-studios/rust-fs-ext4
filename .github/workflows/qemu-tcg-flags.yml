@@ -18,9 +18,6 @@ permissions:
   actions: read
   packages: read
 
-env:
-  CHORE_VERSION: '0.11.0'
-
 jobs:
   # One pick per host architecture: the output is named by the matrix value.
   flags-gate:

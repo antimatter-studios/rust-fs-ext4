@@ -32,9 +32,6 @@ concurrency:
   group: qemu-pilot-${{ github.event.pull_request.number || github.ref }}-${{ github.sha }}
   cancel-in-progress: true
 
-env:
-  CHORE_VERSION: '0.11.0'
-
 jobs:
   # The gate picks each trial's runner, so a trial records where it ran and
   # compares no placements.

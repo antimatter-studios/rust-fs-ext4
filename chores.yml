@@ -1,4 +1,9 @@
 version: "3"
+# A FLOOR, NOT A PIN. The step that installs chore gets the newest release of
+# it, from rust-fs-core's install-chore action, and checks it against that
+# release's checksums; this is the oldest version the tasks below work with,
+# refused rather than run when older. Raise it when a task starts using
+# something newer, and never write the installer's version here.
 chore_min_version: 0.6.0
 
 # THE CONTRACT THIS FILE EXISTS TO OWN.

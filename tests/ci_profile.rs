@@ -4216,63 +4216,103 @@ fn curl_commands(text: &str) -> Vec<String> {
     commands
 }
 
-/// Whether a `curl` command survives one transient server error: it retries
-/// at least three times, and on any error, not only on a refused connection.
-fn retries_a_transient_error(command: &str) -> bool {
-    let words: Vec<&str> = command.split_whitespace().collect();
-    let retries = words
-        .windows(2)
-        .find(|pair| pair[0] == "--retry")
-        .and_then(|pair| pair[1].parse::<u32>().ok())
-        .unwrap_or(0);
-    retries >= 3 && words.contains(&"--retry-all-errors")
-}
-
-/// The chore download retries a transient HTTP 5xx from the release CDN.
+/// Every workflow and composite action installs chore through core's one
+/// action.
 ///
-/// GitHub's release download answers an occasional HTTP 500, and a `curl`
-/// with no retry turns that one answer into a red job before any of the
-/// change under test has run. The checksum check that follows the download
-/// still guards what was fetched, so retrying is safe. This covers the
-/// installer script and any workflow that downloads a chore release itself.
+/// The installer used to be a copy of a script in every repository, in four
+/// variants, each pinning a version of its own: this one spelled the
+/// release's file names, the `uname` mapping and the checksum by hand, and
+/// this repository also carried a `CHORE_VERSION` in six workflows. The
+/// naming belongs to whoever publishes the release, so it is one action now
+/// (rust-fs-core#156), and it resolves the newest release with
+/// `releases/latest`, keeping the checksum check.
+///
+/// So nothing may run a local installer again, and nothing may install
+/// chore from another ref: `latest` is the moving tag, and chores.yml's
+/// `chore_min_version` is the floor the installed version must clear.
 #[test]
-fn the_chore_download_retries_a_transient_server_error() {
+fn every_workflow_that_installs_chore_uses_cores_action() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut sources = Vec::new();
-    let installer = root.join("scripts/ci-install-chore.sh");
-    if installer.exists() {
-        sources.push(installer);
-    }
     for entry in std::fs::read_dir(root.join(".github/workflows")).expect("read .github/workflows")
     {
         sources.push(entry.expect("a workflow").path());
     }
-    let mut downloads = 0;
-    let mut bare = Vec::new();
+    for entry in std::fs::read_dir(root.join(".github/actions")).expect("read .github/actions") {
+        sources.push(entry.expect("an action").path().join("action.yml"));
+    }
+    let mut installers = 0;
+    let mut local = Vec::new();
+    let mut mismatched = Vec::new();
     for path in &sources {
-        let text = std::fs::read_to_string(path).expect("read a chore download source");
-        let is_installer = path.ends_with("scripts/ci-install-chore.sh");
-        for command in curl_commands(&text) {
-            if !is_installer && !command.contains("chore/releases/download") {
+        let text = std::fs::read_to_string(path).expect("read a workflow or action");
+        for line in text.lines() {
+            let line = line.trim_start();
+            if line.starts_with('#') {
                 continue;
             }
-            downloads += 1;
-            if !retries_a_transient_error(&command) {
-                bare.push(format!("{}: {command}", path.display()));
+            if line.contains("scripts/ci-install-chore.sh") {
+                local.push(format!("{}: {line}", path.display()));
+            }
+            if line.starts_with("uses: ") && line.contains("/install-chore@") {
+                installers += 1;
+                if !line.ends_with("/install-chore@latest") {
+                    mismatched.push(format!("{}: {line}", path.display()));
+                }
             }
         }
     }
     assert!(
-        downloads > 0,
-        "found no chore download to check; the guard is looking in the wrong place"
+        installers >= 12,
+        "expected every job that installs chore to use the action; found {installers} steps that do"
     );
     assert!(
-        bare.is_empty(),
-        "these chore downloads fail the job on one transient HTTP 5xx; \
-         add `--retry 5 --retry-all-errors --retry-delay 2`: {bare:#?}"
+        local.is_empty(),
+        "these workflows run a local installer; the one copy is rust-fs-core's action: {local:?}"
+    );
+    assert!(
+        mismatched.is_empty(),
+        "these steps install chore from something other than the action's `latest` tag: {mismatched:?}"
     );
 }
 
+/// No workflow downloads a chore release itself.
+///
+/// GitHub's release download answers an occasional HTTP 500, and a `curl`
+/// with no retry turns that one answer into a red job before anything under
+/// test has run. The download that retried for it was
+/// `scripts/ci-install-chore.sh` (#256); that script is rust-fs-core's
+/// action now, where the retry and the checksum check live, and the action
+/// is the one copy that knows the release's file names. A workflow or a
+/// composite action here that grew its own copy would be a second naming of
+/// them.
+#[test]
+fn no_workflow_downloads_a_chore_release_itself() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut sources: Vec<std::path::PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(root.join(".github/workflows")).expect("read .github/workflows")
+    {
+        sources.push(entry.expect("a workflow").path());
+    }
+    let actions = root.join(".github/actions");
+    for entry in std::fs::read_dir(&actions).expect("read .github/actions") {
+        sources.push(entry.expect("an action").path().join("action.yml"));
+    }
+    let mut local = Vec::new();
+    for path in &sources {
+        let text = std::fs::read_to_string(path).expect("read a workflow or action");
+        for command in curl_commands(&text) {
+            if command.contains("chore/releases/download") {
+                local.push(format!("{}: {command}", path.display()));
+            }
+        }
+    }
+    assert!(
+        local.is_empty(),
+        "these workflows download a chore release themselves; the one copy is \
+         antimatter-studios/rust-fs-core/.github/actions/install-chore@latest: {local:#?}"
+    );
+}
 #[test]
 fn optimized_test_profile_disables_lto() {
     let manifest = include_str!("../Cargo.toml");

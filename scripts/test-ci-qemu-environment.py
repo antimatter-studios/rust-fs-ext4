@@ -130,31 +130,46 @@ for current, directories, files in os.walk(directory):
                          f"type=bind,src={images.resolve()},dst=/evidence")
         self.assertEqual(outside.stat().st_mode & 0o777, 0o755)
 
-    def test_preparation_bootstrap_works_without_local_bin_on_path(self):
+    def test_preparation_bootstrap_calls_chore_from_path(self):
+        # The installer is rust-fs-core's action now: it resolves the
+        # newest chore release, verifies its checksum and puts the binary
+        # on PATH (GITHUB_PATH), so the two bootstrap programs call
+        # `chore` by name instead of an explicit "$HOME/.local/bin/chore".
         workflow = (ROOT / ".github/workflows/qemu-prepare.yml").read_text()
-        programs = [textwrap.dedent(match[2]) for match in re.finditer(
-            r"(?m)^([ ]+)run: \|\n((?:\1  [^\n]*\n|[ \t]*\n)+)", workflow)
-            if "bash scripts/ci-install-chore.sh" in match[2]]
+        self.assertIn("actions/install-chore@latest", workflow)
+        self.assertNotIn("scripts/ci-install-chore.sh", workflow)
+        self.assertNotIn('"$HOME/.local/bin/chore"', workflow)
+        programs = []
+        for match in re.finditer(
+                r"(?m)^([ ]+)- name: (?:Fetch pinned provisioning inputs|"
+                r"Publish native ARM64 environment before ARM64 preparation)\n"
+                r"(.*?)(?=^\1- name: |\Z)", workflow, re.S):
+            body = match[2]
+            block = re.search(r"(?m)^([ ]+)run: \|\n((?:\1  [^\n]*\n|[ \t]*\n)+)", body)
+            if block:
+                programs.append(textwrap.dedent(block[2]))
+            else:
+                inline = re.search(r"(?m)^[ ]+run: (.*)$", body)
+                self.assertIsNotNone(inline, body)
+                programs.append(inline[1] + "\n")
         self.assertEqual(len(programs), 2)
         for index, program in enumerate(programs):
             with self.subTest(bootstrap=index):
                 home = self.root / f"home-{index}"
-                binary = home / ".local/bin/chore"
+                binary = home / "bin" / "chore"
                 binary.parent.mkdir(parents=True)
                 binary.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CHORE_TRACE"\n')
                 binary.chmod(0o755)
-                installer = self.repo / "scripts/ci-install-chore.sh"
-                installer.write_text('#!/bin/sh\nprintf "%s\\n" "$HOME/.local/bin" >> "$GITHUB_PATH"\n')
                 (self.repo / "scripts/ci-qemu-environment.sh").write_text("#!/bin/sh\nexit 0\n")
                 trace = self.root / f"chore-{index}.log"
-                path_file = self.root / f"github-path-{index}"
                 result = subprocess.run(["/bin/bash", "-e", "-c", program], cwd=self.repo,
-                                        env=dict(os.environ, HOME=str(home), PATH=os.defpath,
-                                                 GITHUB_PATH=str(path_file), CHORE_TRACE=str(trace)),
+                                        env=dict(os.environ, HOME=str(home),
+                                                 PATH=str(binary.parent) + os.pathsep + os.defpath,
+                                                 GITHUB_PATH=str(self.root / f"github-path-{index}"),
+                                                 CHORE_TRACE=str(trace)),
                                         capture_output=True, text=True, check=False, timeout=5)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(trace.read_text(), "siblings\n")
-                self.assertEqual(path_file.read_text(), str(binary.parent) + "\n")
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
