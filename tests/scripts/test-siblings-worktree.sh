@@ -55,8 +55,18 @@ case "$script" in
 esac
 
 # --- A scratch upstream: v1 is tagged, main is one commit past it. ---------
+#
+# It carries core's `scripts/siblings.sh`, which is the task's body: the
+# task runs it from the checkout it has just made, so every sibling here
+# has the one core has, committed, and no checkout is dirty.
+core="${FS_CORE_ROOT:-$REPO/../rust-fs-core}"
+[ -f "$core/scripts/siblings.sh" ] ||
+    { fail "../rust-fs-core/scripts/siblings.sh is missing (chore siblings)"; exit 1; }
 git init -q "$origin"
-git -C "$origin" commit -q --allow-empty -m one
+mkdir -p "$origin/scripts"
+cp "$core/scripts/siblings.sh" "$origin/scripts/siblings.sh"
+git -C "$origin" add scripts/siblings.sh
+git -C "$origin" commit -q -m one
 git -C "$origin" tag v1
 git -C "$origin" commit -q --allow-empty -m two
 git -C "$origin" remote add origin "$origin"

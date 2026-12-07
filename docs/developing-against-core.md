@@ -13,9 +13,11 @@ drivers from this family gets the one core each of them was tested with.
 `tests/ci_profile.rs` holds `Cargo.toml`, both lock files and
 `FS_CORE_REF` in `chores.yml` to the same version.
 
-The sibling checkout that `chore siblings` keeps at `../rust-fs-core` is
-still needed, for core's scripts (`tier.sh`, `test-floor.sh`,
-`ci-gate.sh` and the rest), but cargo does not read it.
+The sibling checkout that `chore siblings` keeps is still needed, for
+core's scripts (`tier.sh`, `test-floor.sh`, `ci-gate.sh` and the rest),
+but cargo does not read it. It is `../rust-fs-core` in the main checkout,
+and `.siblings/rust-fs-core` in a worktree: each worktree checks out its
+own, so a worker on another branch cannot move it.
 
 ## Working on both at once
 
@@ -27,12 +29,13 @@ committed:
 ```toml
 # .cargo/config.toml -- local only
 [patch.crates-io]
-rust-fs-core = { path = "../rust-fs-core" }
+rust-fs-core = { path = "../rust-fs-core" }     # the main checkout
+# rust-fs-core = { path = ".siblings/rust-fs-core" }   # a worktree
 ```
 
 A relative path in a cargo config file is read from the directory that
-holds `.cargo/`, so this names the sibling on the host and `/rust-fs-core`
-in the guest, where `chore test:vm` stages the sibling's committed `HEAD`.
+holds `.cargo/`, so this names the sibling on the host and the guest
+finds the one `chore test:vm` staged at `/rust-fs-core`.
 
 If the unreleased core has a new version number, change the requirement
 in both manifests to it as well; the patch satisfies it until the release

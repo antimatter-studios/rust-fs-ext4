@@ -11,6 +11,11 @@ Cargo.lock.bak
 .idea/
 *.swp
 
+# The sibling checkouts `chore siblings` makes in a worktree. A checkout
+# per worktree, so a worker on another branch cannot move this one's; the
+# main checkout keeps ../rust-fs-core and ../fs-linux-test-harness.
+.siblings/
+
 # Test artifacts
 tmp/
 test-disks/*.img
