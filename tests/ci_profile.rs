@@ -1441,6 +1441,17 @@ fn every_workflow_job_takes_its_runner_from_its_own_gate_job() {
         for (key, body) in jobs.iter() {
             let name = key.as_str().expect("a job ID is a string");
             if let Some(uses) = field(body, "uses").and_then(Yaml::as_str) {
+                // release.yml's gate calls THIS repository's ci.yml, whose
+                // every job takes its runner from its own gate job: the
+                // rule this checks holds inside the called workflow, so the
+                // call needs no pinned core commit of its own.
+                if uses == "./.github/workflows/ci.yml" {
+                    assert_eq!(
+                        file, "release.yml",
+                        "{file} jobs.{name} calls this repository's ci.yml; only the release gate does"
+                    );
+                    continue;
+                }
                 assert!(
                     uses.starts_with("antimatter-studios/rust-fs-core/.github/workflows/")
                         && uses.ends_with(&format!("@{GATED_CORE_WORKFLOWS}")),
@@ -1813,58 +1824,111 @@ fn the_pr_gate_builds_fixtures_once_in_the_harness_vm_and_tests_both_architectur
     );
 }
 
-/// THE SHIPPING GATE runs the same chore tasks as the pull-request gate,
-/// in one job: `ubuntu-latest` is x86_64 with KVM, so it builds the
-/// fixtures itself through the harness VM -- `ci-setup-linux.sh`, then
-/// `chore fixtures` -- and then runs `chore test`, unconditionally.
+/// THE RELEASE RE-TESTS BY CALLING THE BRANCH GATE.
 ///
-/// None of the scripts the harness replaced may come back: the native
-/// sudo generator, the in-repo VM builder and e2fsck runner, and the
-/// in-repo VM wrapper are deleted, and a step naming one fails on a tag,
-/// after the version is committed to. And nothing ships -- neither the
-/// packaged binary nor the crates.io upload -- unless `test` passed.
+/// What stood in `release.yml` was a copy of the gate: the package install,
+/// the harness guest setup, the virtiofsd action, the box cache, `chore
+/// tools`, `chore fixtures`, `chore lint` and `chore test`, beside a
+/// Swatinem cache the rest of CI does not use. Two copies of one gate
+/// drift, and this was the copy nobody ran on an ordinary change -- a tag is
+/// the first time it runs, which is the worst time to find out it differs.
+///
+/// On a tag the tree has already passed `ci.yml` on main, so `gate` calls
+/// it at the tag's commit and the re-test is the one definition. The tag
+/// check stays, as its own small job, because a tag that disagrees with the
+/// manifest would publish a version nobody asked for. Nothing ships -- the
+/// crates.io upload, the command-line tarballs -- unless the gate passed.
+///
+/// A TAG STARTS `ci.yml` ONCE, and that run is the call: `ci.yml` carries
+/// `workflow_call:` and no `push: tags:`, so no second run of the same
+/// jobs starts on the same commit, under a run nothing reads.
+///
+/// None of the scripts the harness replaced may come back: the native sudo
+/// generator, the in-repo VM builder and e2fsck runner, and the in-repo VM
+/// wrapper are deleted, and a step naming one fails on a tag, after the
+/// version is committed to.
 #[test]
-fn the_release_gate_builds_fixtures_in_the_harness_vm_and_runs_chore_test() {
+fn the_release_gate_is_the_ci_workflow_itself() {
     let path = workflow_path("release.yml");
     let text = read_or_panic(&path);
     let document = load_document(&text, &path);
-    let test = job(&document, "test", &path);
-    assert_unconditional(test, "test", "release.yml");
-    let steps = steps_of(test, "test");
-
-    let setup = steps
-        .iter()
-        .position(|step| run_of(step).contains("ci-setup-linux.sh"))
-        .unwrap_or_else(|| {
-            panic!("release jobs.test must set the VM host up with the harness's ci-setup-linux.sh")
-        });
-    let build = steps
-        .iter()
-        .position(|step| {
-            chore_invocations(run_of(step))
-                .iter()
-                .any(|t| t == "fixtures")
-        })
-        .unwrap_or_else(|| panic!("release jobs.test must run `chore fixtures`"));
-    assert!(
-        setup < build,
-        "release jobs.test must set up the VM host before `chore fixtures` needs it"
+    let gate = job(&document, "gate", &path);
+    let uses = field(gate, "uses")
+        .and_then(Yaml::as_str)
+        .unwrap_or_else(|| panic!("release jobs.gate must call ci.yml with `uses:`"));
+    assert_eq!(
+        uses, "./.github/workflows/ci.yml",
+        "release jobs.gate must call this repository's ci.yml, not a copy of its steps"
     );
     assert!(
-        runs_chore(steps, "test"),
-        "release jobs.test must run `chore test`"
+        field(gate, "steps").is_none(),
+        "release jobs.gate carries steps of its own: the re-test is the gate itself"
+    );
+    // The cheap release-specific check first: a tag that disagrees with the
+    // manifest stops before the re-test, not after it.
+    assert!(
+        needs_of(gate).iter().any(|n| n == "verify-tag"),
+        "release jobs.gate must need jobs.verify-tag: a tag that disagrees with the manifest \
+         stops before the re-test"
     );
 
+    // A job can only call a workflow that declares itself callable.
+    let ci = workflow_path("ci.yml");
+    let ci_text = read_or_panic(&ci);
+    let ci_document = load_document(&ci_text, &ci);
+    let on =
+        field(&ci_document, "on").unwrap_or_else(|| panic!("{} has no `on:` block", ci.display()));
+    assert!(
+        field(on, "workflow_call").is_some(),
+        "ci.yml must declare `workflow_call:`, or release.yml's call cannot resolve"
+    );
+
+    // AND A TAG STARTS IT ONCE. A `push: tags:` trigger here would run the
+    // same jobs a second time, on the same commit, beside the release's call.
+    assert!(
+        field(on, "push")
+            .and_then(|push| field(push, "tags"))
+            .is_none(),
+        "ci.yml triggers on tags itself, so a tag runs the whole gate twice: \
+         release.yml's call is the tag's run of this workflow"
+    );
+
+    // THE TAG CHECK STAYS, and it is a step rather than prose.
+    let verify = job(&document, "verify-tag", &path);
+    assert!(
+        steps_of(verify, "verify-tag")
+            .iter()
+            .any(|step| run_of(step).contains("does not match Cargo.toml version")),
+        "release jobs.verify-tag no longer compares the tag with the manifest"
+    );
+
+    // NOTHING ELSE RE-TESTS, and nothing else boots a guest or installs
+    // chore: a step outside `gate` is the copy coming back.
     let jobs = field(&document, "jobs")
         .and_then(Yaml::as_mapping)
         .unwrap_or_else(|| panic!("{} has no jobs", path.display()));
     for (name, body) in jobs.iter() {
+        let name = name.as_str().unwrap_or("?");
         for step in field(body, "steps")
             .and_then(Yaml::as_sequence)
             .into_iter()
             .flatten()
         {
             let run = run_of(step);
+            if name != "gate" {
+                assert!(
+                    !chore_invocations(run)
+                        .iter()
+                        .any(|t| t == "test" || t == "fixtures"),
+                    "release.yml jobs.{name} runs `chore test` or `chore fixtures`: the re-test \
+                     is jobs.gate's call to ci.yml: {run:?}"
+                );
+                assert!(
+                    !run.contains("ci-setup-linux.sh"),
+                    "release.yml jobs.{name} sets the harness guest up itself, which only the \
+                     called gate does now: {run:?}"
+                );
+            }
             for deleted in [
                 "build-ext4-feature-images",
                 "_vm-builder",
@@ -1873,19 +1937,40 @@ fn the_release_gate_builds_fixtures_in_the_harness_vm_and_runs_chore_test() {
             ] {
                 assert!(
                     !run.contains(deleted),
-                    "release.yml jobs.{} runs `{deleted}`, which is deleted: {run:?}",
-                    name.as_str().unwrap_or("?")
+                    "release.yml jobs.{name} runs `{deleted}`, which is deleted: {run:?}"
                 );
             }
         }
     }
+    // The chore install went with the copy: the called gate installs it for
+    // the run, with the env ci.yml declares.
+    assert!(
+        !text.contains("ci-install-chore.sh"),
+        "release.yml installs chore of its own again: `gate` calls ci.yml, which installs it"
+    );
+    // And so did the guest's resource profile: it sized the harness guest
+    // this workflow booted for the test job, and no job here boots one now.
+    let mut envs = vec![field(&document, "env")];
+    for (_, body) in jobs.iter() {
+        envs.push(field(body, "env"));
+    }
+    for env in envs.into_iter().flatten() {
+        assert!(
+            field(env, "FLTH_RESOURCE_PROFILE").is_none(),
+            "release.yml sets the harness guest's resource profile, which only the called \
+             gate declares now, in ci.yml's env"
+        );
+    }
 
-    for shipping in ["cli", "publish"] {
+    // Every job that waits on the re-test waits on it under its new name --
+    // the crates.io upload, the runner gate it picks from, and the call to
+    // core's release-cli workflow that packages the command-line tarballs.
+    for shipping in ["publish", "publish-gate", "cli"] {
         assert!(
             needs_of(job(&document, shipping, &path))
                 .iter()
-                .any(|n| n == "test"),
-            "release jobs.{shipping} must need jobs.test: nothing ships untested"
+                .any(|n| n == "gate"),
+            "release jobs.{shipping} must need jobs.gate: nothing ships untested"
         );
     }
 }
@@ -1971,7 +2056,7 @@ fn the_release_tarball_is_packaged_by_core_release_cli_workflow_at_a_pinned_sha(
         );
     }
     let needs = needs_of(cli);
-    for needed in ["test", "publish"] {
+    for needed in ["gate", "publish"] {
         assert!(
             needs.iter().any(|n| n == needed),
             "release jobs.cli must need jobs.{needed}: nothing ships untested or unpublished"

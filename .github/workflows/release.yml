@@ -22,81 +22,55 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CHORE_VERSION: "0.11.0"
-  FLTH_RESOURCE_PROFILE: low
+  # No FLTH_RESOURCE_PROFILE. It sized the harness guest this workflow
+  # booted for the test job; no job here boots one now, and the called gate
+  # brings the env ci.yml declares.
 
 jobs:
-  test-gate:
+  verify-tag-gate:
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
       runner: ${{ steps.pick.outputs.runner }}
     steps:
       - id: pick
-        run: runner-gate pick linux-x64-kvm
+        run: runner-gate pick linux-x64
 
-  test:
-    name: test
-    needs: test-gate
-    runs-on: ${{ needs.test-gate.outputs.runner }}
+  # Cheap and release-specific: a tag that disagrees with Cargo.toml would
+  # publish a version nobody asked for, and a version number taken by
+  # mistake cannot be reclaimed.
+  verify-tag:
+    needs: verify-tag-gate
+    name: verify tag matches Cargo.toml
+    runs-on: ${{ needs.verify-tag-gate.outputs.runner }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-      - name: C toolchain for the gated runner
+      - name: Compare the tag against the manifest
         run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            bash scripts/ci-ensure-packages.sh --via sudo build-essential
-          fi
-
-      - name: verify tag matches Cargo.toml version
-        run: |
+          set -euo pipefail
           tag="${GITHUB_REF_NAME#v}"
           crate_ver=$(grep -m1 '^version' Cargo.toml | sed -E 's/version *= *"(.*)"/\1/')
           if [ "$tag" != "$crate_ver" ]; then
             echo "tag $tag does not match Cargo.toml version $crate_ver" >&2
             exit 1
           fi
+          echo "tag and Cargo.toml agree on $crate_ver"
 
-      # The same gate as a pull request's CI, through the same chore
-      # tasks: the siblings at their pinned refs (rust-fs-core for its
-      # scripts), the oracle tools, the kernel-made fixtures in
-      # the fs-linux-test-harness VM (the gate picks an x86_64 runner with KVM),
-      # lint, and the whole suite -- which includes the e2fsck checks of
-      # the mkfs.ext4 tool (tests/mkfs_bin_fsck_oracle.rs) that used to
-      # be a job of their own here.
-      - name: install chore
-        run: scripts/ci-install-chore.sh
-      - name: chore siblings
-        run: chore siblings
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable, 2026-09-27
-        with:
-          toolchain: 1.95.0
-          components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      # The VM host first: `chore tools` fails a Linux host without
-      # Vagrant, QEMU and /dev/kvm, and this is the step that installs
-      # them (tests/scripts/test-vm-host-before-tools.sh).
-      - name: Upstream virtiofsd 1.14.0
-        # Ubuntu 24.04 packages virtiofsd 1.10.0, which never answers a
-        # non-UTF-8 xattr name (fs-linux-test-harness #274). The tag must
-        # match LINUX_HARNESS_REF in chores.yml.
-        uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@latest
-      - name: KVM, QEMU and Vagrant
-        id: vm-host
-        run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
-      - name: Restore the Vagrant box
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ~/.vagrant.d/boxes
-          key: ${{ steps.vm-host.outputs.box-cache-key }}
-      - name: chore tools
-        run: chore tools
-      - name: chore fixtures
-        run: chore fixtures
-      - name: chore lint
-        run: chore lint
-      - name: chore test
-        run: chore test
+  # THE WHOLE BRANCH GATE, UNMODIFIED. The tag's tree has already passed
+  # that workflow on main, so the release re-test is the one definition
+  # rather than a copy of the test steps -- which is what this job was: a
+  # second copy of the install, the fixtures, the harness VM, `chore tools`,
+  # `chore lint` and `chore test`, beside a Swatinem cache CI does not use.
+  # A release gate weaker than the branch gate is worse than none, because
+  # it still reports green.
+  gate:
+    name: branch gate
+    # After the tag check, so a tag that disagrees with the manifest stops
+    # before the expensive re-test rather than after it.
+    needs: verify-tag
+    uses: ./.github/workflows/ci.yml
 
   # THE RELEASE TARBALL is rust-fs-core's release-cli workflow, called here
   # (#481). It builds the multi-call binary natively on darwin-arm64 and
@@ -121,7 +95,7 @@ jobs:
   # antimatter-studios/rust-fs-ext4 --signer-workflow
   # antimatter-studios/rust-fs-core/.github/workflows/release-cli.yml`.
   cli:
-    needs: [test, publish]
+    needs: [gate, publish]
     permissions:
       contents: write
       id-token: write
@@ -132,7 +106,7 @@ jobs:
       toolchain: 1.95.0
 
   publish-gate:
-    needs: [test]
+    needs: gate
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -143,7 +117,7 @@ jobs:
 
   publish:
     name: publish to crates.io
-    needs: [test, publish-gate]
+    needs: [gate, publish-gate]
     runs-on: ${{ needs.publish-gate.outputs.runner }}
     environment: release
     permissions:
