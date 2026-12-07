@@ -4256,7 +4256,18 @@ fn every_workflow_that_installs_chore_uses_cores_action() {
             }
             if line.starts_with("uses: ") && line.contains("/install-chore@") {
                 installers += 1;
-                if !line.ends_with("/install-chore@latest") {
+                // `latest` for a job that only reads, and a 40-hex commit for a
+                // job holding a write token, which may not run a movable ref
+                // (tests/scripts/test-write-jobs-pinned.sh). The pin says which
+                // tag it stands for, as every other pinned action here does.
+                let follows_latest = line.ends_with("/install-chore@latest");
+                let pinned_to_latest = line.ends_with("# latest")
+                    && line.split("/install-chore@").nth(1).is_some_and(|rest| {
+                        rest.split_whitespace().next().is_some_and(|sha| {
+                            sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit())
+                        })
+                    });
+                if !follows_latest && !pinned_to_latest {
                     mismatched.push(format!("{}: {line}", path.display()));
                 }
             }

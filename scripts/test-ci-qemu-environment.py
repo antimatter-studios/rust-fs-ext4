@@ -136,7 +136,12 @@ for current, directories, files in os.walk(directory):
         # on PATH (GITHUB_PATH), so the two bootstrap programs call
         # `chore` by name instead of an explicit "$HOME/.local/bin/chore".
         workflow = (ROOT / ".github/workflows/qemu-prepare.yml").read_text()
-        self.assertIn("actions/install-chore@latest", workflow)
+        # `latest` in a read job, and a 40-hex commit in a job holding a write
+        # token, which may not run a movable ref (tests/scripts/test-write-jobs-pinned.sh).
+        self.assertRegex(
+            workflow,
+            r"actions/install-chore@(?:latest|[0-9a-f]{40} # latest)\n",
+        )
         self.assertNotIn("scripts/ci-install-chore.sh", workflow)
         self.assertNotIn('"$HOME/.local/bin/chore"', workflow)
         programs = []

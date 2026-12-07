@@ -62,7 +62,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Install chore
-        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
+        # v0.25.x is core's `latest` tag on 2026-12-07, pinned by SHA: this
+        # job holds a write token, and a tag is a pointer its owner can move
+        # (tests/scripts/test-write-jobs-pinned.sh).
+        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@7bb0012a3ba9adb5914d7774dcc868508ac7c581 # latest
         if: runner.os != 'Windows'
       - name: Fetch pinned provisioning inputs
         run: chore siblings
@@ -120,7 +123,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Install chore
-        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
+        # v0.25.x is core's `latest` tag on 2026-12-07, pinned by SHA: this
+        # job holds a write token, and a tag is a pointer its owner can move
+        # (tests/scripts/test-write-jobs-pinned.sh).
+        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@7bb0012a3ba9adb5914d7774dcc868508ac7c581 # latest
         if: runner.os != 'Windows'
       - name: Publish native ARM64 environment before ARM64 preparation
         if: matrix.arch == 'aarch64'
