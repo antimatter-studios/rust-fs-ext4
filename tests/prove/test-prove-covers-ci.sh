@@ -41,6 +41,8 @@ ci_only = {
     # Fixtures travel between CI jobs as one sparse tarball (#733); a local
     # run builds them in place with `chore fixtures`, which prove runs.
     ("fixtures", "Pack fixtures with their sparse extents"),
+    # The key only selects the cache entry, which a local run has no use for.
+    ("fixtures", "key"),
     ("test", "Unpack sparse fixtures"),
     ("test-arm64", "Unpack sparse fixtures"),
 }
