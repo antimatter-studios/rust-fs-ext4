@@ -336,12 +336,16 @@ fn release_in(arguments: &[&str]) -> bool {
 #[derive(Debug)]
 struct Step {
     keys: Vec<String>,
+    /// The step's `if:`, or the empty string when it has none.
+    condition: String,
     run: String,
 }
 
 #[derive(Debug)]
 struct Job {
     keys: Vec<String>,
+    /// The job's `if:`, or the empty string when it has none.
+    condition: String,
     steps: Vec<Step>,
 }
 
@@ -366,6 +370,25 @@ fn field<'a, 'b>(node: &'a Yaml<'b>, name: &str) -> Option<&'a Yaml<'b>> {
         .iter()
         .find(|(key, _)| key.as_str() == Some(name))
         .map(|(_, value)| value)
+}
+
+/// A job's or step's `if:` as text, or the empty string when it has none.
+///
+/// A bare `false` is YAML's boolean rather than a string, and a `false` the
+/// reader mistook for "no condition" would let a disabled step count as
+/// gating. `true` stays a condition too: this reader does not judge which
+/// conditions are true, only which are known not to stop the result being
+/// read.
+fn condition_of(node: &Yaml) -> String {
+    match field(node, "if") {
+        Some(condition) => condition.as_str().map(str::to_string).unwrap_or_else(|| {
+            condition
+                .as_bool()
+                .map(|b| b.to_string())
+                .unwrap_or_default()
+        }),
+        None => String::new(),
+    }
 }
 
 /// The keys of a YAML mapping, as plain strings.
@@ -436,6 +459,7 @@ fn parse_workflow(text: &str) -> Workflow {
                 .flatten()
                 .map(|step| Step {
                     keys: keys_of(step),
+                    condition: condition_of(step),
                     // A `run:` block of any style -- `|`, `|-`, `|+`,
                     // `>`, `>-`, `>+`, `|2`, `>2-` -- arrives as one
                     // string with the block folded per its own rules,
@@ -451,6 +475,7 @@ fn parse_workflow(text: &str) -> Workflow {
                 .collect();
             jobs.push(Job {
                 keys: keys_of(body),
+                condition: condition_of(body),
                 steps,
             });
         }
@@ -558,8 +583,17 @@ fn not_a_pull_request_gate(workflow: &str) -> Option<String> {
 /// Keys whose presence on a step or job means its result does not gate.
 const NON_GATING_KEYS: [&str; 2] = ["if", "continue-on-error"];
 
-fn carries_a_non_gating_key(keys: &[String]) -> bool {
-    keys.iter().any(|k| NON_GATING_KEYS.contains(&k.as_str()))
+/// Whether a job's or step's result is still read when a pull request is
+/// judged: no `continue-on-error`, and no `if:` but the draft guard.
+///
+/// The draft guard is true on every event but a draft's own push, and a
+/// draft is not being judged, so it is not a reason to stop reading the
+/// result -- which is the whole point of skipping a draft's run.
+fn gates(keys: &[String], condition: &str) -> bool {
+    !keys
+        .iter()
+        .any(|k| k != "if" && NON_GATING_KEYS.contains(&k.as_str()))
+        && without_draft_guard(condition).is_empty()
 }
 
 /// Walk a workflow's steps and collect what `select` finds in each
@@ -585,11 +619,11 @@ fn scan_steps(workflow: &str, gating: bool, select: &dyn Fn(&str) -> Vec<String>
     }
     let mut out = Vec::new();
     for job in &wf.jobs {
-        if gating && carries_a_non_gating_key(&job.keys) {
+        if gating && !gates(&job.keys, &job.condition) {
             continue;
         }
         for step in &job.steps {
-            if gating && carries_a_non_gating_key(&step.keys) {
+            if gating && !gates(&step.keys, &step.condition) {
                 continue;
             }
             out.extend(select(&step.run));
@@ -973,13 +1007,37 @@ fn is_artifact_step(step: &Yaml, action: &str, artifact: &str) -> bool {
             == Some(artifact)
 }
 
+/// The job's condition with the draft guard in front taken off: every job in
+/// a pull request workflow carries it, so a draft's push skips the job
+/// instead of allocating a runner. What is left is the condition the job
+/// would have had without it, which is what these checks judge.
+fn without_draft_guard(condition: &str) -> &str {
+    if condition == READY_PR {
+        return "";
+    }
+    // The combined form the workflows write: the guard first, then the
+    // original condition in one parenthesized group, which
+    // scripts/check-ready-ci-gate.sh strips back to that condition alone.
+    let prefix = format!("({READY_PR}) && (");
+    if let Some(rest) = condition
+        .strip_prefix(prefix.as_str())
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return rest;
+    }
+    condition
+}
+
 /// Every step of `job` carries no non-gating key, and neither does the
 /// job: the structure below is only the gate if all of it runs and all
-/// of its failures count.
+/// of its failures count. The one exception is the draft guard, which is
+/// true on every event but a draft's own push.
 fn assert_unconditional(job: &Yaml, name: &str, workflow: &str) {
+    let condition = field(job, "if").and_then(Yaml::as_str).unwrap_or("");
     assert!(
-        !carries_a_non_gating_key(&keys_of(job)),
-        "{workflow} jobs.{name} must not be conditional or allowed to fail"
+        gates(&keys_of(job), condition),
+        "{workflow} jobs.{name} must not be conditional or allowed to fail, and it may \
+         carry only the draft guard, not `if: {condition}`"
     );
     assert_steps_unconditional(job, name, workflow);
 }
@@ -998,14 +1056,16 @@ fn assert_unconditional_or_skipped_for_documentation(job: &Yaml, name: &str, wor
         "{workflow} jobs.{name} must not be allowed to fail"
     );
     if let Some(condition) = field(job, "if") {
+        let condition = without_draft_guard(condition.as_str().unwrap_or(""));
         assert!(
             matches!(
-                condition.as_str(),
-                Some("needs.changes.outputs.code == 'true'")
-                    | Some("needs.changes.outputs.profile == 'full' && needs.changes.outputs.code == 'true'")
+                condition,
+                "needs.changes.outputs.code == 'true'"
+                    | "needs.changes.outputs.profile == 'full' && needs.changes.outputs.code == 'true'"
             ),
             "{workflow} jobs.{name} may be skipped only for a change to documentation alone, \
-             or for the documentation-only fixture/VM skip"
+             or for the documentation-only fixture/VM skip, and it carries \
+             `if: {condition}`"
         );
         assert!(
             needs_of(job).iter().any(|n| n == "changes"),
@@ -1289,6 +1349,12 @@ fn every_ci_job_takes_its_runner_from_its_own_gate_job() {
 
 const READY_PR: &str = "github.event_name != 'pull_request' || !github.event.pull_request.draft";
 
+/// The pull request events the workflows subscribe to. `converted_to_draft`
+/// is one of them on purpose: it is the event that starts the run whose
+/// every job the guard skips, and whose concurrency group cancels the run
+/// the pull request superseded. Without it, converting a pull request to a
+/// draft would cancel nothing and leave the older run, of the head that is
+/// no longer there, holding runners and reporting a verdict nobody will land.
 #[test]
 fn pull_request_workflows_skip_runner_allocation_for_drafts() {
     let directory = workflow_path("ci.yml").parent().unwrap().to_path_buf();
@@ -1310,7 +1376,13 @@ fn pull_request_workflows_skip_runner_allocation_for_drafts() {
             .and_then(|on| field(on, "pull_request"))
             .and_then(|pr| field(pr, "types"))
             .and_then(Yaml::as_sequence);
-        for event in ["opened", "synchronize", "reopened", "ready_for_review"] {
+        for event in [
+            "opened",
+            "synchronize",
+            "reopened",
+            "ready_for_review",
+            "converted_to_draft",
+        ] {
             if !types.is_some_and(|types| types.iter().any(|ty| ty.as_str() == Some(event))) {
                 failures.push(format!(
                     "{}: missing pull_request.types entry {event}",
@@ -1528,7 +1600,9 @@ fn the_pr_gate_builds_fixtures_once_in_the_harness_vm_and_tests_both_architectur
     let smoke = job(&document, "guest-smoke", &path);
     assert_unconditional_or_skipped_for_documentation(smoke, "guest-smoke", "ci.yml");
     assert_eq!(
-        field(smoke, "if").and_then(Yaml::as_str),
+        field(smoke, "if")
+            .and_then(Yaml::as_str)
+            .map(without_draft_guard),
         Some(
             "needs.changes.outputs.profile == 'full' \
              && needs.changes.outputs.code == 'true'"
