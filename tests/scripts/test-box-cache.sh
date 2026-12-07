@@ -53,9 +53,11 @@ for path in workflows.glob("*.yml"):
         continue
     for job in read(path)["jobs"].values():
         consumers.extend(box_steps(job.get("steps", [])))
-# four in ci.yml, and the cold fixtures build in fixtures-cache.yml: it
+# three in ci.yml, and the cold fixtures build in fixtures-cache.yml: it
 # restores the box too, so its weekly rebuild downloads no image of it.
-assert len(consumers) == 5
+# release.yml restores none: it boots no guest now, since its re-test is
+# ci.yml, called.
+assert len(consumers) == 4
 for step in consumers:
     assert step["uses"].startswith("actions/cache/restore@"), step
     assert step["with"]["key"] == "${{ steps.vm-host.outputs.box-cache-key }}", step

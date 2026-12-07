@@ -77,9 +77,12 @@ name: CI
 # tests/ci_profile.rs holds every such upload to that.
 
 on:
+  # NO `tags:` HERE. A tag reaches this workflow through release.yml's
+  # `gate` job, which calls it (the `workflow_call:` below), so the release
+  # owns that run. A `tags:` trigger would start the same jobs a second
+  # time, on the same commit, under a run nothing reads.
   push:
     branches: [main]
-    tags: ['v*']
   # NO BRANCH FILTER ON PULL REQUESTS (#132). With `branches: [main]` a
   # pull request based on anything else ran no CI at all — and still
   # collected its review-bot ticks, so it read as verified. This
@@ -89,6 +92,10 @@ on:
   # three on the same day.
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+  # CALLABLE, so release.yml runs THIS gate on the tag's commit instead of
+  # keeping a second copy of the test jobs. A call takes the caller's event,
+  # so on a tag the plan is the full one and every job runs as on main.
+  workflow_call:
   # The merge queue's run: main plus the queued pull requests, the run that
   # decides whether they land. The queue reads ci-ok only from a workflow
   # that triggers here.
