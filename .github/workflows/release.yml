@@ -21,7 +21,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  CHORE_VERSION: "0.11.0"
   FLTH_RESOURCE_PROFILE: low
 
 jobs:
@@ -65,7 +64,8 @@ jobs:
       # the mkfs.ext4 tool (tests/mkfs_bin_fsck_oracle.rs) that used to
       # be a job of their own here.
       - name: install chore
-        run: scripts/ci-install-chore.sh
+        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@main
+        if: runner.os != 'Windows'
       - name: chore siblings
         run: chore siblings
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable, 2026-09-27

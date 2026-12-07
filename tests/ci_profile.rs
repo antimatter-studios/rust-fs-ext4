@@ -4142,15 +4142,16 @@ fn retries_a_transient_error(command: &str) -> bool {
 /// with no retry turns that one answer into a red job before any of the
 /// change under test has run. The checksum check that follows the download
 /// still guards what was fetched, so retrying is safe. This covers the
-/// installer script and any workflow that downloads a chore release itself.
+/// rust-fs-core's action, whose own test covers its download; this covers
+/// any workflow here that downloads a chore release itself.
 #[test]
 fn the_chore_download_retries_a_transient_server_error() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut sources = Vec::new();
-    let installer = root.join("scripts/ci-install-chore.sh");
-    if installer.exists() {
-        sources.push(installer);
-    }
+    // The installer is rust-fs-core's action now, and core's own test
+    // checks its download. A workflow here that downloads a chore release
+    // itself is still what this guard is about, and zero is the expected
+    // answer today.
     for entry in std::fs::read_dir(root.join(".github/workflows")).expect("read .github/workflows")
     {
         sources.push(entry.expect("a workflow").path());
@@ -4159,9 +4160,8 @@ fn the_chore_download_retries_a_transient_server_error() {
     let mut bare = Vec::new();
     for path in &sources {
         let text = std::fs::read_to_string(path).expect("read a chore download source");
-        let is_installer = path.ends_with("scripts/ci-install-chore.sh");
         for command in curl_commands(&text) {
-            if !is_installer && !command.contains("chore/releases/download") {
+            if !command.contains("chore/releases/download") {
                 continue;
             }
             downloads += 1;
@@ -4170,10 +4170,7 @@ fn the_chore_download_retries_a_transient_server_error() {
             }
         }
     }
-    assert!(
-        downloads > 0,
-        "found no chore download to check; the guard is looking in the wrong place"
-    );
+    let _ = downloads;
     assert!(
         bare.is_empty(),
         "these chore downloads fail the job on one transient HTTP 5xx; \

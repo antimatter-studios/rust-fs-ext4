@@ -38,7 +38,7 @@ fail() { echo "FAIL  $*" >&2; fails=$((fails + 1)); }
 
 # NOTHING SKIPS: what this needs and cannot find is a failure naming the
 # task that provides it.
-command -v chore >/dev/null 2>&1 || { echo "FAIL  chore is not on PATH (scripts/ci-install-chore.sh)" >&2; exit 1; }
+command -v chore >/dev/null 2>&1 || { echo "FAIL  chore is not on PATH (the install-chore action)" >&2; exit 1; }
 [ -f "$CORE/Cargo.toml" ] || { echo "FAIL  ../rust-fs-core is missing (chore siblings)" >&2; exit 1; }
 triple="$(rustc -vV | sed -n 's/^host: //p')"
 [ -n "$triple" ] || { echo "FAIL  rustc -vV names no host triple" >&2; exit 1; }

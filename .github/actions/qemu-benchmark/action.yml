@@ -49,8 +49,8 @@ runs:
       shell: bash
       run: bash scripts/test-ci-qemu-benchmark.sh
     - name: Install chore
-      shell: bash
-      run: bash scripts/ci-install-chore.sh
+      uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@main
+      if: runner.os != 'Windows'
     - name: Pinned siblings
       shell: bash
       run: chore siblings

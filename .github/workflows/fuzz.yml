@@ -37,7 +37,6 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
-  CHORE_VERSION: "0.11.0"
 
 jobs:
   fuzz-gate:
@@ -65,7 +64,8 @@ jobs:
       # second place that says which version of rust-fs-core this
       # repository builds against.
       - name: Install chore
-        run: scripts/ci-install-chore.sh
+        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@main
+        if: runner.os != 'Windows'
       - name: chore siblings
         run: chore siblings
 

@@ -21,7 +21,6 @@ chore = re.compile(r"chore ([\w:-]+)")
 # These commands only provision the CI runner. The workflow supplies the package wrapper.
 package_setup = 'bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER"'
 setup = {
-    "scripts/ci-install-chore.sh",
     "chore siblings",
     f"{package_setup} build-essential",
     f"python3 -c 'import yaml' 2>/dev/null || {package_setup} python3-yaml",
