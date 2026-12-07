@@ -371,27 +371,65 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - name: The fixtures key
+        # scripts/fixtures-key.sh hashes every input that can change an
+        # image: the fixture scripts and their recipe data, the kernel and
+        # mkfs pins, the harness ref, and this job. The runner is in the
+        # cache key, so one key serves every architecture.
+        id: key
+        run: echo "key=$(scripts/fixtures-key.sh)" >> "$GITHUB_OUTPUT"
+      - name: Restore the fixtures
+        # A HIT SKIPS THE VM AND THE BUILD and goes straight to the pack
+        # below, which is what the later jobs download either way: a full
+        # build boots the VM for 4.3 minutes and writes 2.3 GB of images
+        # on every full run, and only a change to scripts/fixtures-key.sh's
+        # inputs makes a new key. restore-keys takes the newest older
+        # build, which the build below then replaces under the exact key.
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: test-disks/*.img
+          key: fixtures-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.key }}
+          restore-keys: fixtures-${{ runner.os }}-${{ runner.arch }}-
       - name: Ensure C toolchain packages
+        # NOT GATED ON THE CACHE, deliberately: the package guard is what
+        # makes the build below possible, and tests/scripts/test-ci-build-setup.sh
+        # requires exactly one ungated guard in this job.
         run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
+        if: steps.cache.outputs.cache-hit != 'true'
         run: scripts/ci-install-chore.sh
       - name: chore siblings
+        if: steps.cache.outputs.cache-hit != 'true'
         run: chore siblings
       - name: Upstream virtiofsd 1.14.0
         # Ubuntu 24.04 packages virtiofsd 1.10.0, which never answers a
         # non-UTF-8 xattr name (fs-linux-test-harness #274). The tag must
         # match LINUX_HARNESS_REF in chores.yml.
+        if: steps.cache.outputs.cache-hit != 'true'
         uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@latest
       - name: KVM, QEMU and Vagrant
         id: vm-host
+        if: steps.cache.outputs.cache-hit != 'true'
         run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
       - name: Restore the Vagrant box
+        if: steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v4
         with:
           path: ~/.vagrant.d/boxes
           key: ${{ steps.vm-host.outputs.box-cache-key }}
       - name: chore fixtures
+        if: steps.cache.outputs.cache-hit != 'true'
         run: chore fixtures
+      - name: Keep the fixtures
+        # ONLY A BUILD SAVES. A hit already has them under this key, and
+        # saving again is the disk write the cache exists to avoid; a
+        # prefix hit rebuilt them, and they are saved under the new key.
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: test-disks/*.img
+          key: fixtures-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.key }}
       - name: Pack fixtures with their sparse extents
         run: tar --sparse -czf "$RUNNER_TEMP/fixtures.tar.gz" test-disks/*.img
       - uses: actions/upload-artifact@v4
