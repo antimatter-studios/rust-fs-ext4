@@ -1930,10 +1930,20 @@ fn the_release_tarball_is_packaged_by_core_release_cli_workflow_at_a_pinned_sha(
             .flatten()
         {
             let uses = field(step, "uses").and_then(Yaml::as_str).unwrap_or("");
+            // The crate this job publishes is the one file a local
+            // attestation may name: the tarballs are core's, so a step over
+            // anything else is the copy this walk is about.
+            let attests_the_crate = uses.contains("attest-build-provenance")
+                && field(step, "with")
+                    .and_then(|with| field(with, "subject-path"))
+                    .and_then(Yaml::as_str)
+                    == Some("target/package/*.crate");
             assert!(
-                !run_of(step).contains("package-cli") && !uses.contains("attest-build-provenance"),
+                !run_of(step).contains("package-cli")
+                    && (!uses.contains("attest-build-provenance") || attests_the_crate),
                 "release.yml jobs.{name} packages or attests the tarball itself; \
-                 rust-fs-core's release-cli.yml does that"
+                 rust-fs-core's release-cli.yml does that. The crate the publish \
+                 job built is the one subject this workflow may attest"
             );
         }
     }
