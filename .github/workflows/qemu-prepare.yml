@@ -2,7 +2,7 @@ name: QEMU guest preparation (pilot)
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     paths:
       - .github/workflows/qemu-prepare.yml
       - .github/actions/qemu-benchmark/**
