@@ -69,7 +69,64 @@ PYTEST
 
 bash -n scripts/fixtures-key.sh
 [ -x scripts/fixtures-key.sh ] || { echo "FAIL  scripts/fixtures-key.sh is not executable" >&2; exit 1; }
-key="$(scripts/fixtures-key.sh)"
-case "$key" in *[!0-9a-f]*) echo "FAIL  the key is not hexadecimal: $key" >&2; exit 1 ;; esac
-[ "${#key}" -eq 64 ] || { echo "FAIL  the key is ${#key} characters, not 64" >&2; exit 1; }
+
+# A MOVING TAG IS FOLLOWED TO THE COMMIT IT NAMES. chores.yml pins the harness
+# at `latest`, which names a new commit every release: a key over the word
+# would answer the images the old harness made for ever, and the weekly cold
+# build in fixtures-cache.yml would save them again under that same key.
+#
+# The harness is a local repository here -- the lookup the script makes is the
+# real one (`git ls-remote`), and the test needs no network.
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/fixtures-key.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+harness="$tmp/harness"
+git init -q "$harness"
+printf 'one\n' >"$harness/one"
+commit_harness() {
+    git -C "$harness" add -A
+    git -C "$harness" -c user.email=fixtures@test -c user.name=fixtures \
+        commit -qm "$1"
+}
+commit_harness one
+git -C "$harness" tag latest
+# The checkout: the key script and this chores.yml, the harness URL and its
+# ref replaced, committed so the script can read the tree by blob.
+checkout() { # <harness url> <ref>
+    rm -rf "$tmp/co"
+    mkdir -p "$tmp/co/scripts" "$tmp/co/test-disks" "$tmp/co/.github/workflows"
+    cp scripts/fixtures-key.sh "$tmp/co/scripts/"
+    # The key hashes the `fixtures` blocks of both files that run the build.
+    cp .github/workflows/ci.yml "$tmp/co/.github/workflows/"
+    sed -e "s#^\( *LINUX_HARNESS_URL:\).*#\1 $1#" \
+        -e "s#^\( *LINUX_HARNESS_REF:\).*#\1 $2#" chores.yml >"$tmp/co/chores.yml"
+    : >"$tmp/co/test-disks/.gitkeep"
+    git -C "$tmp/co" init -q
+    git -C "$tmp/co" add -A
+    git -C "$tmp/co" -c user.email=fixtures@test -c user.name=fixtures commit -qm co
+}
+key() { ( cd "$tmp/co" && bash scripts/fixtures-key.sh ); }
+
+checkout "$harness" latest
+first="$(key)"
+case "$first" in *[!0-9a-f]*) echo "FAIL  the key is not hexadecimal: $first" >&2; exit 1 ;; esac
+[ "${#first}" -eq 64 ] || { echo "FAIL  the key is ${#first} characters, not 64" >&2; exit 1; }
+[ "$(key)" = "$first" ] || { echo "FAIL  the key moves while its tag stands still" >&2; exit 1; }
+# A pinned ref is its own answer: it needs no remote at all.
+checkout "$tmp/no-such-harness" v9.9.9
+key >/dev/null || { echo "FAIL  a pinned harness ref needed its remote" >&2; exit 1; }
+checkout "$harness" latest
+printf 'two\n' >"$harness/two"
+commit_harness two
+git -C "$harness" tag -f latest >/dev/null
+[ "$(key)" != "$first" ] ||
+    { echo "FAIL  the key did not change when the harness's latest tag moved" >&2; exit 1; }
+echo "ok the key follows the harness's latest tag to the commit it names"
+# A tag that cannot be read is an error, never a key over the word.
+checkout "$tmp/no-such-harness" latest
+key >/dev/null 2>&1 && { echo "FAIL  an unreadable harness tag gave a key" >&2; exit 1; }
+# An environment that already resolved the tag names the commit it is building,
+# and the lookup is skipped.
+checkout "$tmp/no-such-harness" latest
+[ "$(LINUX_HARNESS_SHA="$(git -C "$harness" rev-parse latest)" key)" != "$first" ] ||
+    { echo "FAIL  LINUX_HARNESS_SHA was ignored" >&2; exit 1; }
 echo "ok scripts/fixtures-key.sh prints one key"
