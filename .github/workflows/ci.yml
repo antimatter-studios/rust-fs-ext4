@@ -379,57 +379,64 @@ jobs:
         id: key
         run: echo "key=$(scripts/fixtures-key.sh)" >> "$GITHUB_OUTPUT"
       - name: Restore the fixtures
-        # A HIT SKIPS THE VM AND THE BUILD and goes straight to the pack
-        # below, which is what the later jobs download either way: a full
-        # build boots the VM for 4.3 minutes and writes 2.3 GB of images
-        # on every full run, and only a change to scripts/fixtures-key.sh's
-        # inputs makes a new key. restore-keys takes the newest older
-        # build, which the build below then replaces under the exact key.
+        # A HIT SKIPS THE BUILD, NOT THE STEPS AROUND IT. This job may not
+        # carry a conditional step at all (tests/ci_profile.rs,
+        # assert_unconditional): a step whose `if:` is false does not gate,
+        # and the images the oracle and kernel tiers read must come from a
+        # step that does. So the hit is answered by the recipe being up to
+        # date -- the restored images are stamped newer than it below, and
+        # `chore fixtures` rebuilds only when an image is missing or older.
+        # A full build boots the VM for 4.3 minutes and writes 2.3 GB of
+        # images; only a change to scripts/fixtures-key.sh's inputs makes a
+        # new key, and restore-keys takes the newest older build, which
+        # `chore fixtures` then replaces under the exact key.
+        #
+        # actions/cache, not restore/save: it saves the images on its own
+        # when the key missed, with no step to condition.
         id: cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache@v4
         with:
           path: test-disks/*.img
           key: fixtures-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.key }}
           restore-keys: fixtures-${{ runner.os }}-${{ runner.arch }}-
+      - name: Stamp the restored images newer than their recipe
+        # `chore fixtures` is up to date while every image exists and is
+        # newer than the files that make it (chores.yml's `fixtures`
+        # sources and generates), which is how a restored set answers it
+        # without a build. A miss stamps nothing: the images are absent and
+        # the build below makes them.
+        run: |
+          set -euo pipefail
+          if compgen -G 'test-disks/*.img' >/dev/null; then
+            touch test-disks/*.img
+            echo "the fixtures came from the cache; nothing to build"
+          fi
       - name: Ensure C toolchain packages
         # NOT GATED ON THE CACHE, deliberately: the package guard is what
         # makes the build below possible, and tests/scripts/test-ci-build-setup.sh
         # requires exactly one ungated guard in this job.
         run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
-        if: steps.cache.outputs.cache-hit != 'true'
         run: scripts/ci-install-chore.sh
       - name: chore siblings
-        if: steps.cache.outputs.cache-hit != 'true'
         run: chore siblings
       - name: Upstream virtiofsd 1.14.0
         # Ubuntu 24.04 packages virtiofsd 1.10.0, which never answers a
         # non-UTF-8 xattr name (fs-linux-test-harness #274). The tag must
         # match LINUX_HARNESS_REF in chores.yml.
-        if: steps.cache.outputs.cache-hit != 'true'
         uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@latest
       - name: KVM, QEMU and Vagrant
         id: vm-host
-        if: steps.cache.outputs.cache-hit != 'true'
         run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
       - name: Restore the Vagrant box
-        if: steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v4
         with:
           path: ~/.vagrant.d/boxes
           key: ${{ steps.vm-host.outputs.box-cache-key }}
       - name: chore fixtures
-        if: steps.cache.outputs.cache-hit != 'true'
+        # UNCONDITIONAL, so a miss that cannot build fails this step and the
+        # pull request it gates; a restored set leaves the task up to date.
         run: chore fixtures
-      - name: Keep the fixtures
-        # ONLY A BUILD SAVES. A hit already has them under this key, and
-        # saving again is the disk write the cache exists to avoid; a
-        # prefix hit rebuilt them, and they are saved under the new key.
-        if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: test-disks/*.img
-          key: fixtures-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.key }}
       - name: Pack fixtures with their sparse extents
         run: tar --sparse -czf "$RUNNER_TEMP/fixtures.tar.gz" test-disks/*.img
       - uses: actions/upload-artifact@v4
