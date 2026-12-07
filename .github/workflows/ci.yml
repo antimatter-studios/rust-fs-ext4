@@ -116,7 +116,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  CHORE_VERSION: "0.11.0"
   CI_APT_WRAPPER: sudo
   FLTH_RESOURCE_PROFILE: low
   # The jobs gated by the full profile (`if: needs.changes.outputs.profile
@@ -167,7 +166,8 @@ jobs:
         with:
           fetch-depth: 0
       - name: Install chore
-        run: scripts/ci-install-chore.sh
+        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
+        if: runner.os != 'Windows'
       - name: chore siblings
         run: chore siblings
       - name: Ensure the prove guard's YAML parser
@@ -260,10 +260,11 @@ jobs:
       - name: Ensure C toolchain packages
         run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
-        # Pinned (CHORE_VERSION) and checked against the release's
-        # checksums: the siblings, the tools and the tests all come
-        # through it.
-        run: scripts/ci-install-chore.sh
+        # The newest chore release, named by rust-fs-core's action: the
+        # siblings, the tools and the tests all come through it, and the
+        # action checks the tarball against that release's own checksums.
+        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
+        if: runner.os != 'Windows'
       - name: chore siblings
         # rust-fs-core (for its scripts) and fs-linux-test-harness, at
         # the refs pinned in chores.yml.
@@ -374,7 +375,8 @@ jobs:
       - name: Ensure C toolchain packages
         run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
-        run: scripts/ci-install-chore.sh
+        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
+        if: runner.os != 'Windows'
       - name: chore siblings
         run: chore siblings
       - name: Upstream virtiofsd 1.14.0
@@ -424,7 +426,8 @@ jobs:
       - name: Ensure C toolchain packages
         run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
-        run: scripts/ci-install-chore.sh
+        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
+        if: runner.os != 'Windows'
       - name: chore siblings
         run: chore siblings
       - name: Install pinned Rust
@@ -520,7 +523,8 @@ jobs:
       - name: Ensure C toolchain packages
         run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
-        run: scripts/ci-install-chore.sh
+        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
+        if: runner.os != 'Windows'
       - name: chore siblings
         run: chore siblings
       - name: Install pinned Rust
@@ -587,7 +591,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install chore
-        run: scripts/ci-install-chore.sh
+        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
+        if: runner.os != 'Windows'
       - name: chore siblings
         run: chore siblings
       - name: Upstream virtiofsd 1.14.0
@@ -644,7 +649,8 @@ jobs:
       - name: Ensure C toolchain packages
         run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
-        run: scripts/ci-install-chore.sh
+        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
+        if: runner.os != 'Windows'
       - name: chore siblings
         run: chore siblings
       - name: Install pinned Rust
@@ -712,7 +718,8 @@ jobs:
         if: runner.environment == 'self-hosted'
         run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
-        run: scripts/ci-install-chore.sh
+        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
+        if: runner.os != 'Windows'
       - name: chore siblings
         run: chore siblings
       - name: Read the pinned toolchain
@@ -774,7 +781,8 @@ jobs:
       - name: Ensure C toolchain packages
         run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
-        run: scripts/ci-install-chore.sh
+        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
+        if: runner.os != 'Windows'
       - name: chore siblings
         run: chore siblings
       - name: Ensure rustup for the MSRV check
@@ -815,7 +823,8 @@ jobs:
       - name: Ensure C toolchain packages
         run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
-        run: scripts/ci-install-chore.sh
+        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
+        if: runner.os != 'Windows'
       - name: chore siblings
         run: chore siblings
       - name: Install pinned Rust
@@ -877,7 +886,8 @@ jobs:
       - name: Ensure C toolchain packages
         run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
-        run: scripts/ci-install-chore.sh
+        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
+        if: runner.os != 'Windows'
       - name: chore check:provenance
         run: chore check:provenance
 

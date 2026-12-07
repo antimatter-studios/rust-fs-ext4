@@ -4136,48 +4136,46 @@ fn retries_a_transient_error(command: &str) -> bool {
     retries >= 3 && words.contains(&"--retry-all-errors")
 }
 
-/// The chore download retries a transient HTTP 5xx from the release CDN.
+/// chore comes from the one action, and nothing here downloads it again.
 ///
-/// GitHub's release download answers an occasional HTTP 500, and a `curl`
-/// with no retry turns that one answer into a red job before any of the
-/// change under test has run. The checksum check that follows the download
-/// still guards what was fetched, so retrying is safe. This covers the
-/// installer script and any workflow that downloads a chore release itself.
+/// Every job that runs chore installs it with
+/// `antimatter-studios/rust-fs-core/.github/actions/install-chore@latest`,
+/// which names the release's asset, maps the architecture, retries a
+/// transient HTTP 5xx and checks the tarball against that release's own
+/// checksums. That was this repository's `scripts/ci-install-chore.sh`
+/// before, and its four copies over in rust-fs-ntfs; a `run:` here that
+/// fetches a chore release, or a script that reimplements the installer,
+/// is the drift the action exists to end.
 #[test]
-fn the_chore_download_retries_a_transient_server_error() {
+fn chore_is_installed_by_the_one_action() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut sources = Vec::new();
-    let installer = root.join("scripts/ci-install-chore.sh");
-    if installer.exists() {
-        sources.push(installer);
-    }
+    let action = "antimatter-studios/rust-fs-core/.github/actions/install-chore@latest";
+    let mut uses = 0;
+    let mut offenders = Vec::new();
     for entry in std::fs::read_dir(root.join(".github/workflows")).expect("read .github/workflows")
     {
-        sources.push(entry.expect("a workflow").path());
-    }
-    let mut downloads = 0;
-    let mut bare = Vec::new();
-    for path in &sources {
-        let text = std::fs::read_to_string(path).expect("read a chore download source");
-        let is_installer = path.ends_with("scripts/ci-install-chore.sh");
+        let path = entry.expect("a workflow").path();
+        let text = std::fs::read_to_string(&path).expect("read a workflow");
+        uses += text.matches(action).count();
+        if text.contains("scripts/ci-install-chore.sh") {
+            offenders.push(format!("{}: names the installer script", path.display()));
+        }
         for command in curl_commands(&text) {
-            if !is_installer && !command.contains("chore/releases/download") {
-                continue;
-            }
-            downloads += 1;
-            if !retries_a_transient_error(&command) {
-                bare.push(format!("{}: {command}", path.display()));
+            if command.contains("chore/releases/download")
+                || command.contains("repos/antimatter-studios/chore/releases")
+            {
+                offenders.push(format!("{}: {command}", path.display()));
             }
         }
     }
     assert!(
-        downloads > 0,
-        "found no chore download to check; the guard is looking in the wrong place"
+        !root.join("scripts/ci-install-chore.sh").exists(),
+        "scripts/ci-install-chore.sh must be gone: the shared action installs chore"
     );
+    assert!(uses > 0, "no workflow installs chore with `{action}`");
     assert!(
-        bare.is_empty(),
-        "these chore downloads fail the job on one transient HTTP 5xx; \
-         add `--retry 5 --retry-all-errors --retry-delay 2`: {bare:#?}"
+        offenders.is_empty(),
+        "these download chore themselves; use `{action}`: {offenders:#?}"
     );
 }
 

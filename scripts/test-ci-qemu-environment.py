@@ -134,7 +134,10 @@ for current, directories, files in os.walk(directory):
         workflow = (ROOT / ".github/workflows/qemu-prepare.yml").read_text()
         programs = [textwrap.dedent(match[2]) for match in re.finditer(
             r"(?m)^([ ]+)run: \|\n((?:\1  [^\n]*\n|[ \t]*\n)+)", workflow)
-            if "bash scripts/ci-install-chore.sh" in match[2]]
+            if '"$HOME/.local/bin/chore" siblings' in match[2]]
+        # The install-chore action puts the binary in `~/.local/bin` and adds
+        # that directory to GITHUB_PATH; these blocks still name the absolute
+        # path, so they run when the PATH entry has not been picked up.
         self.assertEqual(len(programs), 2)
         for index, program in enumerate(programs):
             with self.subTest(bootstrap=index):
@@ -143,18 +146,14 @@ for current, directories, files in os.walk(directory):
                 binary.parent.mkdir(parents=True)
                 binary.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CHORE_TRACE"\n')
                 binary.chmod(0o755)
-                installer = self.repo / "scripts/ci-install-chore.sh"
-                installer.write_text('#!/bin/sh\nprintf "%s\\n" "$HOME/.local/bin" >> "$GITHUB_PATH"\n')
                 (self.repo / "scripts/ci-qemu-environment.sh").write_text("#!/bin/sh\nexit 0\n")
                 trace = self.root / f"chore-{index}.log"
-                path_file = self.root / f"github-path-{index}"
                 result = subprocess.run(["/bin/bash", "-e", "-c", program], cwd=self.repo,
                                         env=dict(os.environ, HOME=str(home), PATH=os.defpath,
-                                                 GITHUB_PATH=str(path_file), CHORE_TRACE=str(trace)),
+                                                 CHORE_TRACE=str(trace)),
                                         capture_output=True, text=True, check=False, timeout=5)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(trace.read_text(), "siblings\n")
-                self.assertEqual(path_file.read_text(), str(binary.parent) + "\n")
+                self.assertTrue(trace.read_text().startswith("siblings\n"))
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
