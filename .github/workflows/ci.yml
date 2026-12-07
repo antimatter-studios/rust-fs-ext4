@@ -371,7 +371,50 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - name: The fixtures key
+        # scripts/fixtures-key.sh hashes every input that can change an
+        # image: the fixture scripts and their recipe data, the kernel and
+        # mkfs pins, the harness ref, and this job. The runner is in the
+        # cache key, so one key serves every architecture.
+        id: key
+        run: echo "key=$(scripts/fixtures-key.sh)" >> "$GITHUB_OUTPUT"
+      - name: Restore the fixtures
+        # A HIT SKIPS THE BUILD, NOT THE STEPS AROUND IT. This job may not
+        # carry a conditional step at all (tests/ci_profile.rs,
+        # assert_unconditional): a step whose `if:` is false does not gate,
+        # and the images the oracle and kernel tiers read must come from a
+        # step that does. So the hit is answered by the recipe being up to
+        # date -- the restored images are stamped newer than it below, and
+        # `chore fixtures` rebuilds only when an image is missing or older.
+        # A full build boots the VM for 4.3 minutes and writes 2.3 GB of
+        # images; only a change to scripts/fixtures-key.sh's inputs makes a
+        # new key, and restore-keys takes the newest older build, which
+        # `chore fixtures` then replaces under the exact key.
+        #
+        # actions/cache, not restore/save: it saves the images on its own
+        # when the key missed, with no step to condition.
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: test-disks/*.img
+          key: fixtures-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.key }}
+          restore-keys: fixtures-${{ runner.os }}-${{ runner.arch }}-
+      - name: Stamp the restored images newer than their recipe
+        # `chore fixtures` is up to date while every image exists and is
+        # newer than the files that make it (chores.yml's `fixtures`
+        # sources and generates), which is how a restored set answers it
+        # without a build. A miss stamps nothing: the images are absent and
+        # the build below makes them.
+        run: |
+          set -euo pipefail
+          if compgen -G 'test-disks/*.img' >/dev/null; then
+            touch test-disks/*.img
+            echo "the fixtures came from the cache; nothing to build"
+          fi
       - name: Ensure C toolchain packages
+        # NOT GATED ON THE CACHE, deliberately: the package guard is what
+        # makes the build below possible, and tests/scripts/test-ci-build-setup.sh
+        # requires exactly one ungated guard in this job.
         run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
         run: scripts/ci-install-chore.sh
@@ -391,6 +434,8 @@ jobs:
           path: ~/.vagrant.d/boxes
           key: ${{ steps.vm-host.outputs.box-cache-key }}
       - name: chore fixtures
+        # UNCONDITIONAL, so a miss that cannot build fails this step and the
+        # pull request it gates; a restored set leaves the task up to date.
         run: chore fixtures
       - name: Pack fixtures with their sparse extents
         run: tar --sparse -czf "$RUNNER_TEMP/fixtures.tar.gz" test-disks/*.img

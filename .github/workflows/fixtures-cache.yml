@@ -1,0 +1,86 @@
+name: Fixtures cache
+
+# A WEEKLY COLD BUILD, so a key that misses an input cannot hide for ever.
+#
+# ci.yml's fixtures job restores this cache under the key
+# scripts/fixtures-key.sh prints and builds only on a miss. That makes the
+# key the one thing that decides whether the images are rebuilt, and a key
+# that fails to notice an input would keep a stale image passing on every
+# run. This builds with NO restore, so its red is the signal that an input
+# and the key have parted, and the build it saves is the one the next
+# week's runs take.
+#
+# Main only: the default branch's cache is what pull requests and merge
+# groups can see (the same rule as box-cache.yml, and for the same reason:
+# a merge group's cache is scoped to its temporary ref). A push that
+# changes an input seeds a new key; the weekly run proves a cold build.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/**'
+      - 'test-disks/**'
+      - 'chores.yml'
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/fixtures-cache.yml'
+  schedule:
+    - cron: '47 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CHORE_VERSION: "0.11.0"
+  CI_APT_WRAPPER: sudo
+
+concurrency:
+  group: fixtures-cache-${{ github.ref }}
+
+jobs:
+  save-gate:
+    if: github.ref == 'refs/heads/main'
+    runs-on: antimatter-vps-gate
+    timeout-minutes: 5
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - id: pick
+        run: runner-gate pick linux-x64-kvm
+
+  save:
+    needs: save-gate
+    if: github.ref == 'refs/heads/main'
+    runs-on: ${{ needs.save-gate.outputs.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: The fixtures key
+        id: key
+        run: echo "key=$(scripts/fixtures-key.sh)" >> "$GITHUB_OUTPUT"
+      - name: Ensure C toolchain packages
+        run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
+      - name: Install chore
+        run: scripts/ci-install-chore.sh
+      - name: chore siblings
+        run: chore siblings
+      - name: Upstream virtiofsd 1.14.0
+        # The tag must match LINUX_HARNESS_REF in chores.yml.
+        uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@latest
+      - name: KVM, QEMU and Vagrant
+        id: vm-host
+        run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
+      - name: Restore the Vagrant box
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.vagrant.d/boxes
+          key: ${{ steps.vm-host.outputs.box-cache-key }}
+      - name: chore fixtures
+        # NO RESTORE OF THE FIXTURES ABOVE, and that is the whole job: this
+        # is the cold build that the weekly schedule exists to make.
+        run: chore fixtures
+      - name: Save the fixtures
+        uses: actions/cache/save@v4
+        with:
+          path: test-disks/*.img
+          key: fixtures-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.key }}
