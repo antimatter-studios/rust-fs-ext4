@@ -46,7 +46,14 @@ assert cache["with"]["restore-keys"] == "fixtures-${{ runner.os }}-${{ runner.ar
 before = steps[: steps.index(build)]
 stamp = next(step for step in before if "touch test-disks/*.img" in str(step.get("run")))
 assert "[ " not in str(stamp.get("run")), "the stamp step must read the cache with compgen"
-assert all("if" not in step for step in steps), "a fixtures step is conditional"
+# Two steps may carry `if:` and neither can skip a build: the memory
+# report runs after the job (if: always()) and only reads, and it is the
+# one step whose name says so. Everything else stays unconditional, so a
+# restored set is skipped by the recipe's own answer and by nothing else.
+assert all(
+    "if" not in step or str(step.get("name", "")) == "Memory the job held"
+    for step in steps
+), "a fixtures step is conditional"
 
 writer = read(workflows / "fixtures-cache.yml")
 triggers = writer[True]  # PyYAML reads the unquoted YAML key "on" as true.
