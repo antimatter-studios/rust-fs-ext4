@@ -283,9 +283,6 @@ jobs:
     runs-on: ${{ needs.are-dependency-updated-gate.outputs.runner }}
     timeout-minutes: 15
     steps:
-      - name: Report what the job held
-        if: ${{ !cancelled() }}
-        run: bash scripts/report-peak-memory.sh
       - uses: actions/checkout@v4
       # WHAT THIS JOB HELD, memory and disk: the sampler outlives every
       # step, and the report at the end stops it.
@@ -300,6 +297,9 @@ jobs:
           toolchain: 1.95.0
       - name: Every dependency is the newest published release
         run: bash scripts/check-dependencies.sh
+      - name: Report what the job held
+        if: ${{ !cancelled() }}
+        run: bash scripts/report-peak-memory.sh
 
   unit-gate:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
