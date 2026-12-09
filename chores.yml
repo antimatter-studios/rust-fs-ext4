@@ -378,7 +378,7 @@ tasks:
         --not-covered "cli (Linux x86_64 release tarball)"
         check:ci-plan check:prove test:prove check:provenance lint:rules fmt clippy test:unit
         tools fixtures check:native test:oracle test:kernel-read test:kernel-saves
-        test:lwext4 test:suite test:scripts cli:install test:staged-cli cli:package
+        test:lwext4 test:suite test:scripts test:oracle-io cli:install test:staged-cli cli:package
         test:images guest-smoke tools:wasm test:wasm check:semver check:msrv
 
   check:ci-plan:
@@ -593,6 +593,13 @@ tasks:
     cmds:
       - 'FS_EXT4_TEST_SKIP_DISK_WAIT=1 ../rust-fs-core/scripts/tier.sh test:images images 1400 60000 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh images)'
       - 'bash ../rust-fs-core/scripts/test-floor.sh images 450'
+
+  test:oracle-io:
+    desc: "The runner cgroup I/O counters that the test job prints before and after an oracle"
+    # A buffered write can reach the device in a later step, so the job's own
+    # total is what a comparison uses, and a runner without cgroup v2 I/O
+    # counters says so and passes.
+    cmds: ['bash scripts/ci-oracle-io.sh']
 
   test:oracle:
     # The oracle tar is built on the host, by scripts/oracle/build.sh,
