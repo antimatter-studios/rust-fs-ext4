@@ -341,6 +341,13 @@ jobs:
       # library's tests at 600 MB; cargo compiled both together (1.2 GB with
       # three jobs, 0.8 GB with one), and the runner host's memory guard killed
       # the job during this step (run 47124099125).
+      # THE LOCKFILE IS THE ONLY PLACE A VERSION IS WRITTEN: a dependency
+      # is a range, so nothing else records which release the tests ran
+      # against, and it can go stale without a test noticing. This fails,
+      # naming the crate and both versions, when Cargo.lock is behind a
+      # published release.
+      - name: Dependencies are the newest published release
+        run: bash scripts/check-dependencies.sh
       - name: chore test:unit
         id: tier
         env:
