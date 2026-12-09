@@ -1,0 +1,62 @@
+# lwext4 at the pinned commit, with the family's one patch, built once in a
+# container instead of in the guest.
+#
+# The guest is Debian 12 and so is this build, so the libraries and headers it
+# installs are used there unchanged: no chroot, and the tree is /usr/local.
+#
+# What it removes from the guest: git, cmake and make, and the build itself.
+# The patch travels with the build context and is checked against its pinned
+# SHA-256 here, not in the guest.
+
+ARG pin=58bcf89a121b72d4fb66334f1693d3b30e4cb9c5
+ARG patch_sha256=7bfe03b34cb24cbd4b1f8ed5892664d01fcf6dc226ec95e80778642d9c597201
+ARG JOBS=4
+
+FROM debian:bookworm AS build
+ENV DEBIAN_FRONTEND=noninteractive
+ARG pin
+ARG patch_sha256
+ARG JOBS
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
+        build-essential git cmake make ca-certificates >/dev/null \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+COPY tests/lwext4/fread-holes.patch /build/fread-holes.patch
+RUN set -eu; \
+    got="$(sha256sum /build/fread-holes.patch | cut -d' ' -f1)"; \
+    [ "$got" = "$patch_sha256" ] || { \
+        echo "the patch is $got, not $patch_sha256" >&2; \
+        exit 1; \
+    }; \
+    git init --quiet /src; \
+    git -C /src remote add origin https://github.com/gkostka/lwext4.git; \
+    git -C /src fetch --quiet --depth 1 origin "$pin"; \
+    git -C /src checkout --quiet FETCH_HEAD; \
+    test "$(git -C /src rev-parse HEAD)" = "$pin" || { \
+        echo "lwext4 is not at $pin" >&2; \
+        exit 1; \
+    }; \
+    git -C /src apply /build/fread-holes.patch
+# The `generic` flavour: host tooling, no embedded target. That is the branch
+# of lwext4's CMakeLists that sets BLOCKDEV_TYPE=linux, which builds the
+# file-backed block device the reporter opens an image through.
+RUN cd /src/build 2>/dev/null || mkdir -p /src/build; \
+    cd /src/build; \
+    cmake -G "Unix Makefiles" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DVERSION_MAJOR=1 -DVERSION_MINOR=0 -DVERSION_PATCH=0 -DVERSION=1.0.0 \
+        -DCMAKE_TOOLCHAIN_FILE=../toolchain/generic.cmake .. >/dev/null; \
+    make -j"$JOBS" >/dev/null
+# Installed by hand rather than by `make install`: lwext4's install rules ship
+# the generated config and the libraries but not the public headers or the block
+# device's, and the reporter needs all four.
+RUN set -eu; \
+    rm -rf /out/usr/local/include/lwext4; \
+    mkdir -p /out/usr/local/include/lwext4/generated /out/usr/local/lib; \
+    cp /src/include/*.h /out/usr/local/include/lwext4/; \
+    cp -r /src/include/misc /out/usr/local/include/lwext4/; \
+    cp /src/build/include/generated/ext4_config.h /out/usr/local/include/lwext4/generated/; \
+    cp /src/blockdev/linux/file_dev.h /out/usr/local/include/lwext4/; \
+    cp /src/build/src/liblwext4.a /src/build/blockdev/libblockdev.a /out/usr/local/lib/
+RUN test -s /out/usr/local/lib/liblwext4.a && test -s /out/usr/local/lib/libblockdev.a
+LABEL oracle.version="${pin} ${patch_sha256}"

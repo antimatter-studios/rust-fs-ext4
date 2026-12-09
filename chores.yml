@@ -503,6 +503,9 @@ tasks:
     cmds: ['scripts/tools.sh']
 
   fixtures:
+    # The oracle tar is built on the host, by scripts/oracle/build.sh,
+    # before the guest that only installs it is booted.
+    before: ['scripts/oracle/build.sh']
     desc: Build every test-disks/*.img fixture (kernel-made, in the fs-linux-test-harness VM)
     # Up to date while the recipe is unchanged and every image exists;
     # --force rebuilds. The VM comes down when the build ends, however
@@ -592,6 +595,9 @@ tasks:
       - 'bash ../rust-fs-core/scripts/test-floor.sh images 450'
 
   test:oracle:
+    # The oracle tar is built on the host, by scripts/oracle/build.sh,
+    # before the guest that only installs it is booted.
+    before: ['scripts/oracle/build.sh']
     desc: 'The driver writes, e2fsprogs reads back — every tool call made inside the harness VM'
     # --show-output keeps what each passing oracle test checked (the
     # `[oracle vm]` lines: every tool invocation, where it ran and its
@@ -617,12 +623,18 @@ tasks:
       - 'bash ../rust-fs-core/scripts/test-floor.sh oracle 140'
 
   test:kernel:
+    # The oracle tar is built on the host, by scripts/oracle/build.sh,
+    # before the guest that only installs it is booted.
+    before: ['scripts/oracle/build.sh']
     desc: Run both kernel oracle tiers
     cmds:
       - task: test:kernel-read
       - task: test:kernel-saves
 
   test:kernel-read:
+    # The oracle tar is built on the host, by scripts/oracle/build.sh,
+    # before the guest that only installs it is booted.
+    before: ['scripts/oracle/build.sh']
     desc: 'The driver writes, THE KERNEL reads back: our images loop-mounted by Linux in the guest'
     # The gap e2fsprogs cannot close: a volume it calls clean can still be
     # one Linux mounts differently. These tests write with the Rust API
@@ -679,12 +691,18 @@ tasks:
       - 'bash ../rust-fs-core/scripts/test-floor.sh kernel 31'
 
   test:kernel-saves:
+    # The oracle tar is built on the host, by scripts/oracle/build.sh,
+    # before the guest that only installs it is booted.
+    before: ['scripts/oracle/build.sh']
     desc: Run the kernel oracle tests that save inside the guest
     cmds:
       - '../rust-fs-core/scripts/tier.sh "test:kernel (saves in the guest)" kernel-saves 610 59000 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh kernel-saves) --show-output'
       - 'bash ../rust-fs-core/scripts/test-floor.sh kernel-saves 52'
 
   test:lwext4:
+    # The oracle tar is built on the host, by scripts/oracle/build.sh,
+    # before the guest that only installs it is booted.
+    before: ['scripts/oracle/build.sh']
     desc: 'CROSS-VALIDATION: lwext4 — a third implementation, built in the guest — reads what we wrote, and we read what it wrote'
     # WHY IT IS ITS OWN TIER AND NOT PART OF test:oracle. `oracle` means
     # e2fsprogs: one tool suite, one failure mode, one budget. lwext4 is a
@@ -737,6 +755,9 @@ tasks:
       - 'bash ../rust-fs-core/scripts/test-floor.sh wasm 4'
 
   guest-smoke:
+    # The oracle tar is built on the host, by scripts/oracle/build.sh,
+    # before the guest that only installs it is booted.
+    before: ['scripts/oracle/build.sh']
     desc: 'The harness guest boots, and this repo''s guest tooling answers (CI''s guest smoke)'
     # CI runs this in its `guest-smoke` job, and it is the thin check that
     # the in-guest path works: the guest boots, the e2fsprogs tools are
@@ -749,6 +770,9 @@ tasks:
       - scripts/guest-smoke.sh
 
   test:vm:
+    # The oracle tar is built on the host, by scripts/oracle/build.sh,
+    # before the guest that only installs it is booted.
+    before: ['scripts/oracle/build.sh']
     desc: 'The whole suite, compiled and run INSIDE the harness VM (how a Mac runs the Linux tests)'
     # LOCAL, AND NOT A CI JOB. The whole suite used to run in CI's `suite-in-vm`
     # job, and every test it ran already runs in CI's own jobs, so it repeated
@@ -808,6 +832,9 @@ tasks:
         bash ../rust-fs-core/scripts/test-floor.sh vm 1078
 
   test:
+    # The oracle tar is built on the host, by scripts/oracle/build.sh,
+    # before the guest that only installs it is booted.
+    before: ['scripts/oracle/build.sh']
     desc: 'Everything, exactly as CI runs it — natively on Linux, inside the VM anywhere else'
     # WE RUN THE LINUX TESTS ON LINUX. This host is Linux, so they run
     # here; on a Mac there is no ext4, no loop mount and no e2fsprogs
@@ -830,6 +857,9 @@ tasks:
         "{{.CHORE_EXE}}" test:native
 
   test:native:
+    # The oracle tar is built on the host, by scripts/oracle/build.sh,
+    # before the guest that only installs it is booted.
+    before: ['scripts/oracle/build.sh']
     desc: 'The suite on this (Linux) host: unit (debug), the oracles, the kernel oracles, everything else (release), the scripts'
     # Checks for the host tools and the fixtures FIRST and fails naming
     # the task that provides them, rather than letting several hundred
@@ -863,6 +893,9 @@ tasks:
       - test-disks/build-fixtures.sh --check
 
   test:suite:
+    # The oracle tar is built on the host, by scripts/oracle/build.sh,
+    # before the guest that only installs it is booted.
+    before: ['scripts/oracle/build.sh']
     desc: Run the remaining native suites in the test-opt profile
     cmds:
       - 'FS_EXT4_TEST_SKIP_DISK_WAIT=1 ../rust-fs-core/scripts/tier.sh "test:native (the rest of the suite, release)" suite 1680 130000 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh rest)'

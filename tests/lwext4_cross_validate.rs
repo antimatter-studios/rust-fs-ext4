@@ -692,43 +692,66 @@ fn one_flipped_data_byte_makes_the_two_disagree() {
 
 /// THE REVISION THE GUEST BUILDS IS THE REVISION THIS SUITE TALKS TO.
 ///
-/// `scripts/vm-setup.sh` builds lwext4 and stamps the commit it built;
-/// `tests/support/src/lwext4.rs` refuses a guest stamped with anything
-/// else. Both strings are written by hand, so this is what keeps them
-/// one string: a bump that touches only one of them fails here rather
-/// than leaving every lwext4 test failing to start in the harness.
+/// `scripts/oracle/lwext4.pin` names the commit and the patch's SHA-256;
+/// `scripts/vm-setup.sh` installs the prebuilt library stamped with both,
+/// and `tests/support/src/lwext4.rs` refuses a guest stamped with
+/// anything else. The pin is one declaration, so a bump that touches only
+/// one side fails here rather than leaving every lwext4 test failing to
+/// start in the harness.
 #[test]
 fn the_pin_the_guest_builds_is_the_pin_this_suite_requires() {
     let setup =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/vm-setup.sh"))
             .expect("read scripts/vm-setup.sh");
-    assert!(
-        setup.contains(&format!("LWEXT4_PIN={LWEXT4_PIN}")),
-        "scripts/vm-setup.sh does not build lwext4 at {LWEXT4_PIN}, which is the \
+    let declaration = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/scripts/oracle/lwext4.pin"
+    ))
+    .expect("read scripts/oracle/lwext4.pin");
+    let mut lines = declaration.lines();
+    let pinned = lines
+        .next()
+        .expect("scripts/oracle/lwext4.pin names no commit");
+    let recorded = lines
+        .next()
+        .expect("scripts/oracle/lwext4.pin records no patch SHA-256");
+    assert_eq!(
+        pinned, LWEXT4_PIN,
+        "scripts/oracle/lwext4.pin names {pinned}, not {LWEXT4_PIN}, which is the \
          revision tests/support/src/lwext4.rs requires of the guest"
+    );
+    assert!(
+        setup.contains("/scripts/oracle/lwext4.pin"),
+        "scripts/vm-setup.sh does not install the library the pin in \
+         scripts/oracle/lwext4.pin describes"
     );
     assert_eq!(
         LWEXT4_PIN.len(),
         40,
         "the lwext4 pin must be a full commit SHA, not a prefix or a branch: {LWEXT4_PIN}"
     );
-    // The patch's digest is recorded in the setup script so that editing
-    // the patch changes the script, which is what makes the harness
-    // re-provision. A digest left behind would fail setup in the guest;
-    // this says so on the host first.
+    // The patch's digest is recorded beside the pin so that editing the
+    // patch changes the pin file, which is what makes the container build
+    // and then the guest's install start over. A digest left behind would
+    // install a library the reporter was not built against; this says so
+    // on the host first.
     let patch = fs_ext4_test_support::read_small_file(format!(
         "{}/{LWEXT4_PATCH}",
         env!("CARGO_MANIFEST_DIR")
     ))
     .expect("read the lwext4 patch");
     let digest = sha256_hex(&patch);
-    assert!(
-        setup.contains(&format!("LWEXT4_PATCH_SHA256={digest}")),
-        "scripts/vm-setup.sh does not record the sha256 of {LWEXT4_PATCH} ({digest}); \
-         update LWEXT4_PATCH_SHA256 there"
+    assert_eq!(
+        recorded, digest,
+        "scripts/oracle/lwext4.pin records {recorded} for {LWEXT4_PATCH}, not {digest}"
     );
+    let container = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/scripts/oracle/Dockerfile.lwext4"
+    ))
+    .expect("read scripts/oracle/Dockerfile.lwext4");
     assert!(
-        setup.contains(&format!("LWEXT4_PATCH=\"$REPO/{LWEXT4_PATCH}\"")),
-        "scripts/vm-setup.sh does not apply {LWEXT4_PATCH}"
+        container.contains(&format!("COPY {LWEXT4_PATCH}")),
+        "scripts/oracle/Dockerfile.lwext4 does not apply {LWEXT4_PATCH}"
     );
 }
