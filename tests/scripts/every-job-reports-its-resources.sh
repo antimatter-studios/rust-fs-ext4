@@ -6,10 +6,12 @@
 # report is guarded by !cancelled() so the reading survives a failed job --
 # which is the run worth measuring.
 #
-# EVERY JOB WITH STEPS, not only the ones that run tests. A job's cost is not
-# predicted by its name: `fixtures` writes a 3 GiB image and runs no test, and
-# a guest job is not the only one that can hold 4 GiB. A job that calls
-# another workflow has no steps of its own, and is measured once where it runs.
+# EVERY JOB THAT CHECKS THE REPOSITORY OUT, not only the ones that run tests.
+# A job's cost is not predicted by its name: `fixtures` writes a 3 GiB image
+# and runs no test, and a guest job is not the only one that can hold 4 GiB.
+# A job that calls another workflow has no steps of its own, and a gate job
+# that only picks a runner has no checkout either, so neither can run the
+# scripts -- both are measured once where the work actually runs.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
@@ -25,6 +27,10 @@ for path in sorted(glob.glob('.github/workflows/*.yml')):
         if 'uses' in job:
             continue
         steps=job.get('steps') or []
+        # The scripts come from the checkout: without one there is nothing to run.
+        if not any(str(step.get('uses','')).startswith('actions/checkout') for step in steps):
+            continue
+
         text=' '.join(str(step.get('run','')) + ' ' + str(step.get('name','')) for step in steps)
         if 'job-memory.sh start' not in text:
             bad.append(f'{path} job {name}: no "Sample the memory the job holds" step')
