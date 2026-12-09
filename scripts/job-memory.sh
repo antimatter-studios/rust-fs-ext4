@@ -91,7 +91,14 @@ report)
     limit_mib="${2:-4096}"
     dir="$(cgroup_dir)"
     if [ -s "$state.pid" ]; then
-        kill "$(cat "$state.pid")" 2>/dev/null || true
+        # The sampler is setsid's, so its pid is also its process group, and
+        # it waits on its own `sleep`: a SIGTERM to the shell alone is
+        # handled only once that sleep returns, so the guard sometimes found
+        # the sampler still alive after the report ("not ok the sampler N
+        # outlived the report"). Term the group first, then the process on
+        # its own, for a runner where setsid made no new group.
+        kill -TERM -- "-$(cat "$state.pid")" 2>/dev/null ||
+            kill "$(cat "$state.pid")" 2>/dev/null || true
     fi
     if [ ! -r "$dir/memory.stat" ]; then
         echo "memory: no cgroup v2 memory figures at $dir; the job's memory is unknown"
