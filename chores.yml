@@ -381,6 +381,25 @@ tasks:
         tools fixtures check:native test:oracle test:kernel-read test:kernel-saves
         test:lwext4 test:suite test:scripts test:oracle-io cli:install test:staged-cli cli:package
         test:images guest-smoke tools:wasm test:wasm check:semver check:msrv
+        dependencies resources
+
+  dependencies:
+    desc: 'Every direct dependency is at its newest published release'
+    # The are-dependency-updated job runs this, and the unit job runs it too,
+    # so a stale Cargo.lock fails one command in both. `cargo update
+    # --dry-run` writes nothing.
+    cmds: ['bash scripts/check-dependencies.sh']
+
+  resources:
+    desc: 'What the job held: its cgroup memory peak and the bytes it read and wrote'
+    # A step of its own, so the report is the last thing the job does and it
+    # still runs when an earlier step failed. The task's commands are the
+    # job's own three lines, which is what prove compares against.
+    cmds:
+      - |
+        set -o pipefail
+        mkdir -p tmp/logs
+        scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
 
   check:ci-plan:
     desc: Check the CI profile planner and verdict
