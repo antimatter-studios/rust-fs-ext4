@@ -1859,7 +1859,7 @@ fn the_release_gate_is_the_ci_workflow_itself() {
     let path = workflow_path("release.yml");
     let text = read_or_panic(&path);
     let document = load_document(&text, &path);
-    let gate = job(&document, "gate", &path);
+    let gate = job(&document, "ci", &path);
     let uses = field(gate, "uses")
         .and_then(Yaml::as_str)
         .unwrap_or_else(|| panic!("release jobs.gate must call ci.yml with `uses:`"));
@@ -1922,7 +1922,7 @@ fn the_release_gate_is_the_ci_workflow_itself() {
             .flatten()
         {
             let run = run_of(step);
-            if name != "gate" {
+            if name != "ci" {
                 assert!(
                     !chore_invocations(run)
                         .iter()
@@ -1976,7 +1976,7 @@ fn the_release_gate_is_the_ci_workflow_itself() {
         assert!(
             needs_of(job(&document, shipping, &path))
                 .iter()
-                .any(|n| n == "gate"),
+                .any(|n| n == "ci"),
             "release jobs.{shipping} must need jobs.gate: nothing ships untested"
         );
     }
@@ -2063,7 +2063,7 @@ fn the_release_tarball_is_packaged_by_core_release_cli_workflow_at_a_pinned_sha(
         );
     }
     let needs = needs_of(cli);
-    for needed in ["gate", "publish"] {
+    for needed in ["ci", "publish"] {
         assert!(
             needs.iter().any(|n| n == needed),
             "release jobs.cli must need jobs.{needed}: nothing ships untested or unpublished"

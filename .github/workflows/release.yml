@@ -65,8 +65,8 @@ jobs:
   # `chore lint` and `chore test`, beside a Swatinem cache CI does not use.
   # A release gate weaker than the branch gate is worse than none, because
   # it still reports green.
-  gate:
-    name: branch gate
+  ci:
+    name: branch CI
     # After the tag check, so a tag that disagrees with the manifest stops
     # before the expensive re-test rather than after it.
     needs: verify-tag
@@ -95,7 +95,7 @@ jobs:
   # antimatter-studios/rust-fs-ext4 --signer-workflow
   # antimatter-studios/rust-fs-core/.github/workflows/release-cli.yml`.
   cli:
-    needs: [gate, publish]
+    needs: [ci, publish]
     permissions:
       contents: write
       id-token: write
@@ -106,7 +106,7 @@ jobs:
       toolchain: 1.95.0
 
   publish-gate:
-    needs: gate
+    needs: ci
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -117,7 +117,7 @@ jobs:
 
   publish:
     name: publish to crates.io
-    needs: [gate, publish-gate]
+    needs: [ci, publish-gate]
     runs-on: ${{ needs.publish-gate.outputs.runner }}
     environment: release
     permissions:
