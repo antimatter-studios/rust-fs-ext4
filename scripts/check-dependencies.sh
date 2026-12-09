@@ -28,7 +28,7 @@ out="$(cargo update "${args[@]}" --dry-run 2>&1)" || {
     exit 1
 }
 
-stale="$(grep -E '^[[:space:]]+Updating ' <<<"$out" || true)"
+stale="$(grep -E '^[[:space:]]+Updating [^ ]+ v[0-9][^ ]* -> v[0-9]' <<<"$out" || true)"
 if [ -n "$stale" ]; then
     printf '%s\n' "$stale" | sed 's/^[[:space:]]*//' >&2
     for package in "${watched[@]}"; do
