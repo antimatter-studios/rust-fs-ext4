@@ -48,8 +48,17 @@ jobs:
     outputs:
       runner: ${{ steps.pick.outputs.runner }}
     steps:
+      # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
+      # step, and the report at the end stops it.
+      - name: Sample the memory the job holds
+        run: scripts/job-memory.sh start
       - id: pick
         run: runner-gate pick linux-x64
+      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
+      # reading worth having is the one from the run that went wrong.
+      - name: Report what the job held
+        if: ${{ !cancelled() }}
+        run: bash scripts/report-peak-memory.sh
 
   fuzz:
     name: fuzz the superblock, inode, directory and journal decoders
@@ -57,6 +66,10 @@ jobs:
     runs-on: ${{ needs.fuzz-gate.outputs.runner }}
     timeout-minutes: 90
     steps:
+      # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
+      # step, and the report at the end stops it.
+      - name: Sample the memory the job holds
+        run: scripts/job-memory.sh start
       - uses: actions/checkout@v4
 
       # The siblings come through `chore`, at the refs pinned in
@@ -124,3 +137,8 @@ jobs:
           path: fuzz/artifacts/
           if-no-files-found: ignore
           retention-days: 90
+      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
+      # reading worth having is the one from the run that went wrong.
+      - name: Report what the job held
+        if: ${{ !cancelled() }}
+        run: bash scripts/report-peak-memory.sh
