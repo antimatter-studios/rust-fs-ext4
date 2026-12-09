@@ -283,6 +283,13 @@ jobs:
     runs-on: ${{ needs.are-dependency-updated-gate.outputs.runner }}
     timeout-minutes: 15
     steps:
+      # WHAT THIS JOB HELD, memory and disk: the sampler outlives every
+      # step, and the report at the end stops it.
+      - name: Sample the memory the job holds
+        run: scripts/job-memory.sh start
+      - name: Report what the job held
+        if: ${{ !cancelled() }}
+        run: bash scripts/report-peak-memory.sh
       - uses: actions/checkout@v4
       - name: C toolchain for the gated runner
         if: runner.environment == 'self-hosted'

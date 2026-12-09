@@ -3,9 +3,10 @@
 #
 # Every CI job has 4 GiB, guest included: QEMU, its virtiofsd, the build and
 # the tests together. The Ryzen runners are pods whose cgroup is capped at
-# exactly that, so the job's own cgroup is the measurement. `start`, as a
-# job's first step, leaves a sampler behind; `report`, as its last (with
-# `if: always()`), stops it and prints one block:
+# exactly that, so the job's own cgroup is the measurement. `start`, right
+# after the job's `actions/checkout` (the step that provides this script),
+# leaves a sampler behind; `report`, as its last step (with `if: always()`),
+# stops it and prints one block:
 #
 #   memory: limit 4096 MiB; held at most 2104 MiB (anon 1980, shmem 12, kernel 112), sampled every 2 s
 #   memory: cgroup peak 4096 MiB including reclaimable page cache; 0 OOM kills, 3 times at the limit
@@ -17,8 +18,10 @@
 # judged.
 #
 # `report` fails when a process was OOM-killed or what the job held passed
-# LIMIT_MIB (default 4096). Where no cgroup v2 memory files can be read it
-# says so and passes: the figure is unknown, not over.
+# its limit: LIMIT_MIB when given, otherwise the job's own cgroup
+# `memory.max`. A runner that sets no cap has no budget to breach, and this
+# probes rather than inventing one. Where no cgroup v2 memory files can be
+# read it says so and passes: the figure is unknown, not over.
 #
 # JOB_MEMORY_CGROUP names the cgroup directory (the tests use a fake one);
 # JOB_MEMORY_STATE the file the sampler keeps its peak in; JOB_MEMORY_INTERVAL
@@ -88,7 +91,7 @@ start)
     echo "memory: sampling $dir every ${interval} s"
     ;;
 report)
-    limit_mib="${2:-4096}"
+    limit_mib="${2:-}"
     dir="$(cgroup_dir)"
     if [ -s "$state.pid" ]; then
         # The sampler is setsid's, so its pid is also its process group, and
@@ -115,6 +118,12 @@ report)
     oom_kills="$(awk '$1 == "oom_kill" { print $2 }' "$dir/memory.events" 2>/dev/null)"
     at_max="$(awk '$1 == "max" { print $2 }' "$dir/memory.events" 2>/dev/null)"
     case "$max" in max | '') shown_max="none" ;; *) shown_max="$(($max / 1048576)) MiB" ;; esac
+    if [ -z "$limit_mib" ]; then
+        case "$max" in
+        max | '') limit_mib="" ;;
+        *) limit_mib="$(($max / 1048576))" ;;
+        esac
+    fi
     case "$peak" in '' | *[!0-9]*) shown_peak="unknown" ;; *) shown_peak="$(($peak / 1048576)) MiB" ;; esac
     held_line="memory: cgroup limit $shown_max; held at most $(mib "$total") MiB (anon $(mib "$anon"), shmem $(mib "$shmem"), kernel $(mib "$kernel")), sampled every ${interval} s"
     peak_line="memory: cgroup peak $shown_peak including reclaimable page cache; ${oom_kills:-0} OOM kills, ${at_max:-0} times at the limit"
@@ -130,7 +139,7 @@ report)
         echo "memory: a process in this job was killed for want of memory" >&2
         status=1
     fi
-    if [ "$(mib "$total")" -gt "$limit_mib" ]; then
+    if [ -n "$limit_mib" ] && [ "$(mib "$total")" -gt "$limit_mib" ]; then
         echo "memory: the job held $(mib "$total") MiB, over its $limit_mib MiB (#855)" >&2
         status=1
     fi
