@@ -208,7 +208,7 @@ ALLOW = [
     ("tests/oracle_verdicts.rs", r"ext4_mount", "quotes that library's report"),
     ("tests/support/src/lwext4.rs", r"ext4_mount", "quotes that library's report"),
     ("tests/support/src/verdict.rs", r"ext4_mount", "parses that library's report"),
-    ("scripts/vm-setup.sh", r"ext4_config", "a header that library's build generates"),
+    ("scripts/oracle/Dockerfile.lwext4", r"ext4_config", "a header that library's build generates"),
 
     # Tool output, quoted as the tool prints it.
     ("tests/oracle-reports/*", r"ext2fs_open2|ext4_mount",

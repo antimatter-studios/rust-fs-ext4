@@ -15,6 +15,12 @@ set -euo pipefail
 HARNESS=../fs-linux-test-harness/scripts/vm.sh
 LOG=tmp/logs/guest-smoke.log
 
+# THE ORACLE TAR IS BUILT HERE, ON THE HOST, before the guest that only
+# installs it boots: scripts/vm-setup.sh never compiles it. CI's guest
+# smoke job runs this script directly, so this is what makes the tar exist
+# there, and it is the same command a workstation runs.
+scripts/oracle/build.sh
+
 fail() { echo "guest-smoke: $1" >&2; exit 1; }
 
 smoke() {

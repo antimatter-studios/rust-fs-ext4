@@ -36,7 +36,8 @@ use crate::verdict::{Judged, Verdict};
 /// The lwext4 revision the guest builds, and the only one this module
 /// will talk to.
 ///
-/// IT IS ALSO IN `scripts/vm-setup.sh`, which does the building, and
+/// IT IS ALSO IN `scripts/oracle/lwext4.pin`, which the container build
+/// and `scripts/vm-setup.sh` both read, and
 /// `tests/lwext4_cross_validate.rs` fails if the two strings differ. A
 /// pin recorded in one place and acted on in another is a pin that
 /// drifts; this way a bump has to be made twice or not at all.

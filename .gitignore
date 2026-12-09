@@ -40,3 +40,4 @@ test-disks/test-run/
 # A local [patch] of rust-fs-core onto the sibling checkout
 # (docs/developing-against-core.md). Never committed.
 /.cargo/config.toml
+.oracle/
