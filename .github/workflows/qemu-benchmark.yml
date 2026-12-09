@@ -62,13 +62,13 @@ jobs:
     runs-on: ${{ needs.x64-gate.outputs.runner }}
     timeout-minutes: ${{ inputs.workload == 'full' && 180 || 30 }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
       - uses: ./.github/actions/qemu-benchmark
         with:
           arch: x86_64
@@ -106,13 +106,13 @@ jobs:
     runs-on: ${{ needs.arm64-gate.outputs.runner }}
     timeout-minutes: ${{ inputs.workload == 'full' && 180 || 30 }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
       - uses: ./.github/actions/qemu-benchmark
         with:
           arch: aarch64
@@ -150,13 +150,13 @@ jobs:
     needs: [x64, arm64, report-gate]
     runs-on: ${{ needs.report-gate.outputs.runner }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: qemu-*

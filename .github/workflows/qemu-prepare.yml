@@ -61,13 +61,13 @@ jobs:
     runs-on: ${{ needs.environment-gate.outputs.runner }}
     timeout-minutes: 20
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
       - name: Install chore and fetch pinned provisioning inputs
         run: |
           bash scripts/ci-install-chore.sh
@@ -127,13 +127,13 @@ jobs:
     runs-on: ${{ needs.prepare-gate.outputs[matrix.arch] }}
     timeout-minutes: ${{ inputs.workload == 'full' && 180 || 45 }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
       - name: Publish native ARM64 environment before ARM64 preparation
         if: matrix.arch == 'aarch64'
         env:

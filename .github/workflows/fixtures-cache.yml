@@ -53,11 +53,11 @@ jobs:
     runs-on: ${{ needs.save-gate.outputs.runner }}
     timeout-minutes: 60
     steps:
+      - uses: actions/checkout@v4
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - name: The fixtures key
         id: key
         run: echo "key=$(scripts/fixtures-key.sh)" >> "$GITHUB_OUTPUT"

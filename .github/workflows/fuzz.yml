@@ -57,6 +57,7 @@ jobs:
     runs-on: ${{ needs.fuzz-gate.outputs.runner }}
     timeout-minutes: 90
     steps:
+      - uses: actions/checkout@v4
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
