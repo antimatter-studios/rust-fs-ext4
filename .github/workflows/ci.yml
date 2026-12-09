@@ -299,7 +299,10 @@ jobs:
         run: bash scripts/check-dependencies.sh
       - name: Report what the job held
         if: ${{ !cancelled() }}
-        run: bash scripts/report-peak-memory.sh
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
 
   unit-gate:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft

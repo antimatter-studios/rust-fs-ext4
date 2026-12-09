@@ -3980,7 +3980,14 @@ fn every_declaration_of_the_am_fs_core_pin_names_the_same_version() {
         }
     }
 
-    let agreed = &declared[0].2;
+    // A manifest names a range (`0`, never `=0.5.1`: the lock is the one
+    // place a version is written), so the release every other declaration
+    // is compared with is the first one that names a whole release.
+    let first = declared
+        .iter()
+        .find(|(_, _, v)| v.split('.').count() == 3)
+        .expect("a lock file or FS_CORE_REF names a whole rust-fs-core release");
+    let agreed = &first.2;
     let disagreeing: Vec<String> = declared
         .iter()
         .filter(|(_, _, v)| !same_release(v, agreed))
@@ -3992,18 +3999,18 @@ fn every_declaration_of_the_am_fs_core_pin_names_the_same_version() {
          {}: {} says {agreed}, but {disagreeing:?}. A bump has to move every \
          one of them; the one left behind keeps building against a release \
          the rest of the crate has moved past, and nothing else says so.",
-        declared[0].0,
-        declared[0].1,
+        first.0,
+        first.1,
     );
 }
 
 /// Whether two declarations name the same release: equal, or one is a
-/// manifest's `major.minor` requirement (`0.5`, which cargo reads as
-/// `^0.5`) and the other a release of that line (`0.5.0`), as the lock and
-/// `FS_CORE_REF` name it.
+/// manifest's `major` or `major.minor` requirement (`0` or `0.5`, which
+/// cargo reads as `^0` and `^0.5`) and the other a release it admits
+/// (`0.5.0`), as the lock and `FS_CORE_REF` name it.
 fn same_release(a: &str, b: &str) -> bool {
     let line = |short: &str, long: &str| {
-        short.split('.').count() == 2
+        short.split('.').count() < 3
             && long
                 .strip_prefix(short)
                 .is_some_and(|rest| rest.starts_with('.'))
@@ -4014,6 +4021,8 @@ fn same_release(a: &str, b: &str) -> bool {
 #[test]
 fn a_minor_requirement_names_the_releases_of_its_line() {
     assert!(same_release("0.5", "0.5.0"));
+    assert!(same_release("0", "0.5.2"));
+    assert!(!same_release("0", "1.0.0"));
     assert!(same_release("0.5.3", "0.5"));
     assert!(same_release("0.5.0", "0.5.0"));
     assert!(!same_release("0.5", "0.50.0"));
@@ -4033,13 +4042,16 @@ const CORE_WITH_TREE_SOURCE: [u64; 3] = [0, 3, 15];
 /// 0.3.14 carries only `FileSource` and single-file export, so
 /// recursive export cannot be wired against it without copying the
 /// shared engine into this driver (#570).
+///
+/// Cargo.toml names a range, so the release built is the one Cargo.lock
+/// resolved (every build is `--locked`).
 #[test]
 fn the_rust_fs_core_pin_carries_the_shared_tree_source() {
     let root = manifest_dir();
-    let (_, pinned) = am_fs_core_versions_declared(&read_or_panic(&root.join("Cargo.toml")))
+    let (_, pinned) = am_fs_core_versions_declared(&read_or_panic(&root.join("Cargo.lock")))
         .into_iter()
         .next()
-        .expect("Cargo.toml declares the rust-fs-core pin");
+        .expect("Cargo.lock resolves rust-fs-core");
     let parts: Vec<u64> = pinned
         .split('.')
         .map(|p| p.parse().expect("the rust-fs-core pin is numeric"))

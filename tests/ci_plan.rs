@@ -18,7 +18,7 @@
 
 use std::path::PathBuf;
 
-const ALL: [&str; 11] = [
+const ALL: [&str; 12] = [
     "changes",
     "unit",
     "fixtures",
@@ -30,6 +30,7 @@ const ALL: [&str; 11] = [
     "msrv",
     "cli",
     "provenance",
+    "are-dependency-updated",
 ];
 const FULL_ONLY: [&str; 6] = [
     "fixtures",
@@ -168,7 +169,14 @@ fn a_full_run_never_accepts_a_skipped_quick_job() {
     let text = guard();
     assert_eq!(
         list(&text, "\nQUICK=(", ')'),
-        names(&["changes", "unit", "semver", "msrv", "provenance"])
+        names(&[
+            "changes",
+            "unit",
+            "semver",
+            "msrv",
+            "provenance",
+            "are-dependency-updated"
+        ])
     );
     assert_guard_grades(&[
         "for job in \"${QUICK[@]}\"; do\n  expect fail \"full run with $job skipped\" full true full true \"$job\" skipped",

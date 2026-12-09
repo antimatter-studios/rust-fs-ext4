@@ -297,8 +297,9 @@ vars:
   # v0.4.2 is that release building on Rust 1.89, as this crate's msrv needs.
   # v0.4.3 has `cli::listing`: the arguments, defaults and bound-reached error
   # `ls --recursive` shares with every driver (rust-fs-core#406).
-  # v0.5.1 has the three API layers (`layers` feature, rust-fs-core#454).
-  FS_CORE_REF: v0.5.1
+  # v0.5.1 has the three API layers (`layers` feature, rust-fs-core#454);
+  # v0.5.2 is the newest release, the one Cargo.lock resolves.
+  FS_CORE_REF: v0.5.2
   # Core #524 supplies the shared prove runner and includes #557's budget tolerance.
   FS_CORE_SCRIPTS_REF: e878ed74774e44559f93dbf0e29bd9ae2bea2fed
   LINUX_HARNESS_URL: https://github.com/antimatter-studios/fs-linux-test-harness.git

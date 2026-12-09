@@ -20,10 +20,10 @@ fail() {
   echo "FAIL: $*" >&2
 }
 
-ALL=(changes unit fixtures test test-arm64 guest-smoke wasm semver msrv cli provenance)
+ALL=(changes unit fixtures test test-arm64 guest-smoke wasm semver msrv cli provenance are-dependency-updated)
 FULL_ONLY=(fixtures test test-arm64 guest-smoke wasm cli)
 VM_ONLY=(fixtures test test-arm64 guest-smoke)
-QUICK=(changes unit semver msrv provenance)
+QUICK=(changes unit semver msrv provenance are-dependency-updated)
 
 in_list() {
   local x="$1" y
@@ -131,7 +131,7 @@ expect fail "code maybe" full maybe full true
 
 # a gate job that failed or was cancelled fails the verdict, even when every
 # job it gates reads as accepted
-all_ok="changes unit fixtures test test-arm64 guest-smoke wasm semver msrv cli provenance"
+all_ok="changes unit fixtures test test-arm64 guest-smoke wasm semver msrv cli provenance are-dependency-updated"
 for result in failure cancelled; do
   checks=$((checks + 1))
   if { for j in $all_ok; do echo "$j success"; done; echo "unit-gate $result"; } |
