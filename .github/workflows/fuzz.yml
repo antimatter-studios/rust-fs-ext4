@@ -37,6 +37,9 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # The privilege prefix core's `scripts/ci-ensure-packages.sh --via` takes:
+  # this job runs as a user with passwordless sudo.
+  CI_APT_WRAPPER: sudo
 
 jobs:
   fuzz-gate:
@@ -55,19 +58,20 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - name: C toolchain for the gated runner
-        if: runner.environment == 'self-hosted'
-        run: bash scripts/ci-ensure-packages.sh --via sudo build-essential
 
       # The siblings come through `chore`, at the refs pinned in
       # chores.yml, the same way ci.yml gets them -- rather than a
       # second place that says which version of rust-fs-core this
-      # repository builds against.
+      # repository builds against. Core's package guard below is the one
+      # copy, run in place from that sibling.
       - name: Install chore
         uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
         if: runner.os != 'Windows'
       - name: chore siblings
         run: chore siblings
+      - name: C toolchain for the gated runner
+        if: runner.environment == 'self-hosted'
+        run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
 
       # Nightly, not the pin in rust-toolchain.toml. cargo-fuzz needs
       # `-Z sanitizer`, which stable does not have. The explicit

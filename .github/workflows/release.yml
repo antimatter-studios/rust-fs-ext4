@@ -22,6 +22,9 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CHORE_VERSION: "0.11.0"
+  # The privilege prefix core's `scripts/ci-ensure-packages.sh --via` takes:
+  # the publish job runs as a user with passwordless sudo.
+  CI_APT_WRAPPER: sudo
   # No FLTH_RESOURCE_PROFILE. It sized the harness guest this workflow
   # booted for the test job; no job here boots one now, and the called gate
   # brings the env ci.yml declares.
@@ -128,19 +131,20 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-      - name: C toolchain for the gated runner
-        if: runner.environment == 'self-hosted'
-        run: bash scripts/ci-ensure-packages.sh --via sudo build-essential
-
       # rust-fs-core's scripts, at the ref chores.yml pins (read from there
       # rather than restated; chore itself has no build for every runner
-      # this job uses).
+      # this job uses). Core's package guard below is the one copy, run in
+      # place from this sibling.
       - name: clone rust-fs-core sibling
         shell: bash
         run: |
           set -euo pipefail
           pin() { sed -n "s/^  $1: *//p" chores.yml | tr -d '\r'; }
           git clone --depth 1 --branch "$(pin FS_CORE_REF)" "$(pin FS_CORE_URL)" ../rust-fs-core
+
+      - name: C toolchain for the gated runner
+        if: runner.environment == 'self-hosted'
+        run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
 
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable, 2026-09-27
         with:

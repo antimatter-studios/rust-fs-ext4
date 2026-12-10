@@ -61,11 +61,19 @@ packages() {
 }
 
 install_linux() {
-    local pkgs prefix=()
+    local pkgs prefix=() core="$REPO/../rust-fs-core/scripts/ci-ensure-packages.sh"
     # shellcheck disable=SC2046  # one word per package
     pkgs="$(packages 2 $(missing))"
     if ! command -v apt-get >/dev/null 2>&1; then
         echo "tools: no apt-get on this Linux host; install with its package manager: $pkgs" >&2
+        exit 1
+    fi
+    # rust-fs-core's one copy of the package install, run in place from the
+    # sibling; this repository carries none (#599 in rust-fs-core).
+    if [ ! -f "$core" ]; then
+        echo "tools: the rust-fs-core sibling is not checked out, and its" >&2
+        echo "       scripts/ci-ensure-packages.sh installs these packages." >&2
+        echo "       Run 'chore siblings' first." >&2
         exit 1
     fi
     if (( EUID != 0 )); then
@@ -73,7 +81,7 @@ install_linux() {
     fi
     echo "tools: installing with apt-get: $pkgs"
     # shellcheck disable=SC2086  # the package list splits into words
-    bash "$REPO/scripts/ci-ensure-packages.sh" "${prefix[@]}" $pkgs
+    bash "$core" "${prefix[@]}" $pkgs
 }
 
 gap="$(missing)"
