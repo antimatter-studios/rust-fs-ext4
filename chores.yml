@@ -306,7 +306,11 @@ vars:
   # v0.5.2 is the newest release, the one Cargo.lock resolves.
   FS_CORE_REF: v0.5.2
   # Core #524 supplies the shared prove runner and includes #557's budget tolerance.
-  FS_CORE_SCRIPTS_REF: 8363514b6564b271cd72a6c845c91e2e62f7e6d4
+  # 33212d4 is `latest` (v0.5.2 plus core's CI-only changes), whose
+  # scripts/ci-ensure-packages.sh is the one copy of the package install every
+  # job runs in place (#599). It is a release ref, not a branch: `latest` moves
+  # by itself, so the commit it named on the day is written here.
+  FS_CORE_SCRIPTS_REF: 33212d41df9e2d62ad3f5f14484e4a30b1857069
   LINUX_HARNESS_URL: https://github.com/antimatter-studios/fs-linux-test-harness.git
   # v0.3.0 is the release with `vm.sh session`, which the test runner runs
   # cargo through so a run ends however its command ends; v0.2.0 answers it

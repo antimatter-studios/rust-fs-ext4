@@ -23,16 +23,37 @@ rust_args = {
 }
 c_jobs = {*rust_args, "fixtures", "msrv", "provenance"}
 faults = []
+
+
+def core_checkout(steps):
+    """The step that puts ../rust-fs-core on disk, whichever way it does."""
+    for i, step in enumerate(steps):
+        if step.get("run", "").strip() == "chore siblings":
+            return i
+        if step.get("name") == "clone rust-fs-core sibling":
+            return i
+    return -1
+
+
 for name in sorted(c_jobs):
     steps = jobs[name]["steps"]
     runs = [step.get("run", "") for step in steps]
     package_steps = [
-        run.replace('"$CI_APT_WRAPPER"', package_wrapper)
-        for step, run in zip(steps, runs) if "if" not in step
+        (i, run.replace('"$CI_APT_WRAPPER"', package_wrapper))
+        for i, step, run in zip(range(len(steps)), steps, runs) if "if" not in step
     ]
-    if sum(re.fullmatch(r"bash scripts/ci-ensure-packages\.sh --via [a-z]+ build-essential$", run)
-           is not None for run in package_steps) != 1 or any("apt-get" in run for run in runs):
-        faults.append(f"{name}: use the package guard once before building")
+    guards = [
+        i for i, run in package_steps
+        if re.fullmatch(r"bash \.\./rust-fs-core/scripts/ci-ensure-packages\.sh --via [a-z]+ build-essential", run)
+    ]
+    # Core's one copy, run in place after the job's core checkout: the path it
+    # names is the sibling `chore siblings` (or the job's clone) put there.
+    if len(guards) != 1:
+        faults.append(f"{name}: run core's package guard once before building")
+    elif not 0 <= core_checkout(steps) < guards[0]:
+        faults.append(f"{name}: run core's package guard after the core checkout")
+    if any("apt-get" in run for run in runs):
+        faults.append(f"{name}: install packages itself")
     if any(str(step.get("uses", "")).startswith("dtolnay/rust-toolchain@")
            for step in steps):
         faults.append(f"{name}: redundant Rust toolchain action")

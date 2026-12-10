@@ -181,7 +181,8 @@ jobs:
       - name: chore siblings
         run: chore siblings
       - name: Ensure the prove guard's YAML parser
-        run: python3 -c 'import yaml' 2>/dev/null || bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" python3-yaml
+        # Core's one copy, run in place from the sibling above.
+        run: python3 -c 'import yaml' 2>/dev/null || bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" python3-yaml
       - name: Check that prove covers Linux CI
         run: chore check:prove
       - name: Check prove failure and output budgets
@@ -288,9 +289,22 @@ jobs:
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
+      # Core's scripts, at the ref chores.yml pins (read from there rather
+      # than restated): the package guard below is core's one copy.
+      - name: clone rust-fs-core sibling
+        shell: bash
+        run: |
+          set -euo pipefail
+          pin() { sed -n "s/^  $1: *//p" chores.yml | tr -d '\r'; }
+          # A commit, so it is fetched rather than cloned by branch: `--branch`
+          # takes a ref name, and `chore siblings` reads this pin the same way.
+          git init --quiet ../rust-fs-core
+          git -C ../rust-fs-core remote add origin "$(pin FS_CORE_URL)"
+          git -C ../rust-fs-core fetch --quiet origin "$(pin FS_CORE_SCRIPTS_REF)"
+          git -C ../rust-fs-core checkout --quiet FETCH_HEAD
       - name: C toolchain for the gated runner
         if: runner.environment == 'self-hosted'
-        run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
+        run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -325,8 +339,6 @@ jobs:
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - name: Ensure C toolchain packages
-        run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
         uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
         if: runner.os != 'Windows'
@@ -334,6 +346,8 @@ jobs:
         # rust-fs-core (for its scripts) and fs-linux-test-harness, at
         # the refs pinned in chores.yml.
         run: chore siblings
+      - name: Ensure C toolchain packages
+        run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install pinned Rust
         run: scripts/ci-install-rust.sh --component rustfmt --component clippy
       # restore-keys: any Cargo.lock change (fuzz/Cargo.lock included) misses
@@ -499,15 +513,15 @@ jobs:
             touch test-disks/*.img
             echo "the fixtures came from the cache; nothing to build"
           fi
-      - name: Ensure C toolchain packages
-        # NOT GATED ON THE CACHE, deliberately: the package guard is what
-        # makes the build below possible, and tests/scripts/test-ci-build-setup.sh
-        # requires exactly one ungated guard in this job.
-        run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
         uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
       - name: chore siblings
         run: chore siblings
+      - name: Ensure C toolchain packages
+        # NOT GATED ON THE CACHE, deliberately: the package guard is what
+        # makes the build below possible, and tests/scripts/test-ci-build-setup.sh
+        # requires exactly one ungated guard in this job.
+        run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Upstream virtiofsd 1.14.0
         # Ubuntu 24.04 packages virtiofsd 1.10.0, which never answers a
         # non-UTF-8 xattr name (fs-linux-test-harness #274). The tag must
@@ -574,13 +588,13 @@ jobs:
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - name: Ensure C toolchain packages
-        run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
         uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
         if: runner.os != 'Windows'
       - name: chore siblings
         run: chore siblings
+      - name: Ensure C toolchain packages
+        run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install pinned Rust
         run: scripts/ci-install-rust.sh --component rustfmt --component clippy
       - name: Before Cargo cache restore
@@ -696,13 +710,13 @@ jobs:
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - name: Ensure C toolchain packages
-        run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
         uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
         if: runner.os != 'Windows'
       - name: chore siblings
         run: chore siblings
+      - name: Ensure C toolchain packages
+        run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install pinned Rust
         run: scripts/ci-install-rust.sh --component rustfmt --component clippy
       - name: Cache cargo
@@ -852,13 +866,13 @@ jobs:
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - name: Ensure C toolchain packages
-        run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
         uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
         if: runner.os != 'Windows'
       - name: chore siblings
         run: chore siblings
+      - name: Ensure C toolchain packages
+        run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install pinned Rust
         run: scripts/ci-install-rust.sh --target wasm32-unknown-unknown
       - name: Install Node
@@ -935,14 +949,14 @@ jobs:
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - name: C toolchain for the gated runner
-        if: runner.environment == 'self-hosted'
-        run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
         uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
         if: runner.os != 'Windows'
       - name: chore siblings
         run: chore siblings
+      - name: C toolchain for the gated runner
+        if: runner.environment == 'self-hosted'
+        run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Read the pinned toolchain
         id: pin
         run: sed -n 's/^channel = "\(.*\)"$/toolchain=\1/p' rust-toolchain.toml >> "$GITHUB_OUTPUT"
@@ -1014,13 +1028,13 @@ jobs:
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - name: Ensure C toolchain packages
-        run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
         uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
         if: runner.os != 'Windows'
       - name: chore siblings
         run: chore siblings
+      - name: Ensure C toolchain packages
+        run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Ensure rustup for the MSRV check
         run: scripts/ci-install-rust.sh --rustup-only
       - name: Cache cargo
@@ -1071,13 +1085,13 @@ jobs:
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - name: Ensure C toolchain packages
-        run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
         uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
         if: runner.os != 'Windows'
       - name: chore siblings
         run: chore siblings
+      - name: Ensure C toolchain packages
+        run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install pinned Rust
         run: scripts/ci-install-rust.sh
       - name: Cache cargo
@@ -1149,8 +1163,21 @@ jobs:
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
+      # Core's scripts, at the ref chores.yml pins (read from there rather
+      # than restated): the package guard below is core's one copy.
+      - name: clone rust-fs-core sibling
+        shell: bash
+        run: |
+          set -euo pipefail
+          pin() { sed -n "s/^  $1: *//p" chores.yml | tr -d '\r'; }
+          # A commit, so it is fetched rather than cloned by branch: `--branch`
+          # takes a ref name, and `chore siblings` reads this pin the same way.
+          git init --quiet ../rust-fs-core
+          git -C ../rust-fs-core remote add origin "$(pin FS_CORE_URL)"
+          git -C ../rust-fs-core fetch --quiet origin "$(pin FS_CORE_SCRIPTS_REF)"
+          git -C ../rust-fs-core checkout --quiet FETCH_HEAD
       - name: Ensure C toolchain packages
-        run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
+        run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
         uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
         if: runner.os != 'Windows'

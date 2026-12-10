@@ -19,7 +19,7 @@ jobs = yaml.safe_load(Path(".github/workflows/ci.yml").read_text())["jobs"]
 runner = "bash ../rust-fs-core/scripts/prove.sh "
 chore = re.compile(r"chore ([\w:-]+)")
 # These commands only provision the CI runner. The workflow supplies the package wrapper.
-package_setup = 'bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER"'
+package_setup = 'bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER"'
 setup = {
     "chore siblings",
     f"{package_setup} build-essential",
@@ -37,6 +37,10 @@ ci_only = {
     ("test", "Make the runner's own e2fsprogs unusable"),  # Poison system binaries on CI only.
     ("ci-ok", "Every job ran and succeeded"),  # Aggregate GitHub job results.
     ("semver", "pin"),  # Read the pinned toolchain for the Rust install step (#676).
+    # A job that installs no chore checks core out itself, for the package
+    # guard; a prove run gets it through `chore siblings`.
+    ("are-dependency-updated", "clone rust-fs-core sibling"),
+    ("provenance", "clone rust-fs-core sibling"),
     # Fixtures travel between CI jobs as one sparse tarball (#733); a local
     # run builds them in place with `chore fixtures`, which prove runs.
     ("fixtures", "Pack fixtures with their sparse extents"),
