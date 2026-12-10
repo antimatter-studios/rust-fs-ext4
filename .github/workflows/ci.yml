@@ -456,7 +456,6 @@ jobs:
         run: bash scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install chore
         uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
-        if: runner.os != 'Windows'
       - name: chore siblings
         run: chore siblings
       - name: Upstream virtiofsd 1.14.0
