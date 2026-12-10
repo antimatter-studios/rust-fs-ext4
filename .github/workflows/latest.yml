@@ -1,0 +1,65 @@
+# A release moves `latest` by the tag it creates, so the tag is a function of
+# the release and nothing else: no schedule, no dispatch, no second decision.
+# Whichever vX.Y.Z is the highest gets the tag, and a release that is not the
+# highest (a hotfix on an older minor) leaves it where it is, so it can only
+# ever move forwards. A run with `latest` already at the top changes nothing.
+#
+# A repo with no stable release yet does nothing and says so, so its first
+# vX.Y.Z is the one that creates the tag.
+name: latest
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  latest-gate:
+    timeout-minutes: 1
+    runs-on: antimatter-vps-gate
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - id: pick
+        run: runner-gate pick linux-x64
+
+  latest:
+    needs: [latest-gate]
+    runs-on: ${{ needs.latest-gate.outputs.runner }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # Every job has 4 GiB (#855): sampled from here on, reported last.
+      - name: Sample the memory the job holds
+        run: scripts/job-memory.sh start
+      - name: Move latest to the highest stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          stable='v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+          newest="$(git tag -l 'v*' | grep -Ex "$stable" | sort -V | tail -1)"
+          if [ -z "$newest" ]; then
+              echo "latest: no stable vX.Y.Z release exists yet; nothing to point at"
+              exit 0
+          fi
+          want="$(git rev-list -n 1 "$newest")"
+          have="$(git rev-list -n 1 refs/tags/latest 2>/dev/null || true)"
+          if [ "$have" = "$want" ]; then
+              echo "latest already points at $newest ($want)"
+              exit 0
+          fi
+          gh auth setup-git
+          git tag -f latest "$want"
+          git push --force origin refs/tags/latest ||
+              { git push origin :refs/tags/latest && git push origin refs/tags/latest; }
+          echo "latest now points at $newest ($want), was ${have:-nothing}"
+      - name: Report what the job held
+        if: ${{ !cancelled() }}
+        run: scripts/job-memory.sh report 4096
