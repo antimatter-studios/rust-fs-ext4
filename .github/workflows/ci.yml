@@ -296,8 +296,9 @@ jobs:
         run: |
           set -euo pipefail
           pin() { sed -n "s/^  $1: *//p" chores.yml | tr -d '\r'; }
-          # A commit, so it is fetched rather than cloned by branch: `--branch`
-          # takes a ref name, and `chore siblings` reads this pin the same way.
+          # The ref is core's `main` branch, and `chore siblings` reads it the
+          # same way: fetched by name, so this job's sibling is the one a
+          # local run checks out.
           git init --quiet ../rust-fs-core
           git -C ../rust-fs-core remote add origin "$(pin FS_CORE_URL)"
           git -C ../rust-fs-core fetch --quiet origin "$(pin FS_CORE_SCRIPTS_REF)"
@@ -1170,8 +1171,9 @@ jobs:
         run: |
           set -euo pipefail
           pin() { sed -n "s/^  $1: *//p" chores.yml | tr -d '\r'; }
-          # A commit, so it is fetched rather than cloned by branch: `--branch`
-          # takes a ref name, and `chore siblings` reads this pin the same way.
+          # The ref is core's `main` branch, and `chore siblings` reads it the
+          # same way: fetched by name, so this job's sibling is the one a
+          # local run checks out.
           git init --quiet ../rust-fs-core
           git -C ../rust-fs-core remote add origin "$(pin FS_CORE_URL)"
           git -C ../rust-fs-core fetch --quiet origin "$(pin FS_CORE_SCRIPTS_REF)"

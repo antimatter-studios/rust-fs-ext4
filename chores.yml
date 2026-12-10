@@ -306,11 +306,12 @@ vars:
   # v0.5.2 is the newest release, the one Cargo.lock resolves.
   FS_CORE_REF: v0.5.2
   # Core #524 supplies the shared prove runner and includes #557's budget tolerance.
-  # 33212d4 is `latest` (v0.5.2 plus core's CI-only changes), whose
-  # scripts/ci-ensure-packages.sh is the one copy of the package install every
-  # job runs in place (#599). It is a release ref, not a branch: `latest` moves
-  # by itself, so the commit it named on the day is written here.
-  FS_CORE_SCRIPTS_REF: 33212d41df9e2d62ad3f5f14484e4a30b1857069
+  # `main` is core's branch, whose scripts/ci-ensure-packages.sh is the one copy
+  # of the package install every job runs in place (#599). A sibling is a branch,
+  # never a tag and never a commit, so this names `main` rather than the commit
+  # it pointed at on the day: a commit here is a pin no release carries, and it
+  # goes stale the moment core moves.
+  FS_CORE_SCRIPTS_REF: main
   LINUX_HARNESS_URL: https://github.com/antimatter-studios/fs-linux-test-harness.git
   # v0.3.0 is the release with `vm.sh session`, which the test runner runs
   # cargo through so a run ends however its command ends; v0.2.0 answers it
@@ -424,8 +425,9 @@ tasks:
 
   siblings:
     desc: Check out the sibling repos this crate builds and tests against, at their pinned refs
-    # init + fetch-by-ref rather than clone: a ref here may be a bare
-    # commit, which `git clone --branch` cannot name. REFUSES TO MOVE A
+    # init + fetch-by-ref rather than clone, so the fetch and the floor read
+    # the same pin: the name (`main`, or the harness's `latest`) is fetched
+    # and resolved to the commit the floor compares. REFUSES TO MOVE A
     # DIRTY SIBLING — a checkout is destructive to uncommitted work.
     cmds:
       - |
