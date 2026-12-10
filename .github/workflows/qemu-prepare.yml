@@ -32,9 +32,6 @@ concurrency:
   group: qemu-prepare-${{ github.event.pull_request.number || github.ref }}-${{ github.sha }}
   cancel-in-progress: true
 
-env:
-  CHORE_VERSION: '0.11.0'
-
 jobs:
   environment-gate:
     if: >-
@@ -64,10 +61,14 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Install chore and fetch pinned provisioning inputs
-        run: |
-          bash scripts/ci-install-chore.sh
-          "$HOME/.local/bin/chore" siblings
+      - name: Install chore
+        # v0.25.x is core's `latest` tag on 2026-12-07, pinned by SHA: this
+        # job holds a write token, and a tag is a pointer its owner can move
+        # (tests/scripts/test-write-jobs-pinned.sh).
+        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@7bb0012a3ba9adb5914d7774dcc868508ac7c581 # latest
+        if: runner.os != 'Windows'
+      - name: Fetch pinned provisioning inputs
+        run: chore siblings
       - name: Build and publish provisioned runner environment
         env:
           GH_TOKEN: ${{ github.token }}
@@ -121,14 +122,19 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - name: Install chore
+        # v0.25.x is core's `latest` tag on 2026-12-07, pinned by SHA: this
+        # job holds a write token, and a tag is a pointer its owner can move
+        # (tests/scripts/test-write-jobs-pinned.sh).
+        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@7bb0012a3ba9adb5914d7774dcc868508ac7c581 # latest
+        if: runner.os != 'Windows'
       - name: Publish native ARM64 environment before ARM64 preparation
         if: matrix.arch == 'aarch64'
         env:
           GH_TOKEN: ${{ github.token }}
           BENCH_CACHE_REGISTRY: ghcr.io/${{ github.repository }}/qemu-pilot
         run: |
-          bash scripts/ci-install-chore.sh
-          "$HOME/.local/bin/chore" siblings
+          chore siblings
           bash scripts/ci-qemu-environment.sh prepare aarch64
       - uses: ./.github/actions/qemu-benchmark
         with:
