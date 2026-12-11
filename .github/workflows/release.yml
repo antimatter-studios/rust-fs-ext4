@@ -113,7 +113,7 @@ jobs:
       attestations: write
     uses: antimatter-studios/rust-fs-core/.github/workflows/release-cli.yml@9116ea999ed57f835cd1cf9933f8e575dae42a4c # main after v0.5.1: every job gated
     with:
-      core-ref: v0.5.2
+      core-ref: latest
       toolchain: 1.95.0
 
   publish-gate:

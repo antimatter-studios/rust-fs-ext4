@@ -2042,8 +2042,8 @@ fn the_release_tarball_is_packaged_by_core_release_cli_workflow_at_a_pinned_sha(
         .expect("chores.yml declares the rust-fs-core pin");
     assert_eq!(
         input("core-ref"),
-        format!("v{core_pin}"),
-        "release jobs.cli must build against the rust-fs-core tag chores.yml pins"
+        core_pin,
+        "release jobs.cli must name the same rust-fs-core ref chores.yml pins (`latest`)"
     );
     let toolchain = read_or_panic(&root.join("rust-toolchain.toml"))
         .lines()
@@ -3852,9 +3852,28 @@ fn am_fs_core_versions_declared(text: &str) -> Vec<(String, String)> {
                 found.push(("the rust-fs-core dependency's `version`".to_string(), v));
             }
         }
+        if let Some(rest) = line.split_once("FS_CORE_SCRIPTS_REF:") {
+            if let Some(v) = as_version(rest.1) {
+                found.push(("`FS_CORE_SCRIPTS_REF`".to_string(), v));
+            } else if as_latest(rest.1) {
+                found.push(("`FS_CORE_SCRIPTS_REF`".to_string(), "latest".to_string()));
+            }
+        }
         if let Some(rest) = line.split_once("FS_CORE_REF:") {
             if let Some(v) = as_version(rest.1) {
                 found.push(("`FS_CORE_REF`".to_string(), v));
+            } else if as_latest(rest.1) {
+                found.push(("`FS_CORE_REF`".to_string(), "latest".to_string()));
+            }
+        }
+        if let Some(rest) = line.split_once("core-ref:") {
+            if let Some(v) = as_version(rest.1) {
+                found.push(("the release-cli call's `core-ref`".to_string(), v));
+            } else if as_latest(rest.1) {
+                found.push((
+                    "the release-cli call's `core-ref`".to_string(),
+                    "latest".to_string(),
+                ));
             }
         }
         if line.contains("rust-fs-core") {
@@ -3877,8 +3896,19 @@ fn quoted_value_after(line: &str, key: &str) -> Option<String> {
     Some(inner[..end].to_string())
 }
 
+/// `latest` is the ref every sibling checkout is on (owner policy): the tag
+/// core's own release moves, so it follows the newest release by itself.
+fn as_latest(raw: &str) -> bool {
+    let t = raw.trim().trim_matches(|c| c == '"' || c == '\'');
+    let t = t
+        .split(|c: char| c.is_whitespace() || c == '#')
+        .next()
+        .unwrap_or("");
+    t == "latest"
+}
+
 /// `v0.2.13`, `"0.2.13"` and `0.2.13` are the same pin; `"$FS_CORE_REF"`
-/// and `main` are not pins at all.
+/// and `latest` are not pins at all.
 fn as_version(raw: &str) -> Option<String> {
     let t = raw.trim().trim_matches(|c| c == '"' || c == '\'');
     let t = t.strip_prefix('v').unwrap_or(t);
@@ -3903,12 +3933,15 @@ fn as_version(raw: &str) -> Option<String> {
 /// today -- `fuzz.yml` and `ci.yml` get the sibling through `chore
 /// siblings`, `release.yml` reads `FS_CORE_REF` out of `chores.yml` --
 /// and one that starts to must agree too.
-const FILES_THAT_PIN_AM_FS_CORE: &[&str] = &[
-    "Cargo.toml",
-    "Cargo.lock",
-    "fuzz/Cargo.toml",
-    "fuzz/Cargo.lock",
-    "chores.yml",
+const AM_FS_CORE_DECLARATIONS: usize = 6;
+
+const FILES_THAT_PIN_AM_FS_CORE: &[(&str, usize)] = &[
+    ("Cargo.toml", 1),
+    ("Cargo.lock", 1),
+    ("fuzz/Cargo.toml", 1),
+    ("fuzz/Cargo.lock", 1),
+    // Twice: the crate ref and the sibling scripts ref, both `latest`.
+    ("chores.yml", 2),
 ];
 
 /// Every file that names the `rust-fs-core` this crate is built against
@@ -3932,10 +3965,10 @@ fn every_declaration_of_the_am_fs_core_pin_names_the_same_version() {
     let mut declared: Vec<(String, String, String)> = Vec::new();
     let mut miscounted = Vec::new();
 
-    for rel in FILES_THAT_PIN_AM_FS_CORE {
+    for (rel, expected) in FILES_THAT_PIN_AM_FS_CORE {
         let found = am_fs_core_versions_declared(&read_or_panic(&root.join(rel)));
-        if found.len() != 1 {
-            miscounted.push(format!("{rel}: {} declarations", found.len()));
+        if found.len() != *expected {
+            miscounted.push(format!("{rel}: expected {expected}, found {}", found.len()));
         }
         for (spelling, version) in found {
             declared.push((rel.to_string(), spelling, version));
@@ -3944,18 +3977,18 @@ fn every_declaration_of_the_am_fs_core_pin_names_the_same_version() {
 
     assert!(
         miscounted.is_empty(),
-        "each of FILES_THAT_PIN_AM_FS_CORE must declare the rust-fs-core pin exactly \
-         once, and these do not: {miscounted:?}. Either the pin moved somewhere this \
+        "each of FILES_THAT_PIN_AM_FS_CORE must declare the rust-fs-core pin as many \
+         times as it is listed to, and these do not: {miscounted:?}. Either the pin moved somewhere this \
          guard does not read -- in which case update FILES_THAT_PIN_AM_FS_CORE -- or \
          the file stopped pinning the sibling and now builds against whatever is \
          checked out."
     );
     assert_eq!(
         declared.len(),
-        FILES_THAT_PIN_AM_FS_CORE.len(),
+        AM_FS_CORE_DECLARATIONS,
         "the scan found {} rust-fs-core declarations across the listed files, not {}",
         declared.len(),
-        FILES_THAT_PIN_AM_FS_CORE.len(),
+        AM_FS_CORE_DECLARATIONS,
     );
 
     let workflows = root.join(".github/workflows");
@@ -3990,9 +4023,14 @@ fn every_declaration_of_the_am_fs_core_pin_names_the_same_version() {
         .find(|(_, _, v)| v.split('.').count() == 3)
         .expect("a lock file or FS_CORE_REF names a whole rust-fs-core release");
     let agreed = &first.2;
+    let refs: Vec<_> = declared.iter().filter(|(_, _, v)| *v == "latest").collect();
+    assert!(
+        !refs.is_empty(),
+        "no declaration is a sibling ref, so nothing here says `latest`"
+    );
     let disagreeing: Vec<String> = declared
         .iter()
-        .filter(|(_, _, v)| !same_release(v, agreed))
+        .filter(|(_, _, v)| *v != "latest" && !same_release(v, agreed))
         .map(|(file, spelling, v)| format!("{file}: {spelling} says {v}"))
         .collect();
     assert!(
@@ -4003,6 +4041,16 @@ fn every_declaration_of_the_am_fs_core_pin_names_the_same_version() {
          the rest of the crate has moved past, and nothing else says so.",
         first.0,
         first.1,
+    );
+    let stale: Vec<String> = refs
+        .iter()
+        .filter(|(_, _, v)| *v != "latest")
+        .map(|(file, spelling, v)| format!("{file}: {spelling} says {v}"))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "every sibling ref must be `latest`, the tag core's release moves; \
+         {stale:?} is a fixed ref that goes stale"
     );
 }
 
