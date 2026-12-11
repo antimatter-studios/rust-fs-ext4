@@ -32,6 +32,11 @@ permissions:
 
 env:
   CI_APT_WRAPPER: sudo
+  # Every job here has 4 GiB, guest included (#855), and `chore fixtures`
+  # boots the shared guest: a host-sized profile asks for more than the job
+  # has left after the runner's 1024 MiB, and the boot is refused before it
+  # starts. ci.yml pins the same profile for the same reason.
+  FLTH_RESOURCE_PROFILE: low
 
 concurrency:
   group: fixtures-cache-${{ github.ref }}
