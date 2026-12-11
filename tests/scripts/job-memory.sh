@@ -173,7 +173,7 @@ for name, block in jobs:
     found = steps(block)
     checkout = [i for i, s in enumerate(found) if any("actions/checkout@" in l for l in s)]
     starts = [i for i, s in enumerate(found) if "job-memory.sh start" in key(s, "run")]
-    reports = [i for i, s in enumerate(found) if "job-memory.sh report" in key(s, "run")]
+    reports = [i for i, s in enumerate(found) if "report-peak-memory.sh" in key(s, "run")]
     problems = []
     if len(starts) != 1:
         problems.append(f"{len(starts)} start steps, not one")
@@ -237,34 +237,30 @@ EOF
 }
 
 write none '      - uses: actions/checkout@v4
-      - name: Memory the job held
+      - name: Report what the job held
         if: always()
-        run: |
-          scripts/job-memory.sh report 4096'
+        run: bash scripts/report-peak-memory.sh'
 write no-report '      - uses: actions/checkout@v4
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start'
 write on-success '      - uses: actions/checkout@v4
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - name: Memory the job held
+      - name: Report what the job held
         if: success()
-        run: |
-          scripts/job-memory.sh report 4096'
+        run: bash scripts/report-peak-memory.sh'
 write before-checkout '      - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
       - uses: actions/checkout@v4
-      - name: Memory the job held
+      - name: Report what the job held
         if: always()
-        run: |
-          scripts/job-memory.sh report 4096'
+        run: bash scripts/report-peak-memory.sh'
 write good '      - uses: actions/checkout@v4
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - name: Memory the job held
+      - name: Report what the job held
         if: always()
-        run: |
-          scripts/job-memory.sh report 4096'
+        run: bash scripts/report-peak-memory.sh'
 
 for shape in none no-report on-success before-checkout; do
     if check "$sandbox/$shape.yml" >/dev/null; then

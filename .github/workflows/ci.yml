@@ -253,9 +253,6 @@ jobs:
       - name: Report what the job held
         if: ${{ !cancelled() }}
         run: bash scripts/report-peak-memory.sh
-      - name: Report what the job held
-        if: ${{ !cancelled() }}
-        run: bash scripts/report-peak-memory.sh
 
   are-dependency-updated-gate:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
@@ -430,9 +427,6 @@ jobs:
       - name: Report what the job held
         if: ${{ !cancelled() }}
         run: bash scripts/report-peak-memory.sh
-      - name: Report what the job held
-        if: ${{ !cancelled() }}
-        run: bash scripts/report-peak-memory.sh
   fixtures-gate:
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (needs.changes.outputs.profile == 'full' && needs.changes.outputs.code == 'true')
     needs: changes
@@ -531,9 +525,6 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      - name: Report what the job held
-        if: ${{ !cancelled() }}
-        run: bash scripts/report-peak-memory.sh
       - name: Report what the job held
         if: ${{ !cancelled() }}
         run: bash scripts/report-peak-memory.sh
@@ -655,9 +646,6 @@ jobs:
       - name: Report what the job held
         if: ${{ !cancelled() }}
         run: bash scripts/report-peak-memory.sh
-      - name: Report what the job held
-        if: ${{ !cancelled() }}
-        run: bash scripts/report-peak-memory.sh
   test-arm64-gate:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     needs: fixtures
@@ -734,9 +722,6 @@ jobs:
       - name: Report what the job held
         if: ${{ !cancelled() }}
         run: bash scripts/report-peak-memory.sh
-      - name: Report what the job held
-        if: ${{ !cancelled() }}
-        run: bash scripts/report-peak-memory.sh
   guest-smoke-gate:
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (needs.changes.outputs.profile == 'full' && needs.changes.outputs.code == 'true')
     needs: changes
@@ -796,9 +781,6 @@ jobs:
           path: tmp/logs/*.log
           if-no-files-found: error
 
-      - name: Report what the job held
-        if: ${{ !cancelled() }}
-        run: bash scripts/report-peak-memory.sh
       - name: Report what the job held
         if: ${{ !cancelled() }}
         run: bash scripts/report-peak-memory.sh
@@ -863,9 +845,6 @@ jobs:
           path: tmp/logs/*.log
           if-no-files-found: error
 
-      - name: Report what the job held
-        if: ${{ !cancelled() }}
-        run: bash scripts/report-peak-memory.sh
       - name: Report what the job held
         if: ${{ !cancelled() }}
         run: bash scripts/report-peak-memory.sh
@@ -950,9 +929,6 @@ jobs:
       - name: Report what the job held
         if: ${{ !cancelled() }}
         run: bash scripts/report-peak-memory.sh
-      - name: Report what the job held
-        if: ${{ !cancelled() }}
-        run: bash scripts/report-peak-memory.sh
   msrv-gate:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     needs: changes
@@ -997,9 +973,6 @@ jobs:
         # rustup is all it needs.
         run: chore check:msrv
 
-      - name: Report what the job held
-        if: ${{ !cancelled() }}
-        run: bash scripts/report-peak-memory.sh
       - name: Report what the job held
         if: ${{ !cancelled() }}
         run: bash scripts/report-peak-memory.sh
@@ -1072,9 +1045,6 @@ jobs:
       - name: Report what the job held
         if: ${{ !cancelled() }}
         run: bash scripts/report-peak-memory.sh
-      - name: Report what the job held
-        if: ${{ !cancelled() }}
-        run: bash scripts/report-peak-memory.sh
   provenance-gate:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     needs: changes
@@ -1119,9 +1089,6 @@ jobs:
       - name: chore check:provenance
         run: chore check:provenance
 
-      - name: Report what the job held
-        if: ${{ !cancelled() }}
-        run: bash scripts/report-peak-memory.sh
       - name: Report what the job held
         if: ${{ !cancelled() }}
         run: bash scripts/report-peak-memory.sh
