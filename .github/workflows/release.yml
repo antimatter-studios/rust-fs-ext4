@@ -50,6 +50,10 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
+      # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
+      # step, and the report at the end stops it.
+      - name: Sample the memory the job holds
+        run: scripts/job-memory.sh start
       - name: Compare the tag against the manifest
         run: |
           set -euo pipefail
@@ -68,6 +72,10 @@ jobs:
   # `chore lint` and `chore test`, beside a Swatinem cache CI does not use.
   # A release gate weaker than the branch gate is worse than none, because
   # it still reports green.
+      - name: Report what the job held
+        if: ${{ !cancelled() }}
+        run: bash scripts/report-peak-memory.sh
+
   ci:
     name: branch CI
     # After the tag check, so a tag that disagrees with the manifest stops
@@ -128,6 +136,13 @@ jobs:
       attestations: write
       contents: read
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
+      # step, and the report at the end stops it.
+      - name: Sample the memory the job holds
+        run: scripts/job-memory.sh start
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
@@ -198,3 +213,8 @@ jobs:
         if: steps.already.outputs.published == 'false'
         with:
           subject-path: target/package/*.crate
+      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
+      # reading worth having is the one from the run that went wrong.
+      - name: Report what the job held
+        if: ${{ !cancelled() }}
+        run: bash scripts/report-peak-memory.sh

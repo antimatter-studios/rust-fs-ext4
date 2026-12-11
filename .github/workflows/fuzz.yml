@@ -58,6 +58,11 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+      # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
+      # step, and the report at the end stops it.
+      - name: Sample the memory the job holds
+        run: scripts/job-memory.sh start
+      - uses: actions/checkout@v4
 
       # The siblings come through `chore`, at the refs pinned in
       # chores.yml, the same way ci.yml gets them -- rather than a
@@ -124,3 +129,8 @@ jobs:
           path: fuzz/artifacts/
           if-no-files-found: ignore
           retention-days: 90
+      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
+      # reading worth having is the one from the run that went wrong.
+      - name: Report what the job held
+        if: ${{ !cancelled() }}
+        run: bash scripts/report-peak-memory.sh

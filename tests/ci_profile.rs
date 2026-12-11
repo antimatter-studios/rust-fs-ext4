@@ -1098,9 +1098,11 @@ fn assert_steps_unconditional(job: &Yaml, name: &str, workflow: &str) {
         // OTHERS DID NOT (#855). It is not a test command and it gates
         // nothing: it reads the job's own peak after the tier it follows,
         // and a failed job is the reading worth having, which is why it
-        // carries `if: always()`. The rest of the `run:` steps keep the
-        // rule unchanged.
-        let memory_report = run_of(step).contains("scripts/job-memory.sh report");
+        // carries `if: always()`. The resource report (#700) is the same
+        // kind of step, memory and disk read last under `!cancelled()`.
+        // The rest of the `run:` steps keep the rule unchanged.
+        let memory_report = run_of(step).contains("scripts/job-memory.sh report")
+            || run_of(step).trim() == "bash scripts/report-peak-memory.sh";
         let offending: Vec<&str> = keys
             .iter()
             .map(String::as_str)

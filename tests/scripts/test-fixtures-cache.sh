@@ -46,12 +46,13 @@ assert cache["with"]["restore-keys"] == "fixtures-${{ runner.os }}-${{ runner.ar
 before = steps[: steps.index(build)]
 stamp = next(step for step in before if "touch test-disks/*.img" in str(step.get("run")))
 assert "[ " not in str(stamp.get("run")), "the stamp step must read the cache with compgen"
-# Two steps may carry `if:` and neither can skip a build: the memory
-# report runs after the job (if: always()) and only reads, and it is the
-# one step whose name says so. Everything else stays unconditional, so a
+# Three steps may carry `if:` and none can skip a build: the memory report
+# and the resource report run after the job and only read, and they are the
+# steps whose names say so. Everything else stays unconditional, so a
 # restored set is skipped by the recipe's own answer and by nothing else.
+reports = {"Memory the job held", "Report what the job held"}
 assert all(
-    "if" not in step or str(step.get("name", "")) == "Memory the job held"
+    "if" not in step or str(step.get("name", "")) in reports
     for step in steps
 ), "a fixtures step is conditional"
 
