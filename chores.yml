@@ -401,15 +401,13 @@ tasks:
     cmds: ['bash scripts/check-dependencies.sh']
 
   resources:
-    desc: 'What the job held: its cgroup memory peak and the bytes it read and wrote'
-    # A step of its own, so the report is the last thing the job does and it
-    # still runs when an earlier step failed. The task's commands are the
-    # job's own three lines, which is what prove compares against.
+    desc: Report what this machine held, memory and disk, as a CI job does
+    # tests/prove/test-prove-covers-ci.sh: every Linux job's run line is a
+    # command one of these tasks runs, and the sampler and report are steps
+    # of every job that checks the repository out.
     cmds:
-      - |
-        set -o pipefail
-        mkdir -p tmp/logs
-        scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
+      - scripts/job-memory.sh start
+      - bash scripts/report-peak-memory.sh
 
   check:ci-plan:
     desc: Check the CI profile planner and verdict

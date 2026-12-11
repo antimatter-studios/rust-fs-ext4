@@ -250,23 +250,13 @@ jobs:
           echo "code=$code ($EVENT${range:+ $range})"
           echo "code=$code" >> "$GITHUB_OUTPUT"
 
-      - name: Memory the job held
-        # NOT BARE `if: always()`: a bare conditional maps to a null value,
-        # and the YAML loader the crate's own guard uses (`yaml-rust`) reads
-        # that document with no jobs at all -- every ci.yml rule in
-        # tests/ci_profile.rs then fails. `!cancelled()` is the same fact in
-        # a string: the report runs after a failed step, not after the run
-        # was cancelled, when nothing is still counting it.
+      - name: Report what the job held
         if: ${{ !cancelled() }}
-        run: |
-          set -o pipefail
-          mkdir -p tmp/logs
-          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
-  # THE DEPENDENCIES ARE THE NEWEST RELEASE, always (owner policy): a
-  # dependency here is a range, so Cargo.lock is the only place a version is
-  # written, and it can sit behind a published release for weeks with every
-  # test green against it. This job fails, naming each package and both
-  # versions, so the agent reads the log and runs cargo update.
+        run: bash scripts/report-peak-memory.sh
+      - name: Report what the job held
+        if: ${{ !cancelled() }}
+        run: bash scripts/report-peak-memory.sh
+
   are-dependency-updated-gate:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: antimatter-vps-gate
@@ -314,10 +304,7 @@ jobs:
         run: bash scripts/check-dependencies.sh
       - name: Report what the job held
         if: ${{ !cancelled() }}
-        run: |
-          set -o pipefail
-          mkdir -p tmp/logs
-          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
+        run: bash scripts/report-peak-memory.sh
 
   unit-gate:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
@@ -440,20 +427,9 @@ jobs:
           path: tmp/logs/*.log
           if-no-files-found: error
 
-      - name: Memory the job held
-        # NOT BARE `if: always()`: a bare conditional maps to a null value,
-        # and the YAML loader the crate's own guard uses (`yaml-rust`) reads
-        # that document with no jobs at all -- every ci.yml rule in
-        # tests/ci_profile.rs then fails. `!cancelled()` is the same fact in
-        # a string: the report runs after a failed step, not after the run
-        # was cancelled, when nothing is still counting it.
+      - name: Report what the job held
         if: ${{ !cancelled() }}
-        run: |
-          set -o pipefail
-          mkdir -p tmp/logs
-          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
-      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
-      # reading worth having is the one from the run that went wrong.
+        run: bash scripts/report-peak-memory.sh
       - name: Report what the job held
         if: ${{ !cancelled() }}
         run: bash scripts/report-peak-memory.sh
@@ -555,20 +531,9 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      - name: Memory the job held
-        # NOT BARE `if: always()`: a bare conditional maps to a null value,
-        # and the YAML loader the crate's own guard uses (`yaml-rust`) reads
-        # that document with no jobs at all -- every ci.yml rule in
-        # tests/ci_profile.rs then fails. `!cancelled()` is the same fact in
-        # a string: the report runs after a failed step, not after the run
-        # was cancelled, when nothing is still counting it.
+      - name: Report what the job held
         if: ${{ !cancelled() }}
-        run: |
-          set -o pipefail
-          mkdir -p tmp/logs
-          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
-      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
-      # reading worth having is the one from the run that went wrong.
+        run: bash scripts/report-peak-memory.sh
       - name: Report what the job held
         if: ${{ !cancelled() }}
         run: bash scripts/report-peak-memory.sh
@@ -687,20 +652,9 @@ jobs:
           path: tmp/logs/*.log
           if-no-files-found: error
 
-      - name: Memory the job held
-        # NOT BARE `if: always()`: a bare conditional maps to a null value,
-        # and the YAML loader the crate's own guard uses (`yaml-rust`) reads
-        # that document with no jobs at all -- every ci.yml rule in
-        # tests/ci_profile.rs then fails. `!cancelled()` is the same fact in
-        # a string: the report runs after a failed step, not after the run
-        # was cancelled, when nothing is still counting it.
+      - name: Report what the job held
         if: ${{ !cancelled() }}
-        run: |
-          set -o pipefail
-          mkdir -p tmp/logs
-          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
-      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
-      # reading worth having is the one from the run that went wrong.
+        run: bash scripts/report-peak-memory.sh
       - name: Report what the job held
         if: ${{ !cancelled() }}
         run: bash scripts/report-peak-memory.sh
@@ -777,20 +731,9 @@ jobs:
           path: tmp/logs/*.log
           if-no-files-found: error
 
-      - name: Memory the job held
-        # NOT BARE `if: always()`: a bare conditional maps to a null value,
-        # and the YAML loader the crate's own guard uses (`yaml-rust`) reads
-        # that document with no jobs at all -- every ci.yml rule in
-        # tests/ci_profile.rs then fails. `!cancelled()` is the same fact in
-        # a string: the report runs after a failed step, not after the run
-        # was cancelled, when nothing is still counting it.
+      - name: Report what the job held
         if: ${{ !cancelled() }}
-        run: |
-          set -o pipefail
-          mkdir -p tmp/logs
-          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
-      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
-      # reading worth having is the one from the run that went wrong.
+        run: bash scripts/report-peak-memory.sh
       - name: Report what the job held
         if: ${{ !cancelled() }}
         run: bash scripts/report-peak-memory.sh
@@ -853,20 +796,9 @@ jobs:
           path: tmp/logs/*.log
           if-no-files-found: error
 
-      - name: Memory the job held
-        # NOT BARE `if: always()`: a bare conditional maps to a null value,
-        # and the YAML loader the crate's own guard uses (`yaml-rust`) reads
-        # that document with no jobs at all -- every ci.yml rule in
-        # tests/ci_profile.rs then fails. `!cancelled()` is the same fact in
-        # a string: the report runs after a failed step, not after the run
-        # was cancelled, when nothing is still counting it.
+      - name: Report what the job held
         if: ${{ !cancelled() }}
-        run: |
-          set -o pipefail
-          mkdir -p tmp/logs
-          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
-      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
-      # reading worth having is the one from the run that went wrong.
+        run: bash scripts/report-peak-memory.sh
       - name: Report what the job held
         if: ${{ !cancelled() }}
         run: bash scripts/report-peak-memory.sh
@@ -931,20 +863,9 @@ jobs:
           path: tmp/logs/*.log
           if-no-files-found: error
 
-      - name: Memory the job held
-        # NOT BARE `if: always()`: a bare conditional maps to a null value,
-        # and the YAML loader the crate's own guard uses (`yaml-rust`) reads
-        # that document with no jobs at all -- every ci.yml rule in
-        # tests/ci_profile.rs then fails. `!cancelled()` is the same fact in
-        # a string: the report runs after a failed step, not after the run
-        # was cancelled, when nothing is still counting it.
+      - name: Report what the job held
         if: ${{ !cancelled() }}
-        run: |
-          set -o pipefail
-          mkdir -p tmp/logs
-          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
-      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
-      # reading worth having is the one from the run that went wrong.
+        run: bash scripts/report-peak-memory.sh
       - name: Report what the job held
         if: ${{ !cancelled() }}
         run: bash scripts/report-peak-memory.sh
@@ -1026,20 +947,9 @@ jobs:
           path: tmp/logs/*.log
           if-no-files-found: error
 
-      - name: Memory the job held
-        # NOT BARE `if: always()`: a bare conditional maps to a null value,
-        # and the YAML loader the crate's own guard uses (`yaml-rust`) reads
-        # that document with no jobs at all -- every ci.yml rule in
-        # tests/ci_profile.rs then fails. `!cancelled()` is the same fact in
-        # a string: the report runs after a failed step, not after the run
-        # was cancelled, when nothing is still counting it.
+      - name: Report what the job held
         if: ${{ !cancelled() }}
-        run: |
-          set -o pipefail
-          mkdir -p tmp/logs
-          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
-      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
-      # reading worth having is the one from the run that went wrong.
+        run: bash scripts/report-peak-memory.sh
       - name: Report what the job held
         if: ${{ !cancelled() }}
         run: bash scripts/report-peak-memory.sh
@@ -1087,20 +997,9 @@ jobs:
         # rustup is all it needs.
         run: chore check:msrv
 
-      - name: Memory the job held
-        # NOT BARE `if: always()`: a bare conditional maps to a null value,
-        # and the YAML loader the crate's own guard uses (`yaml-rust`) reads
-        # that document with no jobs at all -- every ci.yml rule in
-        # tests/ci_profile.rs then fails. `!cancelled()` is the same fact in
-        # a string: the report runs after a failed step, not after the run
-        # was cancelled, when nothing is still counting it.
+      - name: Report what the job held
         if: ${{ !cancelled() }}
-        run: |
-          set -o pipefail
-          mkdir -p tmp/logs
-          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
-      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
-      # reading worth having is the one from the run that went wrong.
+        run: bash scripts/report-peak-memory.sh
       - name: Report what the job held
         if: ${{ !cancelled() }}
         run: bash scripts/report-peak-memory.sh
@@ -1170,20 +1069,9 @@ jobs:
           path: tmp/logs/*.log
           if-no-files-found: error
 
-      - name: Memory the job held
-        # NOT BARE `if: always()`: a bare conditional maps to a null value,
-        # and the YAML loader the crate's own guard uses (`yaml-rust`) reads
-        # that document with no jobs at all -- every ci.yml rule in
-        # tests/ci_profile.rs then fails. `!cancelled()` is the same fact in
-        # a string: the report runs after a failed step, not after the run
-        # was cancelled, when nothing is still counting it.
+      - name: Report what the job held
         if: ${{ !cancelled() }}
-        run: |
-          set -o pipefail
-          mkdir -p tmp/logs
-          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
-      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
-      # reading worth having is the one from the run that went wrong.
+        run: bash scripts/report-peak-memory.sh
       - name: Report what the job held
         if: ${{ !cancelled() }}
         run: bash scripts/report-peak-memory.sh
@@ -1231,20 +1119,9 @@ jobs:
       - name: chore check:provenance
         run: chore check:provenance
 
-      - name: Memory the job held
-        # NOT BARE `if: always()`: a bare conditional maps to a null value,
-        # and the YAML loader the crate's own guard uses (`yaml-rust`) reads
-        # that document with no jobs at all -- every ci.yml rule in
-        # tests/ci_profile.rs then fails. `!cancelled()` is the same fact in
-        # a string: the report runs after a failed step, not after the run
-        # was cancelled, when nothing is still counting it.
+      - name: Report what the job held
         if: ${{ !cancelled() }}
-        run: |
-          set -o pipefail
-          mkdir -p tmp/logs
-          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
-      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
-      # reading worth having is the one from the run that went wrong.
+        run: bash scripts/report-peak-memory.sh
       - name: Report what the job held
         if: ${{ !cancelled() }}
         run: bash scripts/report-peak-memory.sh

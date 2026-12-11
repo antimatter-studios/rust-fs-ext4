@@ -72,6 +72,10 @@ jobs:
   # `chore lint` and `chore test`, beside a Swatinem cache CI does not use.
   # A release gate weaker than the branch gate is worse than none, because
   # it still reports green.
+      - name: Report what the job held
+        if: ${{ !cancelled() }}
+        run: bash scripts/report-peak-memory.sh
+
   ci:
     name: branch CI
     # After the tag check, so a tag that disagrees with the manifest stops
