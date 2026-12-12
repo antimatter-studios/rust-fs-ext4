@@ -106,11 +106,32 @@ fi
 # The sampler stops when the job reports.
 stat 100 0 10 0
 printf 'oom_kill 0\n' >"$cg/memory.events"
+# alive <pid> -- is that process still the sampler, rather than a zombie its
+# parent has not reaped yet or a number no live process holds? A killed
+# process answers kill -0 until it is reaped, and a reused number answers for
+# a process that is not the sampler at all, so the state decides; kill -0 is
+# the fallback for a host with no ps.
+alive() {
+    local st
+    if st="$(ps -o stat= -p "$1" 2>/dev/null)"; then
+        st="${st// /}"
+        [ -n "$st" ] && [ "${st#Z}" = "$st" ]
+    else
+        kill -0 "$1" 2>/dev/null
+    fi
+}
 jm start >/dev/null
 pid="$(cat "$sandbox/state.pid")"
 jm report >/dev/null
-sleep 0.3
-if kill -0 "$pid" 2>/dev/null; then fail "the sampler $pid outlived the report"; else ok "the report stops the sampler"; fi
+# It is stopped by its own report; the wait is for the reaping, not for the
+# stopping, and start's removing the previous pid from the file is what makes
+# the pid read here this sampler's (the family's xfs run 48951861375 held a
+# recycled pid for ten seconds).
+for _ in $(seq 50); do
+    alive "$pid" || break
+    sleep 0.1
+done
+if alive "$pid"; then fail "the sampler $pid outlived the report"; else ok "the report stops the sampler"; fi
 
 # --- Every job that does work carries the pair. -------------------------------
 command -v python3 >/dev/null \

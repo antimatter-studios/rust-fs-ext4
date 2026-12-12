@@ -67,6 +67,14 @@ start)
         exit 0
     fi
     echo "0 0 0 0" >"$state"
+    # THE PREVIOUS SAMPLER'S PID IS STILL IN THE FILE. Waiting for the file to
+    # exist would therefore return before this sampler wrote its own, and the pid
+    # in it is either a dead process or -- when the kernel reused the number --
+    # one that is not this sampler: `report` would then stop the wrong pid and
+    # leave this sampler running. The family's xfs run 48951861375 measured
+    # exactly that, 10 s after the report, as "the sampler 321319 outlived the
+    # report". Removing it first makes the wait below wait for this sampler.
+    rm -f "$state.pid"
     # setsid: the sampler outlives this step and is stopped by `report` or,
     # failing that, by the runner when the job ends.
     setsid bash -c '
