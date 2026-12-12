@@ -125,6 +125,15 @@ env:
   CARGO_TERM_COLOR: always
   CI_APT_WRAPPER: sudo
   FLTH_RESOURCE_PROFILE: low
+  # A boot that finds the node's memory in use waits for it to come back. The
+  # jobs run on the shared self-hosted pool, whose runner pods have no memory
+  # limit of their own (fs-linux-test-harness, measured), so a guest plus a
+  # neighbour's can exhaust the node and the kernel kills the runner process.
+  # The btrfs, xfs, bcachefs, ntfs and harness workflows met exactly that and
+  # now wait; scripts/vm.sh reads this, waits in 30 s steps and refuses the
+  # boot as before once the window is spent, so a node that is genuinely too
+  # small still fails; it says why after five bounded minutes.
+  FLTH_HOST_MEMORY_WAIT_SECONDS: "300"
   # The jobs gated by the full profile (`if: needs.changes.outputs.profile
   # == 'full'`), declared to rust-fs-core's ci-gate.sh, which `chore lint`
   # runs in the unit job. ci-gate recognises only the `code` path gate on its
