@@ -143,7 +143,7 @@ env:
   # or cancellation still fails ci-ok.
   # The gate jobs that carry the same `if:` as their job, and ci-ok-gate (it only
   # picks ci-ok's runner and carries `if: always()` like ci-ok), are named too.
-  CI_GATE_NON_GATING: fixtures wasm cli guest-smoke fixtures-gate wasm-gate cli-gate guest-smoke-gate ci-ok-gate
+  CI_GATE_NON_GATING: fixtures wasm cli cli-windows-x86_64 cli-windows-arm64 guest-smoke fixtures-gate wasm-gate cli-gate cli-windows-x86_64-gate cli-windows-arm64-gate guest-smoke-gate ci-ok-gate
 
 jobs:
   # Is this change documentation-only, and did the merge queue already run
@@ -1054,6 +1054,190 @@ jobs:
       - name: Report what the job held
         if: ${{ !cancelled() }}
         run: bash scripts/report-peak-memory.sh
+  # THE TOOLS AS A WINDOWS USER GETS THEM (rust-fs-core#618, from #614):
+  # built natively for x86_64-pc-windows-msvc and aarch64-pc-windows-msvc,
+  # each packaged by rust-fs-core's package-cli.sh into the .zip release-cli
+  # attaches for that platform, unpacked with Expand-Archive, and tested from
+  # there, first on PATH, by the same scripts/test-cli.sh suite the `cli` job
+  # runs. Without these jobs a zip that does not run is found after a tag.
+  # rust-fs-fat's jobs are the template.
+  cli-windows-x86_64-gate:
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (needs.changes.outputs.profile == 'full')
+    needs: changes
+    runs-on: antimatter-vps-gate
+    timeout-minutes: 1
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - id: pick
+        run: runner-gate pick windows-x64
+
+  cli-windows-x86_64:
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (needs.changes.outputs.profile == 'full')
+    name: cli (Windows x86_64, the release zip's tools on PATH)
+    needs: [changes, cli-windows-x86_64-gate]
+    runs-on: ${{ needs.cli-windows-x86_64-gate.outputs.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: rust-fs-ext4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: rust-fs-ext4
+      - name: Sample the memory the job holds
+        run: scripts/job-memory.sh start
+      # Core at chores.yml's pin, beside this checkout, so package-cli.sh runs
+      # in place as release.yml's called workflow runs it.
+      - name: The rust-fs-core sibling, at chores.yml's pin
+        run: |
+          set -euo pipefail
+          pin() { sed -n "s/^  $1: *//p" chores.yml | tr -d '\r'; }
+          git init --quiet ../rust-fs-core
+          git -C ../rust-fs-core remote add origin "$(pin FS_CORE_URL)"
+          git -C ../rust-fs-core fetch --quiet --depth 1 origin "$(pin FS_CORE_REF)"
+          git -C ../rust-fs-core checkout --quiet FETCH_HEAD
+          echo "rust-fs-core at $(pin FS_CORE_REF) ($(git -C ../rust-fs-core rev-parse --short HEAD))"
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: 1.95.0
+      - name: jq, which the suite reads every report with
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'ext4-cli-test-tools'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $jq = Join-Path $dir 'jq.exe'
+          Invoke-WebRequest -Uri 'https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-windows-amd64.exe' -OutFile $jq
+          $expected = '7451fbbf37feffb9bf262bd97c54f0da558c63f0748e64152dd87b0a07b6d6ab'
+          if ((Get-FileHash -Algorithm SHA256 $jq).Hash.ToLowerInvariant() -ne $expected) { throw 'jq checksum mismatch' }
+          & $jq --version
+          if ($LASTEXITCODE -ne 0) { throw 'jq failed to start' }
+          $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      # As the release builds it. package-cli.sh refuses a binary that
+      # imports VCRUNTIME140.dll, so this job proves the flag removes it.
+      - name: Build the tools
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --locked --release --features cli --quiet
+      - name: The release zip, packaged and its layout checked
+        id: pack
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          mkdir -p tmp/package
+          cd tmp/package
+          zip="$(bash ../../../rust-fs-core/scripts/package-cli.sh "$version" windows-x86_64 ../../target/release | tail -n 1)"
+          echo "zip=tmp/package/$zip" >> "$GITHUB_OUTPUT"
+      - name: Unpacked as a Windows user would, first on PATH
+        shell: pwsh
+        env:
+          ZIP: ${{ steps.pack.outputs.zip }}
+        run: |
+          $prefix = Join-Path $PWD 'tmp\cli-windows'
+          Expand-Archive -Path $env:ZIP -DestinationPath $prefix -Force
+          Join-Path $prefix 'bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      # Git Bash rewrites any argument that starts with / into a Windows path,
+      # `fs.ext4 IMG ls /` included. MSYS_NO_PATHCONV turns that off, so the
+      # suite hands the tools their own paths.
+      - name: test:cli, the tools from the zip
+        env:
+          MSYS_NO_PATHCONV: "1"
+        run: bash scripts/test-cli.sh
+      - name: Memory the job held
+        if: ${{ !cancelled() }}
+        run: bash scripts/report-peak-memory.sh
+
+  cli-windows-arm64-gate:
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (needs.changes.outputs.profile == 'full')
+    needs: changes
+    runs-on: antimatter-vps-gate
+    timeout-minutes: 1
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - id: pick
+        run: runner-gate pick windows-arm64
+
+  cli-windows-arm64:
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (needs.changes.outputs.profile == 'full')
+    name: cli (Windows arm64, the release zip's tools on PATH)
+    needs: [changes, cli-windows-arm64-gate]
+    runs-on: ${{ needs.cli-windows-arm64-gate.outputs.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: rust-fs-ext4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: rust-fs-ext4
+      - name: Sample the memory the job holds
+        run: scripts/job-memory.sh start
+      # Core at chores.yml's pin, beside this checkout, so package-cli.sh runs
+      # in place as release.yml's called workflow runs it.
+      - name: The rust-fs-core sibling, at chores.yml's pin
+        run: |
+          set -euo pipefail
+          pin() { sed -n "s/^  $1: *//p" chores.yml | tr -d '\r'; }
+          git init --quiet ../rust-fs-core
+          git -C ../rust-fs-core remote add origin "$(pin FS_CORE_URL)"
+          git -C ../rust-fs-core fetch --quiet --depth 1 origin "$(pin FS_CORE_REF)"
+          git -C ../rust-fs-core checkout --quiet FETCH_HEAD
+          echo "rust-fs-core at $(pin FS_CORE_REF) ($(git -C ../rust-fs-core rev-parse --short HEAD))"
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: 1.95.0
+      - name: jq, which the suite reads every report with
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'ext4-cli-test-tools'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $jq = Join-Path $dir 'jq.exe'
+          # jq 1.7.1 publishes no windows-arm64 asset, and Windows on ARM
+          # runs an x64 image under its own emulation.
+          Invoke-WebRequest -Uri 'https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-windows-amd64.exe' -OutFile $jq
+          $expected = '7451fbbf37feffb9bf262bd97c54f0da558c63f0748e64152dd87b0a07b6d6ab'
+          if ((Get-FileHash -Algorithm SHA256 $jq).Hash.ToLowerInvariant() -ne $expected) { throw 'jq checksum mismatch' }
+          & $jq --version
+          if ($LASTEXITCODE -ne 0) { throw 'jq failed to start' }
+          $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      # As the release builds it. package-cli.sh refuses a binary that
+      # imports VCRUNTIME140.dll, so this job proves the flag removes it.
+      - name: Build the tools
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --locked --release --features cli --quiet
+      - name: The release zip, packaged and its layout checked
+        id: pack
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          mkdir -p tmp/package
+          cd tmp/package
+          zip="$(bash ../../../rust-fs-core/scripts/package-cli.sh "$version" windows-arm64 ../../target/release | tail -n 1)"
+          echo "zip=tmp/package/$zip" >> "$GITHUB_OUTPUT"
+      - name: Unpacked as a Windows user would, first on PATH
+        shell: pwsh
+        env:
+          ZIP: ${{ steps.pack.outputs.zip }}
+        run: |
+          $prefix = Join-Path $PWD 'tmp\cli-windows'
+          Expand-Archive -Path $env:ZIP -DestinationPath $prefix -Force
+          Join-Path $prefix 'bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      # Git Bash rewrites any argument that starts with / into a Windows path,
+      # `fs.ext4 IMG ls /` included. MSYS_NO_PATHCONV turns that off, so the
+      # suite hands the tools their own paths.
+      - name: test:cli, the tools from the zip
+        env:
+          MSYS_NO_PATHCONV: "1"
+        run: bash scripts/test-cli.sh
+      - name: Memory the job held
+        if: ${{ !cancelled() }}
+        run: bash scripts/report-peak-memory.sh
   provenance-gate:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     needs: changes
@@ -1103,7 +1287,7 @@ jobs:
         run: bash scripts/report-peak-memory.sh
   ci-ok-gate:
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()
-    needs: [changes-gate, changes, unit-gate, unit, fixtures-gate, fixtures, test-gate, test, test-arm64-gate, test-arm64, guest-smoke-gate, guest-smoke, wasm-gate, wasm, semver-gate, semver, msrv-gate, msrv, cli-gate, cli, provenance-gate, provenance, are-dependency-updated, are-dependency-updated-gate]
+    needs: [changes-gate, changes, unit-gate, unit, fixtures-gate, fixtures, test-gate, test, test-arm64-gate, test-arm64, guest-smoke-gate, guest-smoke, wasm-gate, wasm, semver-gate, semver, msrv-gate, msrv, cli-gate, cli, cli-windows-x86_64-gate, cli-windows-x86_64, cli-windows-arm64-gate, cli-windows-arm64, provenance-gate, provenance, are-dependency-updated, are-dependency-updated-gate]
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -1115,7 +1299,7 @@ jobs:
   ci-ok:
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()
     name: ci-ok
-    needs: [changes-gate, changes, unit-gate, unit, fixtures-gate, fixtures, test-gate, test, test-arm64-gate, test-arm64, guest-smoke-gate, guest-smoke, wasm-gate, wasm, semver-gate, semver, msrv-gate, msrv, cli-gate, cli, provenance-gate, provenance, ci-ok-gate, are-dependency-updated, are-dependency-updated-gate]
+    needs: [changes-gate, changes, unit-gate, unit, fixtures-gate, fixtures, test-gate, test, test-arm64-gate, test-arm64, guest-smoke-gate, guest-smoke, wasm-gate, wasm, semver-gate, semver, msrv-gate, msrv, cli-gate, cli, cli-windows-x86_64-gate, cli-windows-x86_64, cli-windows-arm64-gate, cli-windows-arm64, provenance-gate, provenance, ci-ok-gate, are-dependency-updated, are-dependency-updated-gate]
     runs-on: ${{ needs.ci-ok-gate.outputs.runner || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4

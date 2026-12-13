@@ -387,6 +387,7 @@ tasks:
       - >-
         bash ../rust-fs-core/scripts/prove.sh
         --not-covered "cli (Linux x86_64 release tarball)"
+        --not-covered cli-windows-x86_64 --not-covered cli-windows-arm64
         check:ci-plan check:prove test:prove check:provenance lint:rules fmt clippy test:unit
         tools fixtures check:native test:oracle test:kernel-read test:kernel-saves
         test:lwext4 test:suite test:scripts test:oracle-io cli:install test:staged-cli cli:package
@@ -1008,13 +1009,18 @@ tasks:
     # measured 84 lines and 4466 bytes in PR #738's CI run 47704115507 with
     # every test passing; the row allows about 14% over that.
     # The v0.11.0 pin verdict is one byte longer than v0.9.1.
+    # The Windows peak-memory guard (tests/scripts/test-report-peak-memory.sh)
+    # prints ten checks and its own verdict, so the same tier measured 107
+    # lines and 5600 bytes in PR #765's CI run 49102223718 (job 151047925791)
+    # with every test passing; the row now allows about 10% over that. The
+    # raise is measured, not a fit: the run printed all 39 scripts.
     # By glob, so a test added later needs no edit here -- a guard that
     # has to be registered somewhere else is a guard that gets silently
     # skipped.
     cmds:
       - |
         set -eu
-        bash ../rust-fs-core/scripts/tier.sh test:scripts scripts 96 5091 -- bash -c '
+        bash ../rust-fs-core/scripts/tier.sh test:scripts scripts 118 6200 -- bash -c '
           set -eu
           for t in tests/scripts/*.sh; do
             echo "== $t"

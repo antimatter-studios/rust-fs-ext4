@@ -10,8 +10,8 @@
 # job's code=false, scripts/ci-code.sh).
 set -uo pipefail
 
-all="changes unit fixtures test test-arm64 guest-smoke wasm semver msrv cli provenance are-dependency-updated"
-full_only=" fixtures test test-arm64 guest-smoke wasm cli "
+all="changes unit fixtures test test-arm64 guest-smoke wasm semver msrv cli cli-windows-x86_64 cli-windows-arm64 provenance are-dependency-updated"
+full_only=" fixtures test test-arm64 guest-smoke wasm cli cli-windows-x86_64 cli-windows-arm64 "
 vm_only=" fixtures test test-arm64 guest-smoke "
 
 profile="${PROFILE:-}"
