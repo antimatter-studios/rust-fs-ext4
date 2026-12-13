@@ -18,7 +18,7 @@
 
 use std::path::PathBuf;
 
-const ALL: [&str; 12] = [
+const ALL: [&str; 14] = [
     "changes",
     "unit",
     "fixtures",
@@ -29,16 +29,20 @@ const ALL: [&str; 12] = [
     "semver",
     "msrv",
     "cli",
+    "cli-windows-x86_64",
+    "cli-windows-arm64",
     "provenance",
     "are-dependency-updated",
 ];
-const FULL_ONLY: [&str; 6] = [
+const FULL_ONLY: [&str; 8] = [
     "fixtures",
     "test",
     "test-arm64",
     "guest-smoke",
     "wasm",
     "cli",
+    "cli-windows-x86_64",
+    "cli-windows-arm64",
 ];
 const VM_ONLY: [&str; 4] = ["fixtures", "test", "test-arm64", "guest-smoke"];
 

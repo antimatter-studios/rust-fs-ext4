@@ -387,6 +387,7 @@ tasks:
       - >-
         bash ../rust-fs-core/scripts/prove.sh
         --not-covered "cli (Linux x86_64 release tarball)"
+        --not-covered cli-windows-x86_64 --not-covered cli-windows-arm64
         check:ci-plan check:prove test:prove check:provenance lint:rules fmt clippy test:unit
         tools fixtures check:native test:oracle test:kernel-read test:kernel-saves
         test:lwext4 test:suite test:scripts test:oracle-io cli:install test:staged-cli cli:package

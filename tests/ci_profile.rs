@@ -1303,7 +1303,8 @@ fn every_ci_job_takes_its_runner_from_its_own_gate_job() {
     let text = read_or_panic(&path);
     let document = load_document(&text, &path);
     // The runner class each job asks the gate for. KVM jobs ask for the KVM
-    // class, and test-arm64 for arm64; the rest take any Linux x86_64.
+    // class, test-arm64 for arm64 and the Windows cli jobs for Windows; the
+    // rest take any Linux x86_64.
     for (name, class) in [
         ("changes", "linux-x64"),
         ("unit", "linux-x64"),
@@ -1315,6 +1316,8 @@ fn every_ci_job_takes_its_runner_from_its_own_gate_job() {
         ("semver", "linux-x64"),
         ("msrv", "linux-x64"),
         ("cli", "linux-x64"),
+        ("cli-windows-x86_64", "windows-x64"),
+        ("cli-windows-arm64", "windows-arm64"),
         ("provenance", "linux-x64"),
         ("ci-ok", "linux-x64"),
     ] {
@@ -1475,9 +1478,13 @@ fn every_workflow_job_takes_its_runner_from_its_own_gate_job() {
                     Some("antimatter-vps-gate"),
                     "{file} jobs.{name} must run on the gate runner"
                 );
+                // Linux classes, and the Windows ones the cli-windows jobs
+                // ask for (the release zip is tested where it runs).
                 for step in steps_of(body, name) {
+                    let run = run_of(step);
                     assert!(
-                        run_of(step).starts_with("runner-gate pick linux-"),
+                        run.starts_with("runner-gate pick linux-")
+                            || run.starts_with("runner-gate pick windows-"),
                         "{file} jobs.{name} must only pick a runner"
                     );
                 }
