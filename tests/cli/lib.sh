@@ -52,7 +52,12 @@ jq_check() {
 }
 
 mkdir -p "$REPO/tmp"
-SANDBOX="$(mktemp -d "$REPO/tmp/cli-$NAME.XXXXXX")"
+# THE SANDBOX IS SPELLED THE WAY THE TOOLS SPELL A PATH. The tools are
+# native binaries on Windows, and they cannot open the MSYS path mktemp
+# prints there (/c/...): Git Bash's `pwd -W` names the same directory as
+# C:/..., which cat, cmp and the other MSYS commands accept as well. On
+# every other platform `pwd -W` is not a flag, and mktemp's path stands.
+SANDBOX="$(cd "$(mktemp -d "$REPO/tmp/cli-$NAME.XXXXXX")" && { pwd -W 2>/dev/null || pwd -P; })"
 trap 'rm -rf "$SANDBOX"' EXIT HUP INT TERM
 
 finish() {
