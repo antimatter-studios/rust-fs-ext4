@@ -7,10 +7,16 @@
 # cgroup was made, which for a job's own cgroup is the job. So the I/O is
 # the total at the end, and the memory is the peak, which is what each one
 # can actually offer.
+#
+# A runner with no /proc (Git Bash on a Windows runner) has no cgroup to
+# read: the peak is reported as unknown, not as a failure, as job-memory.sh
+# reports it. REPORT_PEAK_PROC names the process directory (the tests use a
+# missing one).
 set -euo pipefail
 
-group=$(awk -F: '$1 == "0" && $2 == "" { print $3; exit }' /proc/self/cgroup)
-read -r root mount < <(awk '/ - cgroup2 / { print $4, $5; exit }' /proc/self/mountinfo) || true
+proc="${REPORT_PEAK_PROC:-/proc/self}"
+group=$(awk -F: '$1 == "0" && $2 == "" { print $3; exit }' "$proc/cgroup" 2>/dev/null) || group=
+read -r root mount < <(awk '/ - cgroup2 / { print $4, $5; exit }' "$proc/mountinfo" 2>/dev/null) || true
 
 peak=unknown
 relative=
