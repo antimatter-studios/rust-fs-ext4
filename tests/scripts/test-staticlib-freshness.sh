@@ -64,6 +64,21 @@ ln -s "$cache" "$ext4/target"
 # copied core instead, through the local override
 # docs/developing-against-core.md describes, so case 2 can edit it. The lock
 # is resolved once against the override, before anything is judged.
+# THE SIBLING MUST CLAIM THE VERSION THE LOCK HOLDS, not the one its own
+# source has. cargo compares a [patch] against Cargo.lock, and says so
+# itself: "If the patch has a different version from what is locked in the
+# Cargo.lock file, run `cargo update` to use the new version." A sibling one
+# release behind crates.io is then IGNORED -- the build uses the published
+# crate, and editing the sibling's source changes nothing, which the check
+# below reported as "chore staticlib called a stale archive up to date".
+# It is set BEFORE the lock is resolved, so the lock records the sibling as
+# the path package and the --locked builds below accept it.
+locked="$(awk '/^name = "rust-fs-core"$/ { getline; if ($1 == "version") { gsub(/"/, "", $3); print $3; exit } }' "$ext4/Cargo.lock")"
+[ -n "$locked" ] || fail "Cargo.lock names no rust-fs-core version to give the sandbox sibling"
+sed -i.bak -E 's/^version = "[^"]+"/version = "'"$locked"'"/' "$sandbox/rust-fs-core/Cargo.toml"
+grep -q "version = \"$locked\"" "$sandbox/rust-fs-core/Cargo.toml" ||
+    fail "could not put the sandbox sibling at the locked core version $locked"
+
 mkdir -p "$ext4/.cargo"
 printf '[patch.crates-io]\nrust-fs-core = { path = "../rust-fs-core" }\n' > "$ext4/.cargo/config.toml"
 (cd "$ext4" && cargo metadata --format-version 1 >/dev/null 2>>"$log") ||
@@ -92,19 +107,6 @@ staticlib "fs_core.h deleted" || fail "chore staticlib failed after dist/include
 # 2. Core code changed: the archive must be rebuilt and carry the new code.
 #    An exported symbol is the evidence, since cargo would rebuild an .a with
 #    identical bytes for a comment-only edit.
-# THE SIBLING MUST CLAIM THE VERSION THE LOCK HOLDS, not the one its own
-# source has. cargo compares a [patch] against Cargo.lock, and says so
-# itself: "If the patch has a different version from what is locked in the
-# Cargo.lock file, run `cargo update` to use the new version." A sibling one
-# release behind crates.io is then IGNORED -- the build uses the published
-# crate, and editing the sibling's source changes nothing, which the check
-# below reported as "chore staticlib called a stale archive up to date".
-locked="$(awk '/^name = "rust-fs-core"$/ { getline; if ($1 == "version") { gsub(/"/, "", $3); print $3; exit } }' "$ext4/Cargo.lock")"
-[ -n "$locked" ] || fail "Cargo.lock names no rust-fs-core version to give the sandbox sibling"
-sed -i.bak -E 's/^version = "[^"]+"/version = "'"$locked"'"/' "$sandbox/rust-fs-core/Cargo.toml"
-grep -q "version = \"$locked\"" "$sandbox/rust-fs-core/Cargo.toml" ||
-    fail "could not put the sandbox sibling at the locked core version $locked"
-
 probe="fs_core_freshness_probe_$$"
 printf '\n#[no_mangle]\npub extern "C" fn %s() -> u32 { 330 }\n' "$probe" >> "$sandbox/rust-fs-core/src/lib.rs"
 staticlib "core source edited" || fail "chore staticlib failed after a rust-fs-core source changed; see $log"
