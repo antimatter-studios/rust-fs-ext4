@@ -84,20 +84,20 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   # THE RELEASE TARBALL is rust-fs-core's release-cli workflow, called here
-  # (#481). It builds the multi-call binary natively on darwin-arm64 and
-  # linux-x86_64, packages it with `../rust-fs-core/scripts/package-cli.sh` from what
+  # (#481). It builds the multi-call binary on darwin-arm64, linux-x86_64 and
+  # linux-arm64 (the arm64 leg runs the packaged `fs.ext4 --version` on an
+  # aarch64 host before it is attached), packages it with `../rust-fs-core/scripts/package-cli.sh` from what
   # Cargo.toml's [package.metadata.package-cli] declares -- bin/rust-fs-ext4,
   # mkfs.ext4, fsck.ext4 and fs.ext4 as relative symlinks to it, the man
   # pages and completions the binary writes, share/rust-fs-ext4/CAVEATS and
-  # LICENSE -- and checks it; then its one write job attests both tarballs
+  # LICENSE -- and checks it; then its one write job attests every tarball
   # and attaches them to this tag's release. This repository once carried
   # its own copy of all of that, and the family's copies drifted.
   #
   # Pinned to a commit SHA: the called workflow runs with the grants below, and
-  # a tag can be moved. The SHA is the first whose every job, each package leg
-  # included, takes its runner from its own gate; no tag has it yet. Between
-  # core-ref's tag and this SHA core changed only workflows and their test, so
-  # the scripts the called workflow runs are the same files. core-ref
+  # a tag can be moved. The SHA is core's v0.6.0 tag: every job, each package
+  # leg included, takes its runner from its own gate, and it adds the
+  # linux-arm64 leg (rust-fs-core#618). core-ref
   # is the tag chores.yml pins the sibling to, and toolchain the one
   # rust-toolchain.toml pins; tests/ci_profile.rs holds all three to that.
   #
@@ -111,7 +111,7 @@ jobs:
       contents: write
       id-token: write
       attestations: write
-    uses: antimatter-studios/rust-fs-core/.github/workflows/release-cli.yml@9116ea999ed57f835cd1cf9933f8e575dae42a4c # main after v0.5.1: every job gated
+    uses: antimatter-studios/rust-fs-core/.github/workflows/release-cli.yml@f89f64c0732e5a1f92e273d9439f29ca76ab2d74 # v0.6.0: every job gated, linux-arm64 leg
     with:
       core-ref: latest
       toolchain: 1.95.0
