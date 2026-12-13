@@ -19,6 +19,6 @@ jobs:
     permissions:
       contents: write
       pull-requests: read
-    uses: antimatter-studios/rust-fs-core/.github/workflows/branch-reap.yml@9116ea999ed57f835cd1cf9933f8e575dae42a4c # main after v0.5.1: every job gated
+    uses: antimatter-studios/rust-fs-core/.github/workflows/branch-reap.yml@f89f64c0732e5a1f92e273d9439f29ca76ab2d74 # v0.6.0: every job gated, linux-arm64 leg
     with:
       core-ref: latest

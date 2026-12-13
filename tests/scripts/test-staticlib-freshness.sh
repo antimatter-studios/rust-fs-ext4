@@ -59,6 +59,27 @@ cp -R "$REPO/Cargo.toml" "$REPO/Cargo.lock" "$REPO/chores.yml" "$REPO/rust-toolc
 cp -R "$REPO/tests/support" "$ext4/tests/"
 cp -R "$CORE/Cargo.toml" "$CORE/src" "$CORE/include" "$sandbox/rust-fs-core/"
 [ -f "$CORE/rust-toolchain.toml" ] && cp "$CORE/rust-toolchain.toml" "$sandbox/rust-fs-core/"
+
+# THE SANDBOX SIBLING MUST CLAIM THE VERSION THE LOCK HOLDS, not the one its
+# own source has. cargo compares a [patch] against Cargo.lock and IGNORES the
+# one whose version differs, saying so itself: "If the patch has a different
+# version from what is locked in the Cargo.lock file, run `cargo update` to use
+# the new version." The build then compiles the published crate, editing the
+# sibling's source changes nothing, and case 2 below reports "chore staticlib
+# called a stale archive up to date" -- measured 2026-12-13 with core on 0.6.0
+# and this crate's lock on 0.5.2. Put the sandbox copy at the locked version
+# BEFORE the override is resolved below, so the resolution uses it.
+locked="$(awk '/^name = "rust-fs-core"$/ { getline; if ($1 == "version") { gsub(/"/, "", $3); print $3; exit } }' "$ext4/Cargo.lock")"
+[ -n "$locked" ] || {
+    echo "FAIL  Cargo.lock names no rust-fs-core version to give the sandbox sibling" >&2
+    exit 1
+}
+sed -i.bak -E 's/^version = "[^"]+"/version = "'"$locked"'"/' "$sandbox/rust-fs-core/Cargo.toml"
+grep -qE '^version = "'"$locked"'"$' "$sandbox/rust-fs-core/Cargo.toml" || {
+    echo "FAIL  could not put the sandbox sibling at the locked core version $locked" >&2
+    exit 1
+}
+
 ln -s "$cache" "$ext4/target"
 # Cargo.toml names core by its published version; the sandbox builds the
 # copied core instead, through the local override
