@@ -1,6 +1,6 @@
 [package]
 name = "rust-fs-ext4"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 autotests = false
 # The oldest toolchain the library and the binaries build on, so an older
