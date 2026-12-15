@@ -5,6 +5,559 @@ pull request; a release gathers them into a section here.
 
 ## [Unreleased]
 
+## [0.9.0] — 2026-12-15
+
+### Added
+
+- `fs.ext4 write --atomic` publishes a complete file in one journal transaction, retaining the existing file's permissions, ownership, and extended attributes. It refuses replacements the journal cannot publish in one step.
+
+- `fs.ext4 export --recursive --preserve=links,times` recreates hard links once per ext4 inode, recreates fast and slow symlinks with their stored target without following them, and sets each file's and directory's access and modification times from the ext4 inode, through rust-fs-core 0.3.15's shared tree transfer.
+
+- `fs.ext4 TARGET export --recursive PATH DEST` copies a directory tree through rust-fs-core 0.3.15's shared tree transfer, over ext4 lookup, listing, stat and positioned reads. Every item is reported, existing files are refused unless `--replace` is given, `--max-depth` bounds the walk, and symlinks and special files are skipped rather than followed.
+- `fs.ext4 export --verify` reads a staged file back before publishing it.
+
+- `fs.ext4 TARGET export PATH DEST [--replace]` copies a regular file through rust-fs-core 0.3.14's shared bounded transfer, reports its byte count and SHA-256, and publishes a local destination only after a complete copy. `DEST -` writes raw bytes to stdout. Directories and symlinks are refused.
+
+- `fs.ext4 TARGET import --recursive SRC PATH` imports a local directory tree through rust-fs-core 0.4.2's shared tree import. Every item is reported; each file goes through the same staged, journaled publication as a single-file import; existing directories merge and an existing file is refused unless `--replace` is given. `--preserve=links` recreates symlinks without following them and repeats hard links once per source file; `--preserve=times` sets access and modification times. Special files, names ext4 cannot store and `--preserve=sparse` are refused per item while their siblings still land. `--verify` is refused with `--recursive`, and `--preserve` without it.
+
+- `fs.ext4 TARGET import SRC PATH [--replace] [--verify]` imports one regular local file or stdin through rust-fs-core 0.3.14's bounded writer destination. A private file beside PATH is persisted, optionally reopened and SHA-256 verified, then published by a same-directory journaled rename. Failures remove staging and preserve an old destination; a kill may leave a recognisable `.dj-import-*.partial` file visible through `ls`. Atomic publication requires a journal (otherwise exit 3). Stdin is first spooled to a private host temporary file because the released transfer requires a known length.
+
+- **`fs.ext4 ln TARGET PATH` adds a hard link, and `ln -s` makes a symbolic
+  link.** A hard link gives the file TARGET names one more name and one
+  more link, a symlink named as TARGET being linked itself; a symbolic
+  link's target is the text given, never resolved, inline under 60 bytes
+  and in a block from 60. It reports `{"path": ..., "linked": true,
+  "inode": N}` and leaves the volume clean. Every refusal (a name already
+  there, a missing target or parent, a hard link to a directory, a file at
+  65000 links, an empty target or one that does not fit in a block) is
+  decided before the image is opened for writing, for the reason the Linux
+  kernel gives `linkat` and `symlinkat`. The links are checked by `e2fsck
+  -fn` and by the kernel's own mount, and every refusal against the
+  kernel's (#518).
+
+- **`fs.ext4 ls --recursive PATH` walks a tree within stated bounds.**
+  Each entry is the `ls` entry plus its path from the root of the volume
+  and its depth, depth first with each directory's names sorted as bytes,
+  so two runs print the same thing. A symlink is listed and never followed,
+  and a directory whose inode was already visited is listed as `revisited`
+  and not entered again, so a volume whose directories form a cycle still
+  ends. `--max-depth` (default 64) and `--limit` (default 100000) bound the
+  walk; reaching one, or a directory that cannot be read, exits 1 with the
+  entries so far on stdout and the bound or path named on stderr. The
+  listing is checked against GNU find's walk of the kernel's own mount
+  (#515).
+
+- **`fs.ext4 mkdir --parents PATH` (`-p`) makes every missing directory on
+  the way.** Each is made mode 0755, all in one writable open released
+  clean, and the report `{"path": ..., "created": [...]}` lists only the
+  directories made. A chain already there all the way is success, with
+  nothing created and nothing written. A file, a symlink or a name too long
+  anywhere on the way, and an empty path, are refused before the image is
+  opened for writing, for the reason Linux's `mkdir -p` gives, so a refused
+  command makes no part of the chain. A symlink is never followed. The
+  chains are checked by `e2fsck -fn` and by the kernel's own mount, and
+  every refusal against the kernel's (#519).
+
+- **The bytes-per-inode ratio can be chosen at format time.** `FormatOptions::bytes_per_inode` takes it, as `mke2fs -i` does, from 1 KiB to 64 MiB, and `mkfs.ext4 -i BYTES` / `--bytes-per-inode BYTES` sets it; before, `-i` was accepted and ignored with a warning. An inode count (`-N`) takes precedence over it. Unlike the default, a chosen ratio may be below the block size. `mkfs::default_bytes_per_inode` gives the size-based ratio used when neither is chosen.
+
+- **The inode count can be chosen at format time.** `mkfs::FormatOptions` and `mkfs::format_filesystem_with_options` take an inode count, as `mke2fs -N` does. The count is spread over the block groups and rounded as `mke2fs` rounds it: up to whole inode-table blocks, then down to whole bitmap bytes, and clamped to 65536 inodes a group less one table block's worth. `mkfs.ext4 -N COUNT` / `--inodes COUNT` sets it; before, `-N` was accepted and ignored with a warning.
+
+- **`fs.ext4 mv SOURCE PATH` gives a name a new name.** In its own
+  directory or another, a file, a symlink or a directory with its tree;
+  PATH is the new name itself, and a moved directory's `..` and both
+  parents' link counts follow it. A name already at PATH is refused unless
+  `--replace` is given, which replaces it as rename(2) does: a file by a
+  file, an empty directory by a directory. It reports `{"path": ...,
+  "moved": true}` and leaves the volume clean. Every refusal is decided
+  before the image is opened for writing, for the reason the Linux kernel
+  gives `renameat2`. The moves are checked by `e2fsck -fn` and by the
+  kernel's own mount, and every refusal against the kernel's (#517).
+
+- **A linux-arm64 tarball ships with every release.** Beside darwin-arm64 and
+  linux-x86_64, each release attaches `rust-fs-ext4-<version>-linux-arm64.tar.gz`
+  with the same checksum and attestation. Its packaged `fs.ext4 --version` is run
+  on an aarch64 host before the tarball is attached.
+
+- **`fs.ext4 rm PATH` and `fs.ext4 rmdir PATH` remove a name.** `rm`
+  takes away a name that is not a directory (a symlink, never what it
+  points at), and the file goes with its last name; `rmdir` takes away an
+  empty directory. Both report `{"path": ..., "removed": true}` and leave
+  the volume clean. A missing path, a directory given to `rm`, anything but
+  a directory given to `rmdir`, a directory with entries, `.`, `..` and the
+  root are refused, for the reason the Linux kernel gives, before the image
+  is opened for writing. The removals are checked by `e2fsck -fn` and by the
+  kernel's own mount, and every refusal against the kernel's (#516).
+
+- **The journal read as evidence (`fs_ext4::salvage::scan_journal`).** Every
+  copy of a filesystem block the journal ring still holds is listed, from
+  every transaction found -- checkpointed ones on a clean journal included
+  -- with its transaction, whether a commit was found for it, whether the
+  logged block was escaped, and its tag checksum where the journal keeps
+  one. A directory block destroyed in place reads back from the journal's
+  newest copy. Checked against `debugfs logdump` and `e2fsck` on the
+  kernel's ext3 and ext4 journals (#649).
+
+- **Damage-tolerant block maps and directory scans (`fs_ext4::salvage`).**
+  `map_inode` follows an inode's extent tree or direct and indirect block
+  pointers as far as they go, keeping every run it reaches and saying where
+  and why it stopped: a node with a wrong magic number, a pointer outside
+  the volume, a block reached twice, an unreadable node, or fewer blocks
+  than `i_blocks` counts. An extent node whose checksum fails is still
+  followed. `read_directory` scans linear, inline and hashed directories,
+  picks the record chain up again after a broken record length, and finds
+  deleted entries left in a record's slack. Checked against `debugfs`,
+  `e2fsck` and the kernel on `mkfs.ext2`, `mkfs.ext3` and `mkfs.ext4`
+  volumes the kernel filled, intact and damaged (#647).
+
+- **Damage-tolerant reads of the superblock, its backups, the group
+  descriptor tables and inodes (`fs_ext4::salvage`).** Each structure is
+  read where the format puts it and returned with how far it can be
+  believed -- a failed checksum or a pointer outside the volume is reported,
+  not refused -- and every backup copy is listed whether or not it parses.
+  When the primary superblock is unusable the geometry comes from the first
+  sound backup, found through the primary's own layout or by probing the
+  default backup groups. `structure_damage` lists faulty and disagreeing
+  copies and the state the superblock records. The source is a
+  `fs_core::BlockRead`, so these reads cannot write. Checked against
+  `dumpe2fs`, `debugfs` and `e2fsck` on volumes `mkfs.ext2`, `mkfs.ext3` and
+  `mkfs.ext4` made, with a zeroed primary superblock and a broken
+  descriptor checksum (#646).
+
+- **The salvage verbs (`fs_ext4::salvage::Ext4Salvage`).** Find candidates
+  (every inode-table slot that is not all zeros, live or deleted, and every
+  superblock copy, streamed to a sink that can stop the scan), walk an
+  inode's storage as source byte ranges in file order, rebuild the tree
+  from the parent claims directory entries make (orphans and conflicting
+  claims kept), report damage across the superblocks, descriptors, inodes,
+  maps and directories, read raw source bytes by extent, and materialize a
+  plan of source extents, zeros, literal bytes and block runs into a
+  caller's writer, recording the provenance of every byte and writing an
+  unreadable block as zeros instead of failing. Checked against the kernel
+  on `mkfs.ext2`, `mkfs.ext3` and `mkfs.ext4` volumes: every file recovered
+  has the kernel's path and SHA-256, also after a directory block is zeroed (#648).
+
+- **`fs.ext4 stat PATH` reports one path in full.** Inode number, type,
+  permission bits, owner, link count, size, allocated bytes, a symlink's
+  target or a device node's numbers, and the access, modification, change
+  and creation times as seconds plus nanoseconds, with the inode's flags,
+  generation and extended-attribute block under `ext4`. A symlink is
+  reported rather than followed, and a field a 128-byte inode has no room
+  for is null rather than zero. Every field is checked against the
+  kernel's own `stat` on a volume Linux filled (#514).
+
+- **The three API layers of rust-fs-core (`fs_ext4::layers`).**
+  `Ext4Volume` implements `VolumeAPI` and `OpenVolume` (open, or open for
+  salvage from a backup superblock; geometry, every superblock copy,
+  support and a quick health verdict), `PrimitiveAPI` (the on-disk
+  structures, and the salvage verbs through `Ext4Adapter`, a
+  `SalvageAdapter` whose clusters are the volume's blocks) and `FileAPI`
+  (browse, metadata, read and links, by inode number). rust-fs-core's
+  conformance checks pass on every committed fixture but the 70,000-entry
+  directory and on ext2, ext3 and ext4 volumes the kernel filled, and its
+  salvage conformance set passes on healthy and damaged volumes (#651).
+
+- **`export` and `import --recursive --preserve=xattrs` carry extended
+  attributes.** `user.`, `trusted.` and `security.` attributes travel name
+  for name and byte for byte, names that are not UTF-8 included. An item
+  holding an attribute the other side cannot hold, such as a `trusted.`
+  attribute exported by an unprivileged user or a `system.` attribute like
+  an ACL, is refused by name in the report rather than dropped.
+  `--preserve=sparse` and `--preserve=xattrs` cannot be combined in one
+  import.
+- **`Filesystem::apply_setxattr_bytes` is public.** It sets an attribute
+  whose path and name are given as bytes, never decoded.
+
+- **`fs.ext4 truncate PATH SIZE` sets a regular file's length.** A shrink
+  releases the blocks past the new end and a grow reads back as zeros,
+  allocating nothing, through the library's `apply_truncate_ino`, in one
+  writable open released clean. It reports `{"path": ..., "size": N}`.
+  SIZE is a byte count, and anything else is a usage error before the
+  image is opened. A directory, a missing path or parent, a name too long,
+  a file on the way, a symlink (never followed) and an immutable or
+  append-only file are refused before the image is opened for writing,
+  for the reason Linux's `truncate` gives; the shrink of a block-mapped
+  file and any truncate of an encrypted one answer exit 3, which this
+  driver cannot do. The lengths are checked against twins the kernel
+  truncated, on size, allocated blocks and content, by the kernel's own
+  mount and by `e2fsck -fn`, and every refusal against the kernel's
+  (#520).
+
+- **`fs.ext4 write --at BYTES PATH` writes stdin into a file at a
+  position.** Only the bytes written change and nothing is truncated; a
+  write past the end grows the file, the gap reading back as zeros and
+  allocating nothing, through the library's `apply_pwrite_ino`, in one
+  writable open released clean. It reports `{"path": ..., "at": N,
+  "bytes": N, "size": N}`, and nothing on stdin writes nothing. The whole
+  input is read before the image is opened, and a directory, a missing
+  path or parent, a name too long, a file on the way, a symlink (never
+  followed), an immutable or append-only file and a position past the
+  largest file are refused before it is opened for writing, for the
+  reason Linux gives; a block-mapped or encrypted file answers exit 3,
+  which this driver cannot write into. The writes are checked against
+  twins the kernel's `dd conv=notrunc` wrote, on size, allocated blocks
+  and content, by the kernel's own mount and by `e2fsck -fn`, and every
+  refusal against the kernel's (#521).
+
+- **`fs.ext4 xattr PATH [NAME]` lists and reads a path's extended
+  attributes.** Without NAME it reports `[{"name": ..., "size": N}, ...]`,
+  names with their namespace prefix and sorted by their bytes, or size,
+  tab and name with `--text`; with NAME it writes the value's raw bytes to
+  stdout or through `FILE.partial` to `-o FILE`, and a missing attribute
+  exits 1. It reads through the library's `read_all_resolved`, so values
+  in the inode, an external block and an EA inode are all reached, and a
+  symlink's own attributes are read, never its target's. Names and values
+  are checked against what the kernel's `getfattr` returns for attributes
+  Linux set in the user, trusted and security namespaces, with binary and
+  empty values, and the inline-data tail is listed as `system.data`, which
+  the kernel does not show, on exactly the inodes `lsattr` marks inline
+  (#522).
+
+- `XattrEntry::raw_name`, the full name's exact bytes, beside `name`, now
+  their lossy form; `XattrEntry::with_raw_name`; `xattr::get_resolved_raw`
+  and `xattr::list_raw_names`, which take and give names as bytes.
+  `fs_ext4_listxattr` hands back each name's exact bytes (#541).
+
+- **`fsck.ext4` and `Filesystem::audit` report an `i_blocks` that does not
+  count the blocks an inode holds** (`blocks_count`, with both values in the
+  inode's own units). It is reported, not repaired (#709).
+
+- `xattr::split_qualified_name_raw`, `plan_set_in_inode_region_raw`,
+  `plan_remove_in_inode_region_raw`, `plan_set_in_external_block_raw` and
+  `plan_remove_from_external_block_raw`, which take a name as its bytes
+  (#591).
+
+- **`docs/features.md`, a features page kept current by every pull request.**
+  Each feature's state, the release it shipped in, its tracking issue and the
+  test that checks it. The README's status, "What works", "What doesn't work"
+  and roadmap sections, which still called extent-tree mutation at depth two
+  unsupported, are a short summary pointing to it.
+
+### Changed
+
+- **rust-fs-core 0.3.15.** The crate builds against the core release that
+  carries the shared tree source, which recursive export will adapt; the
+  release workflow and branch reaping call that release's workflows.
+- **The minimum supported Rust is 1.89.** rust-fs-core 0.3.15's `cli`
+  feature uses `File::try_lock` and `TryLockError`, stable from Rust 1.89,
+  so `rust-version` moves from 1.87 to 1.89.
+
+- `fs.ext4 ls --recursive` takes its arguments, help, default bounds and bound-reached errors from rust-fs-core's shared listing interface. The defaults, the walk, the error text and the exit statuses are unchanged; the help for `--recursive` now reads "Walk depth first, names sorted as bytes; never follow a symlink".
+- `fs.ext4 export --recursive` and `import --recursive` exit 5 instead of 1 when they published some items of a tree and left others out, through rust-fs-core 0.4.3. A script that checks for exactly 1 needs updating.
+
+- **A pull request runs the quick CI profile; the merge queue runs the full one.**
+  Every pull request, each layer of a stack included, runs the unit tier,
+  lint, semver, msrv and provenance. The merge queue, a push, a tag, a manual
+  dispatch and any unknown event run every VM, fixture, oracle, wasm and CLI
+  job as before, and `ci-ok` refuses a skip the plan did not make.
+
+- A block or inode bitmap that fails its checksum is now `Error::NeedsCheck`, not `Error::BadChecksum { what: "group bitmap" }`; both map to EIO.
+
+- Every rust-fs-core build, fuzz and workflow pin now names 0.3.14.
+
+- **A formatted volume's inode count follows its size, as `mke2fs` sizes it.** Without an inode count, `format_filesystem` and `mkfs.ext4` give one inode per 8 KiB below 3 MiB, per 4 KiB below 512 MiB, and per 16 KiB from there (32 KiB from 4 TiB, 64 KiB from 16 TiB), but never more than one per block. Before, every group got 8192 inodes whatever the block size. That spent about a quarter of a 1 KiB-block volume on inode tables, and gave a full 64 KiB group 8192 inodes where `mke2fs` gives 65280. At 4 KiB blocks on volumes of 512 MiB or more, the count is unchanged.
+
+- **rust-fs-core 0.5, with its `layers` feature, and serde.** The crate
+  builds against the rust-fs-core release that defines the three layers;
+  serde (MIT/Apache-2.0) derives the candidate detail they carry.
+- **Inline files past 60 bytes are mapped whole.** The salvage map of an
+  inline-data inode now includes the in-inode `system.data` attribute that
+  holds bytes past `i_block`, so a walk reads the whole file.
+- **Candidates carry a name.** Each inode candidate is named by the first
+  live entry naming it in a live directory; the rebuilt tree gives every
+  name, one claim per hard link.
+- **Uninitialized extents are kept in a walk.** The crate's own walk lists
+  an uninitialized extent with its blocks, read as zeros, instead of as a
+  hole.
+
+- **A missing path is the `not_found` error kind.** `fs.ext4`'s `ls`, `ls -R`, `stat`, `read` and `export` (single file and `--recursive`) report a path that does not exist with `"kind": "not_found"` beside `error` and `code` in the JSON error, still exit 1, so a script tells it by that field rather than by the message. Built on rust-fs-core 0.4.2, for `CliError::not_found` on Rust 1.89.
+
+- **`fs.ext4`'s namespace verbs exit 4 when the volume's state refuses them
+  (#592).** `rm`, `rmdir`, `mv`, `ln`, `mkdir`, `truncate` and `write --at`
+  return `refused`, exit 4, with `"code": 4` in the JSON error, when they
+  meet a directory that is not empty, a name already there, a missing target
+  or a part of the path that is not a directory. They returned 1 before.
+  Every other failure keeps its status, as the CLI contract has it.
+- **Built on rust-fs-core 0.3.17**, for `CliError::refused_by_state`.
+
+- **The family's scripts run in place from rust-fs-core, and this repository
+  keeps no copy.** `scripts/core.sh` and `scripts/tier.sh` are gone; CI and
+  chores run `../rust-fs-core/scripts/NAME.sh` at the pinned version
+  (rust-fs-core 0.3.3, #212).
+- **A release's notes are its CHANGELOG section**, and a tag the CHANGELOG
+  does not describe stops before anything is published (rust-fs-core#209).
+
+### Removed
+
+- **`cargo install` puts only `rust-fs-ext4` on PATH.** The standalone
+  `mkfs_ext4` target, which every `cargo install` installed beside the
+  multi-call binary, is gone; `mkfs.ext4` is the multi-call binary run under
+  that name, with the same flags. `tests/one_binary_on_path.rs` refuses any
+  second `[[bin]]` (#498).
+
+### Fixed
+
+- A file whose blocks are the superblock, the descriptors, a bitmap, an inode table, the journal, the resize inode, a quota file or the orphan file, or lie past the volume's end, is not freed or written into, and no new file is given such a block.
+- A block or inode bitmap that fails its checksum is not changed, by a crash recovery neither, and an inode still in use that the bitmap calls free is not given out. The error, `Error::NeedsCheck`, says to run a file system check. After a power cut a volume without a journal can need one before its next change.
+- A name for a reserved or free inode can no longer be renamed over, replaced, truncated, punched or given attributes.
+- A write, punch, preallocation or shortening refuses an extent node that fails its checksum.
+- A zero range is one transaction: one that is refused keeps the data, and it can be longer than one extent. One longer than the free space is refused at once.
+- A preallocated or zeroed part of a file can be written however many pieces the file has; it was refused as unsupported where the split pieces did not fit the inode.
+- A write into block 2^32 - 1 is refused as too large, and no room for an extent tree block is no space instead of corruption.
+- A write longer than one commit that does not fit writes nothing.
+- `fs.ext4 write` of a new file and `fs.ext4 mkdir --parents` that do not fit leave the image byte for byte as it was.
+
+- `fs.ext4 TARGET import --recursive --preserve=times` refuses, in that item's report entry, a time the destination inode cannot hold (outside 1901..2446, or past 2038 on a volume of 128-byte inodes) instead of reporting it as a failure; the time is never stored truncated.
+
+- **A layout a short final group cannot hold is refused before anything is written.** Every group is now laid out first. Before, the groups ahead of the short one were written and the format then failed partway through.
+
+- **Truncate grow is refused above the file-size limit of its ext4 block
+  mapping.** Extent-mapped and indirect-mapped files now share the kernel's
+  size boundary, including `EFBIG` at the first byte beyond it. Kernel-oracle
+  coverage checks the exact boundary and the first refused byte with 1 KiB
+  and 4 KiB blocks, and with `huge_file` enabled and disabled (#538).
+
+- **An extended attribute name that is not UTF-8 no longer makes every
+  attribute on its inode unreadable.** Linux takes any bytes but NUL in a
+  name, and both entry parsers refused such a name as corrupt, so
+  `read_all`, `read_all_resolved`, `list_names`, `get` and `get_resolved`
+  failed for the whole inode, and so did reading an inline file holding
+  one, whose tail is found as `system.data`. `fs.ext4 xattr` now lists
+  such a name lossily with its exact bytes in `name_hex`, as the shared
+  CLI contract defines, and finds NAME by its raw bytes, checked against
+  names the kernel set (#541).
+
+- **Without a journal, a write's new extent tree blocks reach the disk before
+  anything that points at them.** The commit wrote its blocks in block-number
+  order, so the inode or a parent index node could land before the new leaf it
+  names. A power cut between them left a pointer to stale bytes: the next read
+  failed on the extent header, and `e2fsck` would clear the node along with the
+  data it mapped. The blocks a commit allocates now go first and are flushed
+  before the rest. A punch that moves the extent root into a new leaf no longer
+  takes that leaf from the blocks it frees, which the inode on disk still maps,
+  and a block bitmap is written whole only after the pointers, so a cut never
+  leaves blocks the file still maps marked free. A descriptor that clears
+  `BLOCK_UNINIT` or `INODE_UNINIT` now reaches the disk before anything that
+  points into its group: written after, a cut left a file's new block or a
+  new directory's inode in a group every reader took for empty, and the next
+  write handed it out again (#695).
+
+- **Orphan recovery cut short on a volume without a journal no longer leaves
+  the free counts too high or blocks held by nothing.** A retry after a cut
+  that had written a group descriptor but not the inode table credited the
+  orphan's blocks and inode a second time. When the orphan's blocks sat in a
+  later group than its inode, a cut could zero the inode before that group's
+  bitmap was written, so the retry had nothing left to free and the blocks
+  stayed allocated with nothing naming them. A free count that is too high can
+  let a later allocation take blocks still in use. Recovery now writes the
+  bitmaps and descriptors before the inode and the superblock, sets each
+  group's free counts from the bitmaps it updates, and sets the superblock's
+  totals from the sum over the group descriptors, so a retry ends with the
+  same counts however much of the earlier attempt reached the disk (#696).
+- **Orphan recovery retried after a cut no longer drops a shared xattr
+  block's reference twice.** Without a journal, a retry after a cut that had
+  written the orphan's shared xattr block but not cleared the orphan lowered
+  the block's reference count again, and at a count of one freed the block
+  under the file still using it. A retry now takes the count from the inodes
+  that still name the block, and the block is written before the orphan's
+  inode, so the count ends right whatever the cut (#706).
+
+- On volumes without a journal, an extent-tree split during a file write,
+  fallocate, or directory growth preserves either the old or the new mapping
+  after a power cut. Both halves of a split leaf or index node are written to
+  new blocks before the parent switches to them. The old nodes stay allocated
+  until that switch is durable (#704).
+
+- **Orphan recovery of a directory now lowers its group's used directory
+  count.** A directory removed while still open and reclaimed at the next
+  mount left its group's `bg_used_dirs_count` one too high, which e2fsck
+  reports as "Directories count wrong for group". Recovery now sets the count
+  from the directories the group's inode bitmap still holds, so a recovery
+  retried after a cut on a volume without a journal ends with the same count
+  instead of lowering it twice (#705).
+
+- **A truncated file recovered from the orphan list after a cut keeps the
+  right `i_blocks`.** Without a journal, recovery of a file truncated with its
+  links kept set `i_blocks` to the old count less the blocks it freed. A retry
+  after a cut that had written the file's extent leaf and bitmaps but not its
+  inode freed nothing and kept the old count, which `e2fsck` reports as
+  "i_blocks is X, should be Y". Recovery now sets `i_blocks` from what the
+  file holds after the truncate: its data blocks, its extent tree blocks, its
+  xattr block and the blocks of any xattr value held in an EA inode, which are
+  charged to the file that owns the value (#709).
+
+- On volumes without a journal, punching a hole in a file whose extent tree
+  has more than one leaf preserves either the old or the new file after a
+  power cut. The leaves the punch changes, and the index nodes above them,
+  are written to new blocks before the inode switches to them, and the old
+  nodes are freed only after that switch, so a cut can no longer leave a
+  tree that maps neither file (#710). Nodes the punch does not change keep
+  their blocks, so a punch needs at most one free block for each level of
+  the tree it touches (#718): on a volume without them it fails with "no
+  space left on device" (ENOSPC) and changes nothing, where it used to
+  succeed.
+
+- **Without a journal, a new file's or directory's inode is marked in use and
+  written before the directory entry that names it.** On a volume without a
+  journal, a power cut during a create or mkdir could leave the new name on
+  the disk while the inode bitmap still showed its inode as free and the inode
+  itself was never written. `e2fsck` reported the entry as pointing at an
+  unused inode, and the next create could hand the same inode to a second
+  name, so two files shared one inode and writing either overwrote the other.
+  The inode bitmap with only the new inodes added, and the new inodes' table
+  entries, now reach the disk before the directory block, and inodes a
+  commit frees are marked free only after the entries that named them are
+  gone. A power cut during a create, mkdir, unlink or rmdir now leaves at
+  worst an inode and its blocks that nothing names, which `e2fsck` frees or
+  moves to `/lost+found`; never one inode with two names (#711).
+
+- **Without a journal, a group descriptor never counts freed blocks or inodes
+  that the bitmap on disk does not yet free.** A write that freed blocks, or an
+  unlink that freed an inode, sent the group's descriptor, with the higher free
+  count and the new bitmap checksum, before the bitmap, so every cut between
+  them left the descriptor ahead of its bitmap. The descriptor now goes out
+  first describing only the allocations, and counts the frees after the bitmap
+  is on disk. Two blocks cannot land together without a journal: at the one cut
+  between the bitmap and its descriptor, the descriptor still describes the
+  bitmap before the frees. Its free count only leaks the freed space, but on a
+  `metadata_csum` volume its bitmap checksum does not match, so the kernel
+  reports that group's bitmap as corrupt until `e2fsck -p` rewrites it (#712).
+
+- **Without a journal, a power cut during an unlink, rmdir or rename over an
+  existing name no longer leaves the name on a cleared inode.** The freed
+  inode's table entry used to go out with the directory block that drops its
+  name, in block-number order, so a cut between the two left the name pointing
+  at an inode already wiped. `e2fsck` reported the entry as pointing at a
+  deleted inode, and until it ran the name could be neither removed (`Stale`)
+  nor created again (`AlreadyExists`). The freed inode's table entry now
+  reaches the disk only after every directory block that named it, and an
+  inode table block that also holds a new or changed inode goes out twice:
+  first with only those inodes changed, then whole. A cut now leaves at worst an
+  inode and its blocks that nothing names, which `e2fsck` frees or moves to
+  `/lost+found` (#717).
+
+- **Without a journal, rmdir no longer lowers a group's used-directories count
+  before the inode bitmap frees the directory.** The group descriptor that went
+  out ahead of the inode bitmap already left the removed directory out of
+  `bg_used_dirs_count`, so a cut between them left a count lower than the
+  directories the bitmap on disk still held. The kernel does not check this
+  count at mount and `e2fsck -p` corrects it, but the descriptor now keeps the
+  directory in its count until the bitmap that frees it is on disk (#719).
+
+- **ext2 and ext3 directories are listed.** `Filesystem::read_dir_ino`, and
+  everything built on it, refused every directory mapped by direct and
+  indirect block pointers with "legacy (non-extent) dirs not yet
+  supported", though path lookup through the same directories worked. It
+  now follows either map (#650).
+
+- High-level writes on one mount are serialized from path resolution and staging through commit, preventing duplicate inode allocation and lost metadata updates between concurrent Rust or C ABI callers while keeping readers independent of the write lock.
+
+- **A fragmented file or folder written in 2, 8 or 32 KiB blocks is one Linux can read.** On a volume with metadata checksums, a file in more than four pieces keeps its map in a separate block. The driver put that block's checksum four bytes too late in these block sizes, in every release to v0.8.0. Linux refuses such a file and `e2fsck` reports its checksum. The data is intact. Files already written this way are still read here. A change to a file's map puts right only the blocks that change rewrites, so the others stay wrong and Linux still refuses the file; `fsck.ext4 -y` puts right every index and leaf block of every file and folder it reaches, once the rest of the block checks good, and `fsck.ext4` without `-y` and the salvage walk report each one as `extent_block_checksum`, saying that Linux refuses it. 1, 4, 16 and 64 KiB blocks were never affected.
+
+- **`chore fixtures` finishes on macOS.** The guest built every image, and the
+  copy into `test-disks/` then failed: macOS's `cp` refuses GNU's
+  `--sparse=always`. `scripts/copy-sparse.sh` keeps the holes with GNU `cp` and
+  uses a plain copy, which APFS clones, with BSD's.
+
+- **An extended attribute that fits in the inode now sets `ext_attr`.**
+  Only the external-block path set the feature, so on a volume made
+  without it, as this crate's mkfs makes one, an attribute stored in the
+  inode was written where `debugfs ea_list` lists nothing and `e2fsck`
+  reads nothing. Setting any attribute now ORs `COMPAT_EXT_ATTR` into the
+  superblock, with its checksum, in the same transaction as the attribute.
+
+- **A path whose middle names a symbolic link resolves through the link.**
+  `fs.ext4 rm /dirlink/x`, where `dirlink` names a directory holding `x`,
+  removed nothing and said "not a directory"; every verb and C entry point
+  that takes a path now follows a link met before the final component, as
+  the Linux kernel does: an absolute target from the root, a relative one
+  from the directory holding the link. The final component is still never
+  followed, so `rm` of a link removes the link. More than 40 links in one
+  lookup, the kernel's limit, is refused as `ELOOP` ("too many levels of
+  symbolic links") through the new `Error::SymlinkLoop`. Checked against
+  the kernel's own mount (#531, #564).
+
+- The job memory sampler's `start` removes the previous sampler's pid file
+  before it starts its own. The wait for the file to appear therefore waits
+  for the sampler it had just made; before, a start after another one returned
+  at once on the old file, and `report` then stopped the pid written there — a
+  dead process, or, once the kernel reused the number, one that was not the
+  sampler — while the sampler this job had started kept running. The family's
+  `rust-fs-xfs` run 48951861375 measured it as "the sampler N outlived the
+  report" ten seconds after the report, on a pull request that changed nothing
+  in the sampler. The check here no longer waits a fixed 0.3 s on `kill -0`
+  either: a killed process answers `kill -0` until its parent reaps it, and a
+  reused number answers for a process that is not the sampler, so `ps` decides
+  and `kill -0` stays the fallback for a host with no `ps`.
+
+- The job memory report stops its sampler on a runner where the sampler is still
+  in its `sleep`. The sampler is started under `setsid`, so its pid is also its
+  process group's, and a `SIGTERM` sent to the shell alone is handled only when
+  that `sleep` returns: the report sometimes left the sampler alive, and `chore
+  test:scripts` failed with "the sampler N outlived the report" on a pull request
+  that changed nothing in the sampler. The report now terms the process group, and
+  falls back to the process on its own where `setsid` made no new group.
+
+- **A formatted volume carries `large_file`.** `format_filesystem` and `mkfs.ext4` now format every flavor with `RO_COMPAT_LARGE_FILE`, as `mke2fs` does by default.
+- **Without a journal, `large_file` reaches the disk before the size that needs it.** The flag is written to the superblock before the enlarged inode, so power lost partway through the write never leaves a file past 2 GiB - 1 on a volume without it.
+
+- **A device that ends in a short block group is formatted, as `mke2fs` formats it.** `format_filesystem` and `mkfs.ext4` refused any ext4 size whose last group could not hold its own metadata ("group overhead exceeds group size"). Now a last group that cannot hold its bitmaps, its inode table, any superblock backup and 50 data blocks is left off the volume, and the layout is worked out again. The volume is then a little smaller than the device, and the superblock's block count says so. With an inode count requested, the volume still holds at least that many.
+
+- Growing a regular file beyond 2 GiB - 1 stages the `large_file` feature flag in the same transaction as its inode, including when another caller creates a file on the same mount.
+
+- **An indirect map too large for its tree is refused before it is built.**
+  `indirect_mut::plan_contiguous` filled the whole tree (about 70 MiB at 1 KiB
+  blocks) and took a block from the caller for each part of it before it
+  refused the count. It now refuses first. Plans that fit are unchanged.
+
+- **Recovery recounts the superblock's free block and inode totals.** The
+  kernel writes those totals back lazily, so after a crash its log brings the
+  group descriptors up to date and leaves the superblock behind; a replay that
+  kept them left `e2fsck -fn` reporting "Free blocks count wrong" and "Free
+  inodes count wrong". Completing recovery now sets both to the sums over the
+  group descriptors, in the same write that clears `needs_recovery` (#507).
+  `tests/lazy_write_over_kernel_log.rs` runs the field sequence end to end: a
+  kernel crash image, a lazy mount that refuses to write before replay, then a
+  directory and its entries in a group still `INODE_UNINIT`, judged by
+  `e2fsck` and read back by the kernel (#506).
+
+- **`fs.ext4 export --preserve` without `--recursive` is refused, not ignored.** A single-file export given `--preserve=links`, `--preserve=times` or both now exits 2 with a usage error naming `--preserve` and `--recursive` before the image is opened, instead of publishing a file whose times were the export's own; `--help` states that `--preserve` requires `--recursive`.
+
+- **`chore staticlib` copies the archive from where cargo built it.** The task
+  read a fixed `target/` while cargo honoured `CARGO_TARGET_DIR` and
+  `build.target-dir`, so the copy failed after a good build, or shipped an old
+  archive left in `target/` without an error (#624).
+
+- **Symlink targets leave room for their terminating byte.** The library's
+  path and inode creation APIs now reject targets of 1024 bytes on 1 KiB
+  volumes and 4096 bytes on 4 KiB volumes with `NameTooLong` before writing
+  anything, matching the kernel and the CLI's existing precheck. Targets
+  one byte shorter remain accepted and are checked through the kernel's
+  own `symlinkat` and `readlinkat` calls (#536).
+
+- **A trailing slash follows a symbolic link to a directory.** Path lookup
+  now resolves `/dirlink/` to the directory the link names, so `fs.ext4 ls`
+  and `stat` agree with Linux. A trailing slash on a file, including one
+  inside an expanded link target, is refused as not a directory. Without
+  the slash, the final component still names the link itself, so removing
+  it leaves its target intact. Checked against the kernel's own mount (#559).
+
+- **`fs_ext4_getxattr`, `fs_ext4_setxattr` and `fs_ext4_removexattr` take
+  a name that is not UTF-8.** `fs_ext4_listxattr` hands back each name's
+  exact bytes, and Linux takes any bytes but NUL in a name, but the calls
+  that take a name back refused one that is not UTF-8 with `EINVAL`. They
+  now match, replace and remove it by its bytes, checked against names
+  the kernel set (#591).
+
+- **A transient HTTP 5xx from the chore release download no longer fails a CI
+  job.** `scripts/ci-install-chore.sh` retries both downloads up to five times on any error; the checksum check still
+  guards what was fetched.
+
+### Thanks to outside contributors
+
+Thank you to the people outside the project for their work on these pull requests:
+
+- @cyberphantom52: #596, #605, #607, #608
+
 ## [0.8.0] — 2026-10-06
 
 ### Changed
