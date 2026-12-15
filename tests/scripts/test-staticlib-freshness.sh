@@ -15,11 +15,11 @@
 #      FAILS and leaves the lock untouched (--locked), rather than shipping
 #      dependency versions CI never tested.
 #
-# IT RUNS IN A SANDBOX, a copy of this crate and of ../rust-fs-core side by
-# side, the copy of core patched in for the published one, so case 2 and
-# case 3 can edit core and the manifest without touching a real checkout. The sandbox has no ../fs-linux-test-harness beside it, so
-# chore's after_all reaper (chores.yml `lifecycle:`) does nothing: this test
-# cannot stop a VM some other run is using.
+# IT RUNS IN A SANDBOX. The crate and a copy of the Core release selected by
+# Cargo.lock sit side by side. A local patch lets cases 2 and 3 edit the
+# dependency and manifest without touching the registry cache. The sandbox
+# has no ../fs-linux-test-harness beside it, so chore's after_all reaper
+# (chores.yml `lifecycle:`) cannot stop another run's VM.
 #
 # TRIPLE is the host's, passed on the command line: the build is the task's
 # own, but a Linux runner cannot link the crate's binary for the Apple
@@ -30,7 +30,6 @@
 set -uo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-CORE="$REPO/../rust-fs-core"
 LIB=fs_ext4
 
 fails=0
@@ -39,7 +38,7 @@ fail() { echo "FAIL  $*" >&2; fails=$((fails + 1)); }
 # NOTHING SKIPS: what this needs and cannot find is a failure naming the
 # task that provides it.
 command -v chore >/dev/null 2>&1 || { echo "FAIL  chore is not on PATH (the CI job installs it with rust-fs-core's install-chore action)" >&2; exit 1; }
-[ -f "$CORE/Cargo.toml" ] || { echo "FAIL  ../rust-fs-core is missing (chore siblings)" >&2; exit 1; }
+command -v jq >/dev/null 2>&1 || { echo "FAIL  jq is not on PATH (install jq to read cargo metadata)" >&2; exit 1; }
 triple="$(rustc -vV | sed -n 's/^host: //p')"
 [ -n "$triple" ] || { echo "FAIL  rustc -vV names no host triple" >&2; exit 1; }
 
@@ -57,49 +56,20 @@ ext4="$sandbox/rust-fs-ext4"
 cp -R "$REPO/Cargo.toml" "$REPO/Cargo.lock" "$REPO/chores.yml" "$REPO/rust-toolchain.toml" \
     "$REPO/src" "$REPO/include" "$ext4/"
 cp -R "$REPO/tests/support" "$ext4/tests/"
-cp -R "$CORE/Cargo.toml" "$CORE/src" "$CORE/include" "$sandbox/rust-fs-core/"
-[ -f "$CORE/rust-toolchain.toml" ] && cp "$CORE/rust-toolchain.toml" "$sandbox/rust-fs-core/"
-
-# THE SANDBOX SIBLING MUST CLAIM THE VERSION THE LOCK HOLDS, not the one its
-# own source has. cargo compares a [patch] against Cargo.lock and IGNORES the
-# one whose version differs, saying so itself: "If the patch has a different
-# version from what is locked in the Cargo.lock file, run `cargo update` to use
-# the new version." The build then compiles the published crate, editing the
-# sibling's source changes nothing, and case 2 below reports "chore staticlib
-# called a stale archive up to date" -- measured 2026-12-13 with core on 0.6.0
-# and this crate's lock on 0.5.2. Put the sandbox copy at the locked version
-# BEFORE the override is resolved below, so the resolution uses it.
-locked="$(awk '/^name = "rust-fs-core"$/ { getline; if ($1 == "version") { gsub(/"/, "", $3); print $3; exit } }' "$ext4/Cargo.lock")"
-[ -n "$locked" ] || {
-    echo "FAIL  Cargo.lock names no rust-fs-core version to give the sandbox sibling" >&2
-    exit 1
-}
-sed -i.bak -E 's/^version = "[^"]+"/version = "'"$locked"'"/' "$sandbox/rust-fs-core/Cargo.toml"
-grep -qE '^version = "'"$locked"'"$' "$sandbox/rust-fs-core/Cargo.toml" || {
-    echo "FAIL  could not put the sandbox sibling at the locked core version $locked" >&2
-    exit 1
-}
+# Core's `latest` sibling is a tools pin and can expose a different feature
+# set. Use the actual locked package so the local patch has both the version
+# and the sources of the release the static library normally builds against.
+core_manifest="$(
+    cd "$ext4" &&
+    cargo metadata --locked --format-version 1 2>>"$log" |
+        jq -er '[.packages[] | select(.name == "rust-fs-core") | .manifest_path]
+                | if length == 1 then .[0] else error("expected one rust-fs-core package") end' 2>>"$log"
+)" || { echo "FAIL  could not locate the locked rust-fs-core package; see $log" >&2; exit 1; }
+cp -R "$(dirname "$core_manifest")/." "$sandbox/rust-fs-core/" ||
+    { echo "FAIL  could not copy the locked rust-fs-core package" >&2; exit 1; }
 
 ln -s "$cache" "$ext4/target"
-# Cargo.toml names core by its published version; the sandbox builds the
-# copied core instead, through the local override
-# docs/developing-against-core.md describes, so case 2 can edit it. The lock
-# is resolved once against the override, before anything is judged.
-# THE SIBLING MUST CLAIM THE VERSION THE LOCK HOLDS, not the one its own
-# source has. cargo compares a [patch] against Cargo.lock, and says so
-# itself: "If the patch has a different version from what is locked in the
-# Cargo.lock file, run `cargo update` to use the new version." A sibling one
-# release behind crates.io is then IGNORED -- the build uses the published
-# crate, and editing the sibling's source changes nothing, which the check
-# below reported as "chore staticlib called a stale archive up to date".
-# It is set BEFORE the lock is resolved, so the lock records the sibling as
-# the path package and the --locked builds below accept it.
-locked="$(awk '/^name = "rust-fs-core"$/ { getline; if ($1 == "version") { gsub(/"/, "", $3); print $3; exit } }' "$ext4/Cargo.lock")"
-[ -n "$locked" ] || fail "Cargo.lock names no rust-fs-core version to give the sandbox sibling"
-sed -i.bak -E 's/^version = "[^"]+"/version = "'"$locked"'"/' "$sandbox/rust-fs-core/Cargo.toml"
-grep -q "version = \"$locked\"" "$sandbox/rust-fs-core/Cargo.toml" ||
-    fail "could not put the sandbox sibling at the locked core version $locked"
-
+# Record the local patch in the sandbox lock before testing the locked builds.
 mkdir -p "$ext4/.cargo"
 printf '[patch.crates-io]\nrust-fs-core = { path = "../rust-fs-core" }\n' > "$ext4/.cargo/config.toml"
 (cd "$ext4" && cargo metadata --format-version 1 >/dev/null 2>>"$log") ||
@@ -136,7 +106,7 @@ grep -qa "$probe" "$ext4/dist/lib$LIB.a" ||
 
 # 3. The core requirement bumped, the lock not: the build must refuse.
 cp "$ext4/Cargo.lock" "$sandbox/Cargo.lock.before"
-sed -i.bak -E 's/^version = "[^"]+"/version = "0.2.999"/' "$sandbox/rust-fs-core/Cargo.toml"
+sed -i.bak -E '/^\[package\]$/,/^\[/{s/^version = "[^"]+"/version = "0.2.999"/;}' "$sandbox/rust-fs-core/Cargo.toml"
 sed -i.bak -E 's/(rust-fs-core = \{ version = )"[^"]+"/\1"=0.2.999"/' "$ext4/Cargo.toml"
 grep -q 'version = "=0.2.999"' "$ext4/Cargo.toml" || fail "could not bump the rust-fs-core requirement in the sandbox Cargo.toml"
 if staticlib "core requirement bumped, lock stale"; then
