@@ -68,6 +68,8 @@ fn payload() -> Vec<u8> {
 
 /// Bytes of a descriptor block before its first tag.
 const HEADER: usize = 12;
+/// The UUID that follows a tag which does not repeat the previous one's.
+const TAG_UUID: usize = 16;
 
 /// A volume with `open`'s journal features and one transaction written by
 /// `debugfs jw`; returns the image and its descriptor block.
@@ -87,18 +89,20 @@ fn written_descriptor(tag: &str, features: &str, open: &str) -> (String, Vec<u8>
     (image, descriptor)
 }
 
-/// Where each logged block number sits in the descriptor. Measured by a
-/// 4-byte window, so a checksum or a UUID that happens to hold another
-/// logged number is mistaken for that tag's own block number.
-fn logged_tag_positions(descriptor: &[u8], _tag_bytes: usize) -> Vec<usize> {
+/// Where each logged block number sits in the descriptor: the first tag at
+/// [`HEADER`], the 16-byte UUID after it, then one `tag_bytes` record per
+/// tag. Each block number is read at that boundary, so a checksum or a UUID
+/// that happens to hold another logged number is not that tag's position.
+fn logged_tag_positions(descriptor: &[u8], tag_bytes: usize) -> Vec<usize> {
     LOGGED
         .iter()
-        .map(|n| {
-            descriptor[HEADER..]
-                .windows(4)
-                .position(|w| w == n.to_be_bytes())
-                .map(|p| p + HEADER)
-                .unwrap_or_else(|| panic!("block {n} is not in the descriptor"))
+        .enumerate()
+        .map(|(i, n)| {
+            let at = HEADER + i * tag_bytes + if i > 0 { TAG_UUID } else { 0 };
+            assert!(at + 4 <= descriptor.len(), "block {n} has no tag at {at}");
+            let stored = u32::from_be_bytes(descriptor[at..at + 4].try_into().unwrap());
+            assert_eq!(stored, *n, "the tag at {at} logs block {stored}, not {n}");
+            at
         })
         .collect()
 }
