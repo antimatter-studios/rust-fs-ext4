@@ -10,8 +10,8 @@
 # A job's cost is not predicted by its name: `fixtures` writes a 3 GiB image
 # and runs no test, and a guest job is not the only one that can hold 4 GiB.
 # A job that calls another workflow has no steps of its own, a gate job that
-# only picks a runner has no checkout, and box-cache.yml's `save` checks out
-# only the harness (`repository:`), so none of them has these scripts to run.
+# only picks a runner has no checkout, and a checkout of only another
+# repository (`repository:`) has none of these scripts to run.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"

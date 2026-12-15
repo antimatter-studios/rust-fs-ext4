@@ -2,7 +2,7 @@
 # The VM host is set up before `chore tools` checks for it.
 #
 # `chore tools` (scripts/tools.sh) fails on a Linux host that has no
-# Vagrant, no QEMU, no qemu-img or no /dev/kvm, and on a runner it is
+# QEMU, no qemu-img or no /dev/kvm, and on a runner it is
 # ../fs-linux-test-harness/scripts/ci-setup-linux.sh that installs them.
 # A job that runs the check first fails before any test has run. That is
 # how the v0.6.0 release run failed (36731070363): release.yml checked the
@@ -61,7 +61,7 @@ jobs:
     steps:
       - name: chore tools
         run: chore tools
-      - name: KVM, QEMU and Vagrant
+      - name: KVM and QEMU
         run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
   never:
     runs-on: ubuntu-latest

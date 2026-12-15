@@ -368,8 +368,9 @@ The tasks are the interface; CI runs exactly these (`chores.yml` has the
 contract at its top):
 
 ```sh
+export FLTH_ENGINE=qemu
 chore siblings        # ../rust-fs-core and ../fs-linux-test-harness at their pinned refs
-chore tools           # what the HOST needs: ripgrep, and the VM (Vagrant/QEMU/KVM)
+chore tools           # what the HOST needs: ripgrep and QEMU with KVM/HVF
 chore fixtures        # build test-disks/*.img in the fs-linux-test-harness VM
 chore test:unit       # no tools, no fixtures, no VM (debug; traps overflows)
 chore test:images     # reads a fixture, needs no VM
