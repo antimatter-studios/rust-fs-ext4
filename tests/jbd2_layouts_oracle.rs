@@ -66,7 +66,14 @@ fn payload() -> Vec<u8> {
         .collect()
 }
 
-fn tag_layout(tag: &str, features: &str, open: &str, expected: usize) {
+/// Bytes of a descriptor block before its first tag.
+const HEADER: usize = 12;
+/// The UUID that follows a tag which does not repeat the previous one's.
+const TAG_UUID: usize = 16;
+
+/// A volume with `open`'s journal features and one transaction written by
+/// `debugfs jw`; returns the image and its descriptor block.
+fn written_descriptor(tag: &str, features: &str, open: &str) -> (String, Vec<u8>) {
     let image = volume(tag, 64, features);
     let data = fs_ext4_test_support::temp_path!("fs_ext4_jbd2_{tag}_{}.bin", std::process::id());
     std::fs::write(&data, payload()).unwrap();
@@ -77,6 +84,31 @@ fn tag_layout(tag: &str, features: &str, open: &str, expected: usize) {
         .stdin(script)
         .output();
     assert!(out.status.success(), "[{tag}] debugfs journal write");
+    let descriptor = read_at(&image, journal_block(&image, 1));
+    let _ = std::fs::remove_file(&data);
+    (image, descriptor)
+}
+
+/// Where each logged block number sits in the descriptor: the first tag at
+/// [`HEADER`], the 16-byte UUID after it, then one `tag_bytes` record per
+/// tag. Each block number is read at that boundary, so a checksum or a UUID
+/// that happens to hold another logged number is not that tag's position.
+fn logged_tag_positions(descriptor: &[u8], tag_bytes: usize) -> Vec<usize> {
+    LOGGED
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let at = HEADER + i * tag_bytes + if i > 0 { TAG_UUID } else { 0 };
+            assert!(at + 4 <= descriptor.len(), "block {n} has no tag at {at}");
+            let stored = u32::from_be_bytes(descriptor[at..at + 4].try_into().unwrap());
+            assert_eq!(stored, *n, "the tag at {at} logs block {stored}, not {n}");
+            at
+        })
+        .collect()
+}
+
+fn tag_layout(tag: &str, features: &str, open: &str, expected: usize) {
+    let (image, descriptor) = written_descriptor(tag, features, open);
 
     let jsb = JournalSuperblock::parse(&read_at(&image, journal_block(&image, 0))).unwrap();
     assert!(
@@ -86,18 +118,8 @@ fn tag_layout(tag: &str, features: &str, open: &str, expected: usize) {
     assert_eq!(jsb.tag_bytes(), expected, "[{tag}] tag_bytes");
 
     // Measured: where each logged block number sits in the descriptor.
-    let descriptor = read_at(&image, journal_block(&image, 1));
-    let at: Vec<usize> = LOGGED
-        .iter()
-        .map(|n| {
-            descriptor[12..]
-                .windows(4)
-                .position(|w| w == n.to_be_bytes())
-                .map(|p| p + 12)
-                .unwrap_or_else(|| panic!("[{tag}] block {n} is not in the descriptor"))
-        })
-        .collect();
-    assert_eq!(at[0], 12, "[{tag}] the first tag follows the header");
+    let at = logged_tag_positions(&descriptor, expected);
+    assert_eq!(at[0], HEADER, "[{tag}] the first tag follows the header");
     assert_eq!(
         at[1] - at[0],
         expected + 16,
@@ -132,7 +154,6 @@ fn tag_layout(tag: &str, features: &str, open: &str, expected: usize) {
         }
     }
     let _ = std::fs::remove_file(&image);
-    let _ = std::fs::remove_file(&data);
 }
 
 #[test]
@@ -163,6 +184,26 @@ fn a_csum_v3_32_bit_journal_has_16_byte_tags() {
 #[test]
 fn a_csum_v3_64_bit_journal_has_16_byte_tags() {
     tag_layout("v3_64", "64bit,metadata_csum", "jo -c -v 3", 16);
+}
+
+/// A copy of a real descriptor whose first tag's checksum field holds another
+/// logged block number's bytes is graded by the tags it has, not by the places
+/// those bytes happen to match. `mkfs.ext4` seeds a csum journal from its
+/// random UUID, so the collision is written into a measured descriptor here
+/// rather than waited for.
+#[test]
+fn a_tag_checksum_holding_another_logged_block_number_is_not_that_tag() {
+    let (image, mut descriptor) =
+        written_descriptor("collide", "^64bit,metadata_csum", "jo -c -v 3");
+    let checksum = HEADER + 12; // block number, flags, high block number, checksum
+    descriptor[checksum..checksum + 4].copy_from_slice(&LOGGED[2].to_be_bytes());
+    let at = logged_tag_positions(&descriptor, 16);
+    assert_eq!(
+        at,
+        [HEADER, HEADER + 32, HEADER + 48, HEADER + 64],
+        "the tags are where they sit, not where the bytes match"
+    );
+    let _ = std::fs::remove_file(&image);
 }
 
 /// `(compat, incompat, s_checksum_type, accepted)` for a clean journal.
