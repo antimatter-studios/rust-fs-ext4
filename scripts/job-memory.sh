@@ -2,7 +2,7 @@
 # job-memory.sh start | report [LIMIT_MIB]  -- what a CI job held in memory (#855).
 #
 # Every CI job has 4 GiB, guest included: QEMU, its virtiofsd, the build and
-# the tests together. The Ryzen runners are pods whose cgroup is capped at
+# the tests together. The homelab runners are pods whose cgroup is capped at
 # exactly that, so the job's own cgroup is the measurement. `start`, right
 # after the job's `actions/checkout` (the step that provides this script),
 # leaves a sampler behind; `report`, as its last step (with `if: always()`),
