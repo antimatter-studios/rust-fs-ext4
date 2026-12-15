@@ -327,6 +327,15 @@ credited in the License section.
 
 Highlights from the last 50 commits, grouped by date.
 
+### 2026-12-15 — 0.9.0
+
+- `fs.ext4` supports verified single-file import and export and recursive
+  directory transfers. Namespace operations refused by the volume's state
+  exit 4, and missing paths report the JSON error kind `not_found`.
+- The release includes an attested Linux arm64 tarball.
+
+See [CHANGELOG.md](CHANGELOG.md#090--2026-12-15) for the full notes.
+
 ### 2026-10-06 — 0.8.0 — published as rust-fs-ext4
 
 - The crate is published as `rust-fs-ext4`, the repository's name, and the
@@ -505,11 +514,6 @@ See [CHANGELOG.md](CHANGELOG.md#070--2026-09-30) for the full notes.
 
 - `f08ec2e` `fs_ext4_mount_rw_with_callbacks` for sandboxed FSKit
   consumers.
-
-### 2026-04-22 — 0.1.3, pre-commit hook
-
-- `b182836` release 0.1.3.
-- `4352d37` pre-commit hook (`cargo fmt --check` + `clippy`).
 
 ### 2026-04-19 — Stability hardening, perf, fsck audit
 
