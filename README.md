@@ -627,8 +627,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 The test contract is a set of chore tasks, and CI runs exactly these:
 
 ```sh
+export FLTH_ENGINE=qemu
 chore siblings      # ../rust-fs-core and ../fs-linux-test-harness at their pinned refs
-chore tools         # what the HOST needs: ripgrep, and the VM (Vagrant/QEMU/KVM)
+chore tools         # what the HOST needs: ripgrep and QEMU with KVM/HVF
 chore fixtures      # build test-disks/*.img (kernel-made, in the harness VM)
 chore test:unit     # the tests that need no tool, no fixture and no VM
 chore test:images   # the tests that read a fixture but need no VM
@@ -662,7 +663,7 @@ oracles (`chore test:kernel`) loop-mount our images there, and
 (gitignored: loop mounts, xattrs, ACLs, inline data, htree directories —
 recipes in `test-disks/guest-build-images.sh`). It is booted by
 [fs-linux-test-harness](https://github.com/antimatter-studios/fs-linux-test-harness)
-(Vagrant + QEMU, KVM on Linux, HVF on macOS; `chore vm:host:check` says
+(QEMU with KVM on Linux and HVF on macOS; `chore vm:host:check` says
 what the host is missing), and it is booted **once** for a whole run: the
 first oracle call brings it up, every later call rides one shared SSH
 connection (~0.1 s per tool invocation). The guest is shared by every

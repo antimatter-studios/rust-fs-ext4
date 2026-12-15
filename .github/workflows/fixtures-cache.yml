@@ -11,8 +11,7 @@ name: Fixtures cache
 # week's runs take.
 #
 # Main only: the default branch's cache is what pull requests and merge
-# groups can see (the same rule as box-cache.yml, and for the same reason:
-# a merge group's cache is scoped to its temporary ref). A push that
+# groups can see. A merge group's cache is scoped to its temporary ref. A push that
 # changes an input seeds a new key; the weekly run proves a cold build.
 on:
   push:
@@ -32,6 +31,7 @@ permissions:
 
 env:
   CI_APT_WRAPPER: sudo
+  FLTH_ENGINE: qemu
   # Every job here has 4 GiB, guest included (#855), and `chore fixtures`
   # boots the shared guest: a host-sized profile asks for more than the job
   # has left after the runner's 1024 MiB, and the boot is refused before it
@@ -76,14 +76,8 @@ jobs:
       - name: Upstream virtiofsd 1.14.0
         # The tag must match LINUX_HARNESS_REF in chores.yml.
         uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@latest
-      - name: KVM, QEMU and Vagrant
-        id: vm-host
+      - name: KVM and QEMU
         run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
-      - name: Restore the Vagrant box
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.vagrant.d/boxes
-          key: ${{ steps.vm-host.outputs.box-cache-key }}
       - name: chore fixtures
         # NO RESTORE OF THE FIXTURES ABOVE, and that is the whole job: this
         # is the cold build that the weekly schedule exists to make.

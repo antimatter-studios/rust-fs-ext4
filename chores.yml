@@ -32,7 +32,7 @@ chore_min_version: 0.6.0
 #   chore siblings     check out ../rust-fs-core and ../fs-linux-test-harness
 #                      at their pinned refs
 #   chore tools        install and verify what the HOST needs: ripgrep, and
-#                      the VM (Vagrant, QEMU, KVM/HVF). NOT e2fsprogs
+#                      the VM (QEMU with KVM/HVF). NOT e2fsprogs
 #   chore fixtures     build test-disks/*.img — kernel-made, so in the
 #                      harness VM (vm:*)
 #   chore test:unit    tests that need no tool, no fixture and no VM
@@ -330,9 +330,7 @@ vars:
   # #117), and leaves the shares of a VM that stays up (harness #130).
   # v0.6.1: the VM-free suite runs no real `sync` on the host (harness #191), so
   # this repository's script guards over the stub engine stop flushing the
-  # machine's disks (harness #153). A macOS host now needs
-  # vagrant-notify-forwarder-christhomas 0.7.7 or newer, which `chore
-  # vm:host:check` says (harness #164).
+  # machine's disks (harness #153).
   # v0.7.1 (v0.7.0 is the break): every consumer on a host uses ONE shared
   # guest, `machines/shared-<guest>/`. There is no private VM and no
   # machine-wide limit on VMs, and nothing replaces the machinery that
