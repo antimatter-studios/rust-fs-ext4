@@ -1126,6 +1126,10 @@ tasks:
       # The family scripts are rust-fs-core's alone: fails on a committed copy,
       # or a call to a local copy.
       - bash ../rust-fs-core/scripts/family-check.sh
+      # release.yml attests the crate it packaged and calls release-cli at the
+      # core tag FS_CORE_REF names (#776: v0.9.0 published, then found no
+      # target/package/*.crate to attest).
+      - bash ../rust-fs-core/scripts/release-gate.sh
       - bash scripts/check-ready-ci-gate.sh
       - scripts/check-provenance.sh
       - bash tests/scripts/test-no-whole-image-reads.sh
