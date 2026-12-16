@@ -1431,7 +1431,13 @@ fn pull_request_workflows_skip_runner_allocation_for_drafts() {
 
 /// The commits of rust-fs-core whose reusable workflows give every job its own
 /// runner gate. A `uses:` job has no `runs-on`, so the called workflow must.
-const GATED_CORE_WORKFLOWS: &str = "f89f64c0732e5a1f92e273d9439f29ca76ab2d74";
+/// v0.6.0 (f89f64c0) for branch-reap and release-cli, and v0.7.1 (194332d5)
+/// for release-cli, read job by job: each job runs on the runner its `-gate`
+/// job picked.
+const GATED_CORE_WORKFLOWS: &[&str] = &[
+    "f89f64c0732e5a1f92e273d9439f29ca76ab2d74",
+    "194332d50feb9b2ae540457b46c7a7d0cd8065ae",
+];
 
 /// NO WORKFLOW NAMES A RUNNER. Every job has a `<job>-gate` job with the same
 /// condition, which asks the runner gate where the job should run.
@@ -1466,7 +1472,9 @@ fn every_workflow_job_takes_its_runner_from_its_own_gate_job() {
                 }
                 assert!(
                     uses.starts_with("antimatter-studios/rust-fs-core/.github/workflows/")
-                        && uses.ends_with(&format!("@{GATED_CORE_WORKFLOWS}")),
+                        && GATED_CORE_WORKFLOWS
+                            .iter()
+                            .any(|commit| uses.ends_with(&format!("@{commit}"))),
                     "{file} jobs.{name} must call a rust-fs-core workflow whose jobs are gated"
                 );
                 continue;

@@ -111,7 +111,7 @@ jobs:
       contents: write
       id-token: write
       attestations: write
-    uses: antimatter-studios/rust-fs-core/.github/workflows/release-cli.yml@f89f64c0732e5a1f92e273d9439f29ca76ab2d74 # v0.6.0: every job gated, linux-arm64 leg
+    uses: antimatter-studios/rust-fs-core/.github/workflows/release-cli.yml@194332d50feb9b2ae540457b46c7a7d0cd8065ae # v0.7.1
     with:
       core-ref: latest
       toolchain: 1.95.0
@@ -192,6 +192,15 @@ jobs:
         uses: antimatter-studios/agent-skills/.github/actions/changelog-notes@ed0b96812c5908478dcd84543debf4d5f8bf87e3
         with:
           tag: ${{ github.ref_name }}
+      # PROVENANCE. `cargo publish` (Rust 1.95) leaves no `.crate` under
+      # target/package, so v0.9.0 published and then had nothing to attest
+      # (#776). The crate is packaged here, on every run, the same packaging
+      # `cargo publish` does; cargo's archive is reproducible, so the file
+      # `cargo publish` uploads is this one.
+      - name: package the crate
+        shell: bash
+        run: cargo package --no-verify
+
       - name: cargo publish
         if: steps.already.outputs.published == 'false'
         env:
@@ -204,13 +213,20 @@ jobs:
         # pinned by that constraint, not by the local path checkout.
         run: cargo publish
 
-      # The attestation is over the `.crate` this publish built, so a download
-      # is checked with `gh attestation verify <crate> --repo
-      # antimatter-studios/rust-fs-ext4`, which names this workflow as its
-      # signer. A version already on crates.io packaged nothing here, so the
-      # step is skipped with the publish above.
+      # Nothing is attested on trust: the file packaged above is compared
+      # with the checksum crates.io records for this version, so the
+      # attestation speaks for the crates.io download. Core's
+      # release-gate.sh requires this before the attest step.
+      - name: the packaged crate is the one crates.io serves
+        shell: bash
+        run: bash ../rust-fs-core/scripts/crate-is-on-crates-io.sh
+
+      # The attestation is over that `.crate`, so a download is checked with
+      # `gh attestation verify <crate> --repo antimatter-studios/rust-fs-ext4`,
+      # which names this workflow as its signer. It runs whether or not this
+      # run published, so a re-run of a tag whose publish succeeded and whose
+      # attestation did not still attests (#776).
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        if: steps.already.outputs.published == 'false'
         with:
           subject-path: target/package/*.crate
       # WHAT THE JOB HELD, memory and disk, even when a step failed: the
