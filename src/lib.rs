@@ -66,6 +66,9 @@ pub mod xattr;
 pub(crate) mod test_image;
 
 // C ABI exports — surface defined in `include/fs_ext4.h`.
+// Off by default, so a Rust crate depending on this one never compiles
+// core's `#[no_mangle]` symbols a second time (rust-fs-core#639, #641).
+#[cfg(feature = "ffi")]
 pub mod capi;
 
 pub use error::{Error, Result};

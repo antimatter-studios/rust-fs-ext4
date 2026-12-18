@@ -138,9 +138,10 @@ session=()
 HARNESS_VM="$REPO/../fs-linux-test-harness/scripts/vm.sh"
 [[ -x "$HARNESS_VM" ]] && session=("$HARNESS_VM" session)
 
-# `--features cli` builds the command-line tools (the `rust-fs-ext4`
-# target requires it), so every tier reaches their tests. The library a
-# consumer links is built without it, and gains nothing from it.
+# `--features cli,ffi` builds the command-line tools (the `rust-fs-ext4`
+# target requires it) and the C ABI (rust-fs-core#641), so every tier
+# reaches their tests. The library a consumer links is built with neither,
+# and gains nothing from them.
 #
 # The `+` form because an empty array is an unbound variable to bash
 # before 4.4, which is what macOS ships.
@@ -152,7 +153,7 @@ HARNESS_VM="$REPO/../fs-linux-test-harness/scripts/vm.sh"
 # standard input, and why Bash 3.2 does not start it with INT ignored.
 [[ -z "$STOP_STATUS" ]] || exit "$STOP_STATUS"
 set -m
-${session[@]+"${session[@]}"} cargo test --features cli "$@" &
+${session[@]+"${session[@]}"} cargo test --features cli,ffi "$@" &
 CHILD_PID=$!
 set +m
 # One that landed after the check above and before the command had a name.

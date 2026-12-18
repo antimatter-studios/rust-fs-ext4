@@ -88,12 +88,26 @@ path = "tests/fuzz_smoke.rs"
 name = "wasm"
 path = "tests/wasm.rs"
 
+# Both demonstrate the C ABI, which builds only with the ffi feature.
+[[example]]
+name = "capi_demo"
+required-features = ["ffi"]
+
+[[example]]
+name = "fsck_demo"
+required-features = ["ffi"]
+
 [features]
 # The command-line tools and nothing else. The plumbing they share --
 # dispatch, --version, doctor, the output contract, man pages and
 # completions -- is rust-fs-core's `cli` feature, turned on only here, so
 # the static library gains nothing. clap is MIT/Apache-2.0.
 cli = ["dep:clap", "dep:same-file", "dep:tempfile", "rust-fs-core/cli"]
+# The C ABI: src/capi.rs and rust-fs-core's `ffi` module beneath it. Off by
+# default, so a Rust crate depending on this one never compiles a second
+# copy of core's `#[no_mangle]` symbols (rust-fs-core#639, #641).
+# `chore staticlib` and the test tiers ask for it by name.
+ffi = ["rust-fs-core/ffi"]
 
 [dependencies]
 crc32c = "0.6"
@@ -106,15 +120,16 @@ caseless = "0.2"
 # external `fs_core::BlockDevice` implementors (a `Qcow2Reader`, a
 # `SliceReader`, etc.) can be mounted by ext4.
 #
-# BY VERSION ONLY: the 0.5 releases from the registry, the ones with the
-# three API layers (the `layers` feature), and no path, as every driver in
-# the family pins it (rust-fs-core's docs/three-layers.md). The lock file
-# holds the exact release CI tests, and a consumer using several drivers
-# resolves one 0.5 core for all of them. The sibling checkout `chore
-# siblings` keeps at FS_CORE_REF is for core's scripts, not for cargo.
-# Building against an unreleased core is a local override that is never
-# committed: docs/developing-against-core.md says how.
-rust-fs-core = { version = "0.5", features = ["layers"] }
+# The three API layers (`layers`), and an exact release from the registry
+# with no path, as every driver in the family pins it (rust-fs-core's
+# docs/three-layers.md). The lock file holds the exact release CI tests,
+# and a consumer using several drivers resolves one core for all of them.
+# The C API uses fs_core::ffi, which core 0.7 makes opt-in. This crate's
+# own `ffi` feature turns it on, never this line (#641). The sibling
+# checkout `chore siblings` keeps at FS_CORE_REF is for core's scripts,
+# not for cargo. Building against an unreleased core is a local override
+# that is never committed: docs/developing-against-core.md says how.
+rust-fs-core = { version = "=0.7.1", features = ["layers"] }
 # The three layers' evidence types are serde data, so the candidate detail
 # this crate defines derives them too. MIT/Apache-2.0, already in the tree
 # through rust-fs-core's `layers` feature.
@@ -141,6 +156,10 @@ hex = "0.4"
 # which is deprecated and wraps unsafe-libyaml. Test-only: it never
 # reaches a consumer of this crate.
 saphyr = "0.0.12"
+# Reads this manifest in tests/ffi_is_opt_in.rs (rust-fs-core#641).
+# MIT OR Apache-2.0, test-only.
+# Reads this manifest in tests/ffi_is_opt_in.rs (rust-fs-core#641).
+toml = "1.1.5"
 
 # The fixture, oracle and VM helpers are Unix-host code (they spawn
 # processes and build paths from raw bytes), and nothing that runs on the

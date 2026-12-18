@@ -54,7 +54,7 @@ trap 'rm -rf "$sandbox"' EXIT
 
 ext4="$sandbox/rust-fs-ext4"
 cp -R "$REPO/Cargo.toml" "$REPO/Cargo.lock" "$REPO/chores.yml" "$REPO/rust-toolchain.toml" \
-    "$REPO/src" "$REPO/include" "$ext4/"
+    "$REPO/src" "$REPO/include" "$REPO/examples" "$ext4/"
 cp -R "$REPO/tests/support" "$ext4/tests/"
 # Core's `latest` sibling is a tools pin and can expose a different feature
 # set. Use the actual locked package so the local patch has both the version

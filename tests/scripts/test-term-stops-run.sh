@@ -346,7 +346,7 @@ for shape in none exec own-group; do
         note "$shape: the session did not finish its ordinary teardown"
     fi
     args="$(cat "$tree/state/args" 2>/dev/null)"
-    [[ "$args" == "test --features cli --locked" ]] || note "$shape: the command was given: $args"
+    [[ "$args" == "test --features cli,ffi --locked" ]] || note "$shape: the command was given: $args"
     [[ "$(cat "$tree/state/stdin" 2>/dev/null)" == "from the caller" ]] ||
         note "$shape: the command did not get the wrapper's standard input"
     scratch="$(cat "$tree/state/scratch" 2>/dev/null)"
