@@ -1079,7 +1079,7 @@ tasks:
       - 'rustup target add {{.TRIPLE}}'
       # --locked for the reason `lint` gives: a build that may re-resolve
       # ships dependency versions CI never tested.
-      - 'cargo build --locked --release --target {{.TRIPLE}}'
+      - 'cargo build --locked --release --target {{.TRIPLE}} --features ffi'
       - 'mkdir -p "{{.OUT}}/include"'
       # From where cargo built it, which only cargo can say: ./target,
       # CARGO_TARGET_DIR (which may be relative), or build.target-dir in a
@@ -1093,6 +1093,16 @@ tasks:
       # Shipping fs_core.h is ours: the header we emit #includes it, so a
       # consumer handed only fs_ext4.h cannot compile.
       - 'cp "../rust-fs-core/include/fs_core.h" "{{.OUT}}/include/fs_core.h"'
+
+  check:c-abi-symbols:
+    desc: Every C function the headers declare is defined in the built debug library
+    cmds:
+      - cargo build --locked --lib --features ffi
+      # rust-fs-core's shared check-c-abi-symbols.sh is on core's main but
+      # not in its latest release yet; switch to it once it is released.
+      - |
+        target_dir="$(cargo metadata --no-deps --format-version 1 | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
+        bash scripts/check-ffi-symbols.sh "$target_dir/debug/libfs_ext4.a" include/fs_ext4.h ../rust-fs-core/include/fs_core.h
 
   check:semver:
     desc: Refuse a public-API break the version in Cargo.toml does not declare
@@ -1146,9 +1156,11 @@ tasks:
     desc: Lint all workspace targets with warnings denied
     # --locked keeps Cargo.lock as used in CI. --workspace lints tests/support too.
     cmds:
-      # `--features cli`: the command-line tools' target requires it, and
-      # clippy silently leaves out a target whose features are off.
-      - cargo clippy --locked --workspace --all-targets --features cli -- -D warnings
+      # `--features cli,ffi`: the command-line tools' target requires
+      # `cli`, and without `ffi` clippy silently leaves out the C ABI and
+      # its tests (rust-fs-core#641).
+      - cargo clippy --locked --workspace --all-targets --features cli,ffi -- -D warnings
+      - task: check:c-abi-symbols
 
   check:msrv:
     desc: Build the library and binaries on the toolchain Cargo.toml's rust-version names

@@ -10629,6 +10629,7 @@ mod tests {
     }
 
     /// `Filesystem::mount_recovering` / `finish` on a journalled volume.
+    #[cfg(feature = "ffi")]
     mod checked_recovery {
         use super::*;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12453,6 +12454,7 @@ mod tests {
     /// `fs_ext4_listxattr` into a short buffer writes whole names only,
     /// as `include/fs_ext4.h` now says; it said "as much as fits".
     #[test]
+    #[cfg(feature = "ffi")]
     fn listxattr_into_a_short_buffer_writes_whole_names_only() {
         let dev = formatted();
         {
@@ -13173,6 +13175,7 @@ mod tests {
     /// `read_value_inode` refuses: resolving values fails (the control),
     /// and listing names still names it.
     #[test]
+    #[cfg(feature = "ffi")]
     fn listing_names_does_not_read_an_unreadable_ea_inode_value() {
         let dev = formatted();
         {
@@ -14825,6 +14828,7 @@ mod tests {
     /// out -- `i_block` holds the parent's inode number, then entries from
     /// byte 4; entries that do not fit continue in the `system.data` xattr
     /// -- is read by both the lookup and the readdir path.
+    #[cfg(feature = "ffi")]
     mod inline_dir_reads {
         use super::*;
         use crate::inode::{InodeFlags, OFF_BLOCK, OFF_FLAGS, OFF_SIZE_LO};

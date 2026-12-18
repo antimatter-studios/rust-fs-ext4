@@ -223,9 +223,9 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "rust-fs-core"
-version = "0.5.2"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8d5109c3aff2e9fbeedd31aee4a10c618f38b9fc09a000b35c707a92b8c2aaf"
+checksum = "f0d24900983564472f0aa60cebc90523f75e25c6386aa4404d0c135a090bfc8a"
 dependencies = [
  "serde",
  "sha2",
@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "rust-fs-ext4"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "bitflags",
  "caseless",

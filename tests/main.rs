@@ -11,12 +11,14 @@ mod direct_commit;
 mod disk_wait;
 mod image_device;
 mod sparse_device;
+#[cfg(feature = "ffi")]
 mod strict_sector;
 mod unreadable_dir;
 
 #[path = "."]
 mod suites {
     mod acl_basic;
+    #[cfg(feature = "ffi")]
     mod all_images_rw_smoke;
     mod alloc_counter_consistency;
     mod allocations_into_an_uninit_group;
@@ -24,62 +26,119 @@ mod suites {
     mod bigalloc_read_oracle;
     mod block_cache_integration;
     mod block_mapped_writes_on_csum;
+    #[cfg(feature = "ffi")]
     mod capi_acl_xattrs;
+    #[cfg(feature = "ffi")]
     mod capi_basic;
+    #[cfg(feature = "ffi")]
+    #[cfg(feature = "ffi")]
     mod capi_callback_alignment;
+    #[cfg(feature = "ffi")]
     mod capi_callback_alignment_oracle;
+    #[cfg(feature = "ffi")]
     mod capi_callback_rw;
+    #[cfg(feature = "ffi")]
     mod capi_chmod_chown;
+    #[cfg(feature = "ffi")]
     mod capi_concurrency;
+    #[cfg(feature = "ffi")]
     mod capi_create;
+    #[cfg(feature = "ffi")]
     mod capi_create_mkdir_rmdir_errno;
+    #[cfg(feature = "ffi")]
     mod capi_csum_variants;
+    #[cfg(feature = "ffi")]
     mod capi_deep_extents;
+    #[cfg(feature = "ffi")]
     mod capi_errno;
+    #[cfg(feature = "ffi")]
     mod capi_flush;
+    #[cfg(feature = "ffi")]
     mod capi_fs_core_mount;
     mod capi_header_names_real_functions;
+    #[cfg(feature = "ffi")]
     mod capi_htree;
+    #[cfg(feature = "ffi")]
     mod capi_inline_data;
+    #[cfg(feature = "ffi")]
     mod capi_ino_api;
+    #[cfg(feature = "ffi")]
     mod capi_input_validation;
+    #[cfg(feature = "ffi")]
     mod capi_largedir;
+    #[cfg(feature = "ffi")]
     mod capi_lazy_replay;
+    #[cfg(feature = "ffi")]
     mod capi_link;
+    #[cfg(feature = "ffi")]
     mod capi_link_errno;
+    #[cfg(feature = "ffi")]
     mod capi_long_symlink;
+    #[cfg(feature = "ffi")]
     mod capi_manyfiles;
+    #[cfg(feature = "ffi")]
     mod capi_mkdir_rmdir;
+    #[cfg(feature = "ffi")]
     mod capi_mkdir_rmdir_cycle;
+    #[cfg(feature = "ffi")]
     mod capi_name_too_long;
+    #[cfg(feature = "ffi")]
     mod capi_non_utf8_path;
+    #[cfg(feature = "ffi")]
     mod capi_paths;
+    #[cfg(feature = "ffi")]
     mod capi_pwrite;
+    #[cfg(feature = "ffi")]
     mod capi_readlink_basic;
+    #[cfg(feature = "ffi")]
     mod capi_removexattr;
+    #[cfg(feature = "ffi")]
     mod capi_rename;
+    #[cfg(feature = "ffi")]
     mod capi_rename_overwrite;
+    #[cfg(feature = "ffi")]
     mod capi_rename_semantics;
+    #[cfg(feature = "ffi")]
     mod capi_resilience;
+    #[cfg(feature = "ffi")]
     mod capi_set_volume_label;
+    #[cfg(feature = "ffi")]
     mod capi_setxattr;
+    #[cfg(feature = "ffi")]
     mod capi_symlink;
+    #[cfg(feature = "ffi")]
     mod capi_truncate;
+    #[cfg(feature = "ffi")]
     mod capi_truncate_callback_mount;
+    #[cfg(feature = "ffi")]
     mod capi_truncate_deep;
+    #[cfg(feature = "ffi")]
     mod capi_truncate_frees_blocks;
+    #[cfg(feature = "ffi")]
     mod capi_truncate_grow;
+    #[cfg(feature = "ffi")]
     mod capi_truncate_type_check;
+    #[cfg(feature = "ffi")]
     mod capi_unlink;
+    #[cfg(feature = "ffi")]
     mod capi_unlink_errno;
+    #[cfg(feature = "ffi")]
     mod capi_utimens;
+    #[cfg(feature = "ffi")]
     mod capi_write_file;
+    #[cfg(feature = "ffi")]
     mod capi_write_file_allocates_blocks;
+    #[cfg(feature = "ffi")]
     mod capi_write_file_csum_integrity;
+    #[cfg(feature = "ffi")]
     mod capi_write_file_type_check;
+    #[cfg(feature = "ffi")]
     mod capi_write_ops_on_ro_mount;
+    #[cfg(feature = "ffi")]
     mod capi_write_path_e2e;
+    #[cfg(feature = "ffi")]
     mod capi_xattr;
+    #[cfg(feature = "ffi")]
     mod capi_xattr_raw_names_kernel;
     mod checksum_corruption;
     mod ci_plan;
@@ -121,6 +180,7 @@ mod suites {
     mod dir_nlink_oracle;
     mod direct_commit_failure;
     mod direct_commit_failure_oracle;
+    #[cfg(feature = "ffi")]
     mod encrypt_per_inode;
     mod end_to_end;
     mod ext2_basic;
@@ -160,6 +220,7 @@ mod suites {
     mod htree_root_with_kernel_tail_bytes;
     mod htree_split_write_cut;
     mod inline_data_basic;
+    #[cfg(feature = "ffi")]
     mod inline_dir_kernel_reads;
     mod inline_dir_writes_oracle;
     mod inline_file_writes;
@@ -189,7 +250,9 @@ mod suites {
     mod journal_writer_unlink_rmdir;
     mod kernel_inline_writes;
     mod kernel_oracle_stopped;
+    #[cfg(feature = "ffi")]
     mod kernel_readback;
+    #[cfg(feature = "ffi")]
     mod kernel_readback_capi;
     mod kernel_xattr_no_extra_isize;
     mod large_file_feature;
@@ -222,10 +285,12 @@ mod suites {
     mod mkfs_short_last_group_oracle;
     mod needs_recovery_oracle;
     mod non_64bit_desc_size;
+    #[cfg(feature = "ffi")]
     mod non_utf8_names_oracle;
     mod nul_in_names;
     mod one_binary_on_path;
     mod one_kib_group_count;
+    #[cfg(feature = "ffi")]
     mod oracle_debugfs;
     mod oracle_encoding;
     mod oracle_verdicts;
@@ -243,6 +308,7 @@ mod suites {
     mod read_dir_block_mapped;
     mod read_link_fast_symlink;
     mod read_path_cost;
+    #[cfg(feature = "ffi")]
     mod readlink_oracle;
     mod readme_example;
     mod rename_file_type_oracle;
@@ -277,6 +343,7 @@ mod suites {
     mod utimens_nsec_range;
     mod verify_basic;
     mod volume_label;
+    #[cfg(feature = "ffi")]
     mod volume_label_oracle;
     mod write_lock_contract;
     mod writes_verify_the_block_they_restamp;
