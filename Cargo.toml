@@ -141,6 +141,9 @@ hex = "0.4"
 # which is deprecated and wraps unsafe-libyaml. Test-only: it never
 # reaches a consumer of this crate.
 saphyr = "0.0.12"
+# Reads this manifest in tests/ffi_is_opt_in.rs (rust-fs-core#641).
+# MIT OR Apache-2.0, test-only.
+toml = "1.1.5"
 
 # The fixture, oracle and VM helpers are Unix-host code (they spawn
 # processes and build paths from raw bytes), and nothing that runs on the

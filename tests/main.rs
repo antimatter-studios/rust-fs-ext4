@@ -137,6 +137,7 @@ mod suites {
     mod fallocate_past_four_extents;
     mod fallocate_punch_zero;
     mod feature_matrix;
+    mod ffi_is_opt_in;
     mod fsck_audit;
     mod fsck_bogus_entry_hardlinks;
     mod fsck_dir_block_checksum;
