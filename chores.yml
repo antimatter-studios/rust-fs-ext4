@@ -706,7 +706,12 @@ tasks:
       # holds, written out or not. Budgets and floors from run 46960860326's
       # kernel.log, split by suite: 33 tests in about 317 lines / 31,900 bytes, and
       # 55 in about 530 / 51,300. Each budget is about 15% above its part.
-      - 'FS_EXT4_TEST_SKIP_DISK_WAIT=1 ../rust-fs-core/scripts/tier.sh test:kernel kernel 365 36700 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh kernel) --show-output'
+      # RE-MEASURED for #784, the first part only: 321 lines / 37,509 bytes in
+      # x86_64 merge-queue run 51111905670 (kernel.log, f85a1743), every job green
+      # and all 38 tests passing. Against run 46960860326 it has three more tests,
+      # and each test's own scratch directory (#733) adds 2,458 bytes of paths.
+      # 43000 is about 15% above that, replacing 36700; 365 lines still holds.
+      - 'FS_EXT4_TEST_SKIP_DISK_WAIT=1 ../rust-fs-core/scripts/tier.sh test:kernel kernel 365 43000 -- scripts/test.sh --locked --profile test-opt $(scripts/test-targets.sh kernel) --show-output'
       # 27 executed in the merge queue on 2026-10-17 (run 38991557768);
       # cli_ls_recursive_kernel.rs adds one, cli_rm_kernel.rs two,
       # cli_mv_kernel.rs two, cli_ln_kernel.rs two, cli_mkdir_kernel.rs
