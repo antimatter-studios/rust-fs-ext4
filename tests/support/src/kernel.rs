@@ -457,6 +457,10 @@ exit 0"#,
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+/// `wait_for_loop_release`, in a file of its own so that
+/// `tests/scripts/test-loop-release.sh` can run it without a guest.
+const LOOP_RELEASE: &str = include_str!("loop_release.sh");
+
 /// Which guest-local kernel oracle path the interrupted-call test exercises.
 #[derive(Clone, Copy, Debug)]
 pub enum StoppedLocal {
@@ -503,6 +507,7 @@ identity=""
 loop_identity() {{
     losetup --list --noheadings --raw --output BACK-MAJ:MIN,BACK-INO "$1" 2>/dev/null || true
 }}
+{loop_release}
 finish() {{
     code=$?
     trap - EXIT
@@ -578,11 +583,8 @@ else
     [ ! -e "$(dirname -- "$mnt")" ] || fail "oracle work directory survived TERM"
 fi
 workload=""
-for _ in $(seq 50); do
-    [ "$(loop_identity "$loop")" = "$identity" ] || exit 0
-    sleep 0.1
-done
-fail "oracle left $loop attached after its backing file and namespace were gone""#,
+wait_for_loop_release "$loop" "$identity""#,
+        loop_release = LOOP_RELEASE,
         fixture = guest_quote(image),
         signal = guest_quote(signal),
         call = guest_quote(&call),
