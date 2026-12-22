@@ -204,6 +204,9 @@ jobs:
         # every tier. This guard needs no fixture, no sibling and no network:
         # it answers from a stub proof, so it is graded on every event.
         run: bash tests/scripts/test-ci-code.sh
+      - name: Grade the kept release downloads
+        # Here for the same reason: its network is a stub, and it takes seconds.
+        run: bash tests/scripts/test-release-downloads-kept.sh
       - name: Plan the profile
         id: plan
         env:
