@@ -205,6 +205,32 @@ pub fn guest_quote(argument: &str) -> String {
     format!("'{}'", argument.replace('\'', r"'\''"))
 }
 
+/// `call` with every path under `root` written relative to it. Only a
+/// path that STARTS with `root` is shortened, so what is left always names
+/// the same file from `root`. For the log line alone: the tool is given,
+/// and a failure names, the absolute path. Public so that
+/// `tests/oracle_encoding.rs` can check it without a VM.
+#[doc(hidden)]
+pub fn from_root(call: &str, root: &str) -> String {
+    let prefix = format!("{root}/");
+    let mut out = String::with_capacity(call.len());
+    let mut rest = call;
+    while let Some(at) = rest.find(&prefix) {
+        let (before, found) = rest.split_at(at);
+        out.push_str(before);
+        let starts_a_path = out
+            .chars()
+            .next_back()
+            .is_none_or(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '='));
+        if !starts_a_path {
+            out.push_str(&prefix);
+        }
+        rest = &found[prefix.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// A tool invocation, built and then run in the guest.
 ///
 /// ```ignore
@@ -439,7 +465,12 @@ impl Oracle {
                 .collect::<Vec<_>>()
                 .join(" ")
         );
-        println!("[oracle vm] {call} -> {code}");
+        // Paths are printed from the repository root, where the call ran:
+        // the root itself, once per path, was a fifth of the log (#786).
+        println!(
+            "[oracle vm] {} -> {code}",
+            from_root(&call, &repo().to_string_lossy())
+        );
         (
             call,
             Output {
