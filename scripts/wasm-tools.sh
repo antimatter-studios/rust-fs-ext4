@@ -42,7 +42,8 @@ have_runner() {
 
 install_prebuilt_runner() (
     # The Linux CI lane uses the upstream static runner. Match the same
-    # Cargo.lock version as a source install and verify the release checksum.
+    # Cargo.lock version as a source install and verify the release checksum;
+    # the verified archive is kept for when the release host is down.
     case "$(uname -s):$(uname -m)" in
         Linux:x86_64) platform=x86_64-unknown-linux-musl ;;
         Linux:aarch64) platform=aarch64-unknown-linux-musl ;;
@@ -54,10 +55,8 @@ install_prebuilt_runner() (
     temp=$(mktemp -d)
     trap 'rm -rf -- "$temp"' EXIT
     cd "$temp"
-    curl -fsSL --retry 5 --retry-all-errors -o "$archive" "$url"
-    curl -fsSL --retry 5 --retry-all-errors -o checksum "$url.sha256sum"
-    read -r digest _ < checksum
-    printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --strict
+    bash "$REPO/scripts/kept-download.sh" "$url" published \
+        "$REPO/tmp/kept-downloads/wasm-bindgen" "$temp/$archive"
     tar -xzf "$archive" "$package/wasm-bindgen-test-runner"
     install -D -m 0755 "$package/wasm-bindgen-test-runner" \
         "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/wasm-bindgen-test-runner"
