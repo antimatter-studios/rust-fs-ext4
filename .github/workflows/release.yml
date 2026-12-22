@@ -115,6 +115,10 @@ jobs:
     with:
       core-ref: latest
       toolchain: 1.95.0
+      # The Windows zips, windows-x86_64 and windows-arm64, beside the
+      # tarballs (rust-fs-core#618); ci.yml's cli-windows jobs run the CLI
+      # suite against the same two zips.
+      windows: true
 
   publish-gate:
     needs: ci

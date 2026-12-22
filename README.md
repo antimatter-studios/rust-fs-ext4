@@ -327,6 +327,14 @@ credited in the License section.
 
 Highlights from the last 50 commits, grouped by date.
 
+### 2026-12-22 — 0.10.0
+
+- Releases carry the command-line tools for Windows, on x86_64 and arm64.
+- The C ABI is behind an `ffi` feature, off by default: a consumer of the
+  static library or `include/fs_ext4.h` builds with `--features ffi`.
+
+See [CHANGELOG.md](CHANGELOG.md#0100--2026-12-22) for the full notes.
+
 ### 2026-12-15 — 0.9.0
 
 - `fs.ext4` supports verified single-file import and export and recursive

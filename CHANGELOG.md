@@ -5,6 +5,31 @@ pull request; a release gathers them into a section here.
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-12-22
+
+### Added
+
+- Releases carry the command-line tools for Windows, as `windows-x86_64` and `windows-arm64` zips.
+
+- Releases carry a linux-arm64 CLI tarball, from rust-fs-core 0.7.1's release-cli.
+
+### Changed
+
+- **The C ABI is behind an `ffi` feature, off by default** (#641). `capi`
+  and rust-fs-core's `ffi` module beneath it compile only with
+  `features = ["ffi"]`, so a Rust crate depending on this one no longer
+  links a second copy of core's `fs_core_*` symbols. A consumer of the C
+  ABI (the static library and `include/fs_ext4.h`) must now ask for
+  `ffi`; `chore staticlib` does. The crate adopts rust-fs-core 0.7.1, and
+  `chore check:c-abi-symbols` checks the built archive against both
+  headers with `scripts/check-ffi-symbols.sh`.
+
+### Fixed
+
+- A release attests the `.crate` it published: the crate is packaged before `cargo publish`, checked against the checksum crates.io serves, and attested even on a re-run whose publish already succeeded (#776).
+
+- Fresh Cargo resolves use exactly `rust-fs-core` 0.7.1, whose `ffi` feature provides the module ext4's C ABI needs.
+
 ## [0.9.0] — 2026-12-15
 
 ### Added
