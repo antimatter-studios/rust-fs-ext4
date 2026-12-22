@@ -616,7 +616,7 @@ See `examples/capi_demo.rs` for the Rust-side equivalent.
 
 ```toml
 [dependencies]
-rust-fs-ext4 = "0.9"
+rust-fs-ext4 = "0.10"
 ```
 
 ```rust
