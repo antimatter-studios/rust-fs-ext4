@@ -58,7 +58,7 @@ jobs:
     runs-on: ${{ needs.save-gate.outputs.runner }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
@@ -83,7 +83,7 @@ jobs:
         # is the cold build that the weekly schedule exists to make.
         run: chore fixtures
       - name: Save the fixtures
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: test-disks/*.img
           key: fixtures-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.key }}
