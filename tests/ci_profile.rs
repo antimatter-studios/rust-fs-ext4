@@ -584,11 +584,11 @@ fn not_a_pull_request_gate(workflow: &str) -> Option<String> {
 const NON_GATING_KEYS: [&str; 2] = ["if", "continue-on-error"];
 
 /// Whether a job's or step's result is still read when a pull request is
-/// judged: no `continue-on-error`, and no `if:` but the draft guard.
+/// judged: no `continue-on-error`, and no `if:` but the run-pipeline gate.
 ///
-/// The draft guard is true on every event but a draft's own push, and a
-/// draft is not being judged, so it is not a reason to stop reading the
-/// result -- which is the whole point of skipping a draft's run.
+/// The gate is true on every event but a draft's without the label
+/// `run-pipeline:true`, and there `ci-ok` fails, so it is not a reason to
+/// stop reading the result.
 fn gates(keys: &[String], condition: &str) -> bool {
     !keys
         .iter()
@@ -1007,18 +1007,18 @@ fn is_artifact_step(step: &Yaml, action: &str, artifact: &str) -> bool {
             == Some(artifact)
 }
 
-/// The job's condition with the draft guard in front taken off: every job in
-/// a pull request workflow carries it, so a draft's push skips the job
-/// instead of allocating a runner. What is left is the condition the job
+/// The job's condition with the run-pipeline gate in front taken off: every
+/// job but the decision and `ci-ok` carries it, so a draft's push skips the
+/// job instead of allocating a runner. What is left is the condition the job
 /// would have had without it, which is what these checks judge.
 fn without_draft_guard(condition: &str) -> &str {
-    if condition == READY_PR {
+    if condition == RUN {
         return "";
     }
     // The combined form the workflows write: the guard first, then the
     // original condition in one parenthesized group, which
     // scripts/check-ready-ci-gate.sh strips back to that condition alone.
-    let prefix = format!("({READY_PR}) && (");
+    let prefix = format!("({RUN}) && (");
     if let Some(rest) = condition
         .strip_prefix(prefix.as_str())
         .and_then(|rest| rest.strip_suffix(')'))
@@ -1030,14 +1030,14 @@ fn without_draft_guard(condition: &str) -> &str {
 
 /// Every step of `job` carries no non-gating key, and neither does the
 /// job: the structure below is only the gate if all of it runs and all
-/// of its failures count. The one exception is the draft guard, which is
-/// true on every event but a draft's own push.
+/// of its failures count. The one exception is the run-pipeline gate, which
+/// is true on every event but a draft's without the label.
 fn assert_unconditional(job: &Yaml, name: &str, workflow: &str) {
     let condition = field(job, "if").and_then(Yaml::as_str).unwrap_or("");
     assert!(
         gates(&keys_of(job), condition),
         "{workflow} jobs.{name} must not be conditional or allowed to fail, and it may \
-         carry only the draft guard, not `if: {condition}`"
+         carry only the run-pipeline gate, not `if: {condition}`"
     );
     assert_steps_unconditional(job, name, workflow);
 }
@@ -1272,8 +1272,8 @@ fn a_log_upload_that_refuses_an_empty_path_waits_for_its_tier_to_run() {
 ///   GitHub's arm64 runners have no KVM. So no step of it may start a VM.
 /// - `unit` runs the tier that needs no tool and no fixture, which is
 ///   where the overflow handshake lives (the guard above).
-/// - `ci-ok` is the one required check. It runs even after failed jobs on
-///   every event except a draft pull request, and must
+/// - `ci-ok` is the one required check. It runs on every event, even after
+///   failed jobs, fails for a draft whose pipeline did not run, and must
 ///   need EVERY other job: a job it does not wait on can fail, or be
 ///   skipped, under a green required check. The set is computed from the
 ///   parsed jobs, so adding a job and forgetting ci-ok fails here.
@@ -1295,6 +1295,16 @@ fn ci_runs_on_a_pull_request_against_any_base() {
          anything else — a stacked one, which this repository uses routinely — runs no \
          CI at all, and still collects its review-bot ticks, so it reads as verified."
     );
+}
+
+/// The condition `<name>-gate` must carry: its job's own. `ci-ok` is the
+/// exception: it reports on every event, and asks the gate runner for a
+/// runner only when the pipeline runs (a held-back draft's takes a hosted one).
+fn gate_condition(name: &str, body: &Yaml) -> Option<String> {
+    if name == "ci-ok" {
+        return Some(format!("({RUN}) && always()"));
+    }
+    field(body, "if").and_then(Yaml::as_str).map(str::to_string)
 }
 
 #[test]
@@ -1343,7 +1353,7 @@ fn every_ci_job_takes_its_runner_from_its_own_gate_job() {
         );
         assert_eq!(
             field(gate, "if").and_then(Yaml::as_str),
-            field(gated, "if").and_then(Yaml::as_str),
+            gate_condition(name, gated).as_deref(),
             "jobs.{gate_name} must carry the same condition as jobs.{name}"
         );
         let expected = if name == "ci-ok" {
@@ -1359,74 +1369,348 @@ fn every_ci_job_takes_its_runner_from_its_own_gate_job() {
     }
 }
 
-const READY_PR: &str = "github.event_name != 'pull_request' || !github.event.pull_request.draft";
+/// The run-pipeline gate (rust-fs-core#640, the owner's decision of
+/// 2026-12-17): one job decides once whether a pull request's run does the
+/// work, and every other job reads that answer.
+///
+/// A draft without the label `run-pipeline:true` runs nothing but that
+/// decision and `ci-ok`, and `ci-ok` FAILS, naming why: a skipped required
+/// check reads to GitHub as passing, so a draft's run that skipped `ci-ok`
+/// made a ready pull request whose only run was a draft run read CLEAN
+/// (go-networkfs#172). The label runs a draft's whole pipeline, so the red
+/// commit a draft carries can be shown red before its fix. Every other event
+/// -- a ready pull request, push, merge_group, workflow_dispatch -- runs
+/// everything, as before.
+///
+/// GitHub's default `pull_request` types are opened, synchronize and
+/// reopened; `ready_for_review` starts a draft turned ready,
+/// `converted_to_draft` re-decides a ready one turned back, and `labeled` /
+/// `unlabeled` re-decide when the label comes or goes. Every job that could
+/// take a runner on its own -- one with no `needs:`, or one whose condition
+/// overrides the implicit `success()` so a skipped dependency does not stop
+/// it -- must need `run-pipeline` and be gated on its answer, except the
+/// decision itself and the aggregate, which must run and must read it. A
+/// workflow that runs only when a pull request closes takes no runner while
+/// it is a draft, so it is left alone.
+const RUN_PIPELINE: &str = "run-pipeline";
+const RUN: &str = "needs.run-pipeline.outputs.run == 'true'";
+const PIPELINE_LABEL: &str = "run-pipeline:true";
+const PR_TYPES: &[&str] = &[
+    "opened",
+    "synchronize",
+    "reopened",
+    "ready_for_review",
+    "converted_to_draft",
+    "labeled",
+    "unlabeled",
+];
 
-/// The pull request events the workflows subscribe to. `converted_to_draft`
-/// is one of them on purpose: it is the event that starts the run whose
-/// every job the guard skips, and whose concurrency group cancels the run
-/// the pull request superseded. Without it, converting a pull request to a
-/// draft would cancel nothing and leave the older run, of the head that is
-/// no longer there, holding runners and reporting a verdict nobody will land.
-#[test]
-fn pull_request_workflows_skip_runner_allocation_for_drafts() {
-    let directory = workflow_path("ci.yml").parent().unwrap().to_path_buf();
+fn draft_switch_types(on: &Yaml) -> Option<Vec<String>> {
+    let pr = match on {
+        _ if on.as_str() == Some("pull_request") => return Some(Vec::new()),
+        _ if on.as_sequence().is_some() => {
+            let named = on
+                .as_sequence()?
+                .iter()
+                .any(|t| t.as_str() == Some("pull_request"));
+            return named.then(Vec::new);
+        }
+        _ => field(on, "pull_request")?,
+    };
+    Some(
+        field(pr, "types")
+            .and_then(Yaml::as_sequence)
+            .map(|types| {
+                types
+                    .iter()
+                    .filter_map(|t| t.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    )
+}
+
+/// Every string anywhere under `node`.
+fn all_strings(node: &Yaml, out: &mut Vec<String>) {
+    if let Some(s) = node.as_str() {
+        out.push(s.to_string());
+    } else if let Some(m) = node.as_mapping() {
+        for (k, v) in m.iter() {
+            all_strings(k, out);
+            all_strings(v, out);
+        }
+    } else if let Some(s) = node.as_sequence() {
+        for v in s {
+            all_strings(v, out);
+        }
+    }
+}
+
+/// The `run:` script of the step with `id: decide` in the run-pipeline job.
+fn decide_script(job: &Yaml) -> Option<String> {
+    field(job, "steps")?
+        .as_sequence()?
+        .iter()
+        .find(|s| field(s, "id").and_then(Yaml::as_str) == Some("decide"))
+        .and_then(|s| field(s, "run"))
+        .and_then(Yaml::as_str)
+        .map(str::to_string)
+}
+
+/// What the decide step writes as `run=` for one event, run under bash
+/// exactly as the runner runs it.
+fn decide(script: &str, event: &str, draft: &str, labelled: &str) -> String {
+    // Unique per call: the tests that call this run in parallel.
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("ci-profile-decide-{}-{call}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("make a scratch directory");
+    let output = dir.join("output");
+    let summary = dir.join("summary");
+    std::fs::write(&output, "").unwrap();
+    std::fs::write(&summary, "").unwrap();
+    let status = std::process::Command::new("bash")
+        .args(["-e", "-c", script])
+        .env("EVENT", event)
+        .env("DRAFT", draft)
+        .env("LABELLED", labelled)
+        .env("GITHUB_OUTPUT", &output)
+        .env("GITHUB_STEP_SUMMARY", &summary)
+        .status()
+        .expect("run bash");
+    assert!(
+        status.success(),
+        "the decide step failed for {event}/{draft}/{labelled}"
+    );
+    let text = std::fs::read_to_string(&output).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    text.lines()
+        .filter_map(|l| l.strip_prefix("run="))
+        .next_back()
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn run_pipeline_failures(path: &Path, document: &Yaml) -> Vec<String> {
     let mut failures = Vec::new();
-    for entry in std::fs::read_dir(directory).expect("read the workflow directory") {
-        let path = entry.expect("read a workflow entry").path();
-        if !matches!(
-            path.extension().and_then(|ext| ext.to_str()),
-            Some("yml" | "yaml")
-        ) {
-            continue;
+    let name = path.display();
+    let Some(types) = field(document, "on").and_then(draft_switch_types) else {
+        return failures;
+    };
+    if !types.is_empty() && types.iter().all(|t| t == "closed") {
+        return failures;
+    }
+    for event in PR_TYPES {
+        if !types.iter().any(|t| t == event) {
+            failures.push(format!("{name}: missing pull_request.types entry {event}"));
         }
-        let text = read_or_panic(&path);
-        if !runs_on_pull_request(&parse_workflow(&text)) {
-            continue;
-        }
-        let document = load_document(&text, &path);
-        let types = field(&document, "on")
-            .and_then(|on| field(on, "pull_request"))
-            .and_then(|pr| field(pr, "types"))
-            .and_then(Yaml::as_sequence);
-        for event in [
-            "opened",
-            "synchronize",
-            "reopened",
-            "ready_for_review",
-            "converted_to_draft",
-        ] {
-            if !types.is_some_and(|types| types.iter().any(|ty| ty.as_str() == Some(event))) {
+    }
+    let Some(jobs) = field(document, "jobs").and_then(Yaml::as_mapping) else {
+        return failures;
+    };
+    let Some(gate) = jobs
+        .iter()
+        .find(|(k, _)| k.as_str() == Some(RUN_PIPELINE))
+        .map(|(_, v)| v)
+    else {
+        failures.push(format!(
+            "{name}: no {RUN_PIPELINE} job decides whether the run does the work"
+        ));
+        return failures;
+    };
+    if field(gate, "if").is_some() || !needs_of(gate).is_empty() {
+        failures.push(format!(
+            "{name}: jobs.{RUN_PIPELINE} must run on every event, with no `if:` and no `needs:`"
+        ));
+    }
+    let wired = field(gate, "outputs")
+        .and_then(|o| field(o, "run"))
+        .and_then(Yaml::as_str)
+        .is_some_and(|v| v.contains("steps.decide.outputs.run"));
+    if !wired {
+        failures.push(format!(
+            "{name}: jobs.{RUN_PIPELINE} must publish outputs.run from its `decide` step"
+        ));
+    }
+    match decide_script(gate) {
+        None => failures.push(format!("{name}: jobs.{RUN_PIPELINE} has no `decide` step")),
+        Some(script) => {
+            let labelled = field(gate, "steps")
+                .map(|s| {
+                    let mut v = Vec::new();
+                    all_strings(s, &mut v);
+                    v.iter().any(|s| s.contains(&format!("'{PIPELINE_LABEL}'")))
+                })
+                .unwrap_or(false);
+            if !labelled {
                 failures.push(format!(
-                    "{}: missing pull_request.types entry {event}",
-                    path.display()
+                    "{name}: jobs.{RUN_PIPELINE} does not read the label {PIPELINE_LABEL}"
                 ));
             }
-        }
-
-        let jobs = field(&document, "jobs")
-            .and_then(Yaml::as_mapping)
-            .expect("a pull request workflow has jobs");
-        for (name, body) in jobs.iter() {
-            let name = name.as_str().expect("a job ID is a string");
-            let condition = field(body, "if").and_then(Yaml::as_str).unwrap_or_default();
-            let compact_condition: String = condition.split_whitespace().collect();
-            // A skipped dependency stops a job unless its condition
-            // overrides GitHub's implicit success() status check.
-            let overrides_success = ["always()", "cancelled()", "failure()", "success()"]
-                .iter()
-                .any(|function| compact_condition.contains(function));
-            if (needs_of(body).is_empty() || overrides_success)
-                && condition != READY_PR
-                && !condition.starts_with(&format!("({READY_PR}) && "))
-            {
-                failures.push(format!(
-                    "{}: jobs.{name} needs a draft guard",
-                    path.display()
-                ));
+            for (event, draft, label, want) in [
+                ("pull_request", "true", "false", "false"),
+                ("pull_request", "true", "true", "true"),
+                ("pull_request", "false", "false", "true"),
+                ("push", "", "false", "true"),
+                ("merge_group", "", "false", "true"),
+                ("workflow_dispatch", "", "false", "true"),
+            ] {
+                let got = decide(&script, event, draft, label);
+                if got != want {
+                    failures.push(format!(
+                        "{name}: {RUN_PIPELINE} says run={got} for event={event} draft={draft} \
+                         label={label}; it should say {want}"
+                    ));
+                }
             }
         }
     }
+    for (job, body) in jobs.iter() {
+        let job = job.as_str().unwrap_or("?");
+        if job == RUN_PIPELINE {
+            continue;
+        }
+        let needs = needs_of(body);
+        let condition = field(body, "if").and_then(Yaml::as_str).unwrap_or_default();
+        let compact: String = condition.split_whitespace().collect();
+        // A skipped dependency stops a job unless its condition overrides
+        // GitHub's implicit success() status check.
+        let overrides_success = ["always()", "cancelled()", "failure()", "success()"]
+            .iter()
+            .any(|function| compact.contains(function));
+        if !needs.is_empty() && !overrides_success {
+            continue;
+        }
+        if job == "ci-ok" {
+            let mut text = Vec::new();
+            if let Some(steps) = field(body, "steps") {
+                all_strings(steps, &mut text);
+            }
+            let reads = text
+                .iter()
+                .any(|s| s.contains("needs.run-pipeline.outputs.run"));
+            if !needs.iter().any(|n| n == RUN_PIPELINE) || !reads {
+                failures.push(format!(
+                    "{name}: jobs.ci-ok must need {RUN_PIPELINE} and fail when it did not run \
+                     the pipeline, so a draft's ci-ok is red, never skipped"
+                ));
+            }
+            if compact.contains("github.event.pull_request.draft") {
+                failures.push(format!(
+                    "{name}: jobs.ci-ok is skipped on a draft; a skipped required check reads \
+                     as passing"
+                ));
+            }
+            continue;
+        }
+        let gated =
+            condition.trim() == RUN || condition.trim().starts_with(&format!("({RUN}) && "));
+        if !needs.iter().any(|n| n == RUN_PIPELINE) || !gated {
+            failures.push(format!(
+                "{name}: jobs.{job} must need {RUN_PIPELINE} and carry `if: {RUN}` \
+                 (or `({RUN}) && ...`)"
+            ));
+        }
+    }
+    failures
+}
+
+#[test]
+fn pull_request_workflows_run_only_what_run_pipeline_allows() {
+    let mut failures = Vec::new();
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(workflow_path("ci.yml").parent().unwrap())
+        .expect("read the workflow directory")
+        .map(|entry| entry.expect("read a workflow entry").path())
+        .filter(|path| {
+            matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("yml" | "yaml")
+            )
+        })
+        .collect();
+    entries.sort();
+    let mut checked = 0;
+    for path in entries {
+        let text = read_or_panic(&path);
+        let documents = Yaml::load_from_str(&text).expect("a workflow parses as YAML");
+        let Some(document) = documents.first() else {
+            continue;
+        };
+        if path.file_name().and_then(|n| n.to_str()) == Some("ci.yml") {
+            checked += 1;
+        }
+        failures.extend(run_pipeline_failures(&path, document));
+    }
+    assert_eq!(
+        checked, 1,
+        "ci.yml was not found, so this test checked nothing"
+    );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn the_run_pipeline_check_discriminates() {
+    let good = r#"
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, labeled, unlabeled]
+jobs:
+  run-pipeline:
+    runs-on: x
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          LABELLED: ${{ contains(github.event.pull_request.labels.*.name, 'run-pipeline:true') }}
+        run: |
+          run=true
+          if [ "$EVENT" = pull_request ] && [ "$DRAFT" = true ] && [ "$LABELLED" != true ]; then
+            run=false
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+  test:
+    needs: run-pipeline
+    if: needs.run-pipeline.outputs.run == 'true'
+    runs-on: x
+  ci-ok:
+    needs: [run-pipeline, test]
+    if: always()
+    runs-on: x
+    steps:
+      - env:
+          RUN: ${{ needs.run-pipeline.outputs.run }}
+        run: test "$RUN" = true
+"#;
+    let check = |yaml: &str| {
+        let docs = Yaml::load_from_str(yaml).expect("parses");
+        run_pipeline_failures(Path::new("w.yml"), &docs[0])
+    };
+    assert!(check(good).is_empty(), "{:?}", check(good));
+    // The old draft switch: ci-ok skipped on a draft.
+    let skipped = good.replace(
+        "    if: always()\n",
+        "    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()\n",
+    );
+    assert!(!check(&skipped).is_empty());
+    // A job that takes a runner without asking.
+    let ungated = good.replace("    if: needs.run-pipeline.outputs.run == 'true'\n", "");
+    let ungated = ungated.replace("    needs: run-pipeline\n", "");
+    assert!(!check(&ungated).is_empty());
+    // A decision that runs a draft without the label.
+    let always_runs = good.replace("            run=false\n", "            run=true\n");
+    assert!(!check(&always_runs).is_empty());
+    // A decision that holds back a labelled draft.
+    let ignores_label = good.replace(" && [ \"$LABELLED\" != true ]", "");
+    assert!(!check(&ignores_label).is_empty());
+    // A missing trigger type.
+    let no_label_events = good.replace(", labeled, unlabeled", "");
+    assert!(!check(&no_label_events).is_empty());
+    // ci-ok that never reads the decision.
+    let blind = good.replace("          RUN: ${{ needs.run-pipeline.outputs.run }}\n", "");
+    assert!(!check(&blind).is_empty());
 }
 
 /// The commits of rust-fs-core whose reusable workflows give every job its own
@@ -1498,6 +1782,12 @@ fn every_workflow_job_takes_its_runner_from_its_own_gate_job() {
                 }
                 continue;
             }
+            // The one decision job comes before any gate, on a hosted runner:
+            // the gate runner refuses a job not named `<work job>-gate`.
+            if name == RUN_PIPELINE {
+                assert_eq!(runs_on, Some("ubuntu-latest"), "{file} jobs.{name}");
+                continue;
+            }
             let gate_name = format!("{name}-gate");
             let gate = job(&document, &gate_name, &path);
             assert!(
@@ -1506,7 +1796,7 @@ fn every_workflow_job_takes_its_runner_from_its_own_gate_job() {
             );
             assert_eq!(
                 field(gate, "if").and_then(Yaml::as_str),
-                field(body, "if").and_then(Yaml::as_str),
+                gate_condition(name, body).as_deref(),
                 "{file} jobs.{gate_name} must carry the same condition as jobs.{name}"
             );
             assert!(
@@ -1742,8 +2032,9 @@ fn the_pr_gate_builds_fixtures_once_in_the_harness_vm_and_tests_both_architectur
     let ci_ok = job(&document, "ci-ok", &path);
     assert_eq!(
         field(ci_ok, "if").and_then(Yaml::as_str),
-        Some(format!("({READY_PR}) && always()").as_str()),
-        "jobs.ci-ok must report even after a failed job, except on draft pull requests"
+        Some("always()"),
+        "jobs.ci-ok must report on every event, a draft's included: GitHub reads a skipped \
+         required check as passing"
     );
     let mut others: Vec<String> = field(&document, "jobs")
         .map(keys_of)
