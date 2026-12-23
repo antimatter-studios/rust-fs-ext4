@@ -207,6 +207,10 @@ jobs:
       - name: Grade the kept release downloads
         # Here for the same reason: its network is a stub, and it takes seconds.
         run: bash tests/scripts/test-release-downloads-kept.sh
+      - name: Grade the Node.js the actions target
+        # Here so a deprecated runtime is refused before any tier takes a
+        # runner (#791). It reads the tree only.
+        run: bash tests/scripts/test-actions-run-on-node-24.sh
       - name: Plan the profile
         id: plan
         env:
