@@ -31,6 +31,7 @@ setup = {
     "../fs-linux-test-harness/scripts/ci-setup-linux.sh",
 }
 ci_only = {
+    ("run-pipeline", "decide"),  # Classify the GitHub event's draft state and label.
     ("changes", "plan"),  # The planner itself is tested by check:ci-plan.
     ("changes", "c"),  # Classify the GitHub event's change.
     ("unit", "No fixtures are present"),  # Clean stale runner fixtures and assert isolation.
@@ -61,6 +62,8 @@ verdict = "scripts/test-verdict.sh unit oracle kernel lwext4 suite cli"
 def platform(job, jobs):
     needs = job.get("needs", [])
     needs = [needs] if isinstance(needs, str) else needs
+    # The run-pipeline decision picks no runner, so it says nothing here.
+    needs = [need for need in needs if need != "run-pipeline"]
     labels = [str(job.get("runs-on", ""))]
     for gate in needs:
         if gate == "changes-gate" and len(needs) > 1:
@@ -144,7 +147,7 @@ def coverage(jobs, tasks):
                 script = re.fullmatch(r"bash (tests/scripts/test-[\w-]+\.sh)", run)
                 if not (shell_suite and script and Path(script[1]).is_file()):
                     gaps.append(f"job {name}: no task of prove runs: {run}")
-        if not checked and name != "ci-ok":
+        if not checked and name not in {"ci-ok", "run-pipeline"}:
             gaps.append(f"job {name}: no Linux check is mapped to prove")
     return gaps
 
