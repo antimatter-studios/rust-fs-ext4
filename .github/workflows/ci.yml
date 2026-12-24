@@ -179,7 +179,7 @@ jobs:
       # Full for every event (scripts/ci-plan.sh).
       profile: ${{ steps.plan.outputs.profile }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       # Every job has 4 GiB, guest included (#855): sampled from here on.
@@ -207,6 +207,10 @@ jobs:
       - name: Grade the kept release downloads
         # Here for the same reason: its network is a stub, and it takes seconds.
         run: bash tests/scripts/test-release-downloads-kept.sh
+      - name: Grade the Node.js the actions target
+        # Here so a deprecated runtime is refused before any tier takes a
+        # runner (#791). It reads the tree only.
+        run: bash tests/scripts/test-actions-run-on-node-24.sh
       - name: Plan the profile
         id: plan
         env:
@@ -284,7 +288,7 @@ jobs:
     runs-on: ${{ needs.are-dependency-updated-gate.outputs.runner }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # WHAT THIS JOB HELD, memory and disk: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
@@ -333,7 +337,7 @@ jobs:
     needs: [changes, unit-gate]
     runs-on: ${{ needs.unit-gate.outputs.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
@@ -431,7 +435,7 @@ jobs:
         # ran, though, or there is no log and this step's red hides the real
         # one (#306).
         if: always() && steps.tier.outcome != 'skipped'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tier-logs-unit
           path: tmp/logs/*.log
@@ -458,7 +462,7 @@ jobs:
     runs-on: ${{ needs.fixtures-gate.outputs.runner }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
@@ -485,7 +489,7 @@ jobs:
         # actions/cache, not restore/save: it saves the images on its own
         # when the key missed, with no step to condition.
         id: cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: test-disks/*.img
           key: fixtures-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.key }}
@@ -524,7 +528,7 @@ jobs:
         run: chore fixtures
       - name: Pack fixtures with their sparse extents
         run: tar --sparse -czf "$RUNNER_TEMP/fixtures.tar.gz" test-disks/*.img
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: fixtures
           path: ${{ runner.temp }}/fixtures.tar.gz
@@ -558,7 +562,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_PROFILE_TEST_OPT_DEBUG: "0"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
@@ -593,7 +597,7 @@ jobs:
         run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
       - name: chore tools
         run: chore tools
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: fixtures
           path: ${{ runner.temp }}
@@ -638,7 +642,7 @@ jobs:
         # ran, though, or there is no log and this step's red hides the real
         # one (#306).
         if: always() && steps.tier.outcome != 'skipped'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tier-logs-x86_64
           path: tmp/logs/*.log
@@ -665,7 +669,7 @@ jobs:
     runs-on: ${{ needs.test-arm64-gate.outputs.runner }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
@@ -687,7 +691,7 @@ jobs:
             target
           key: ${{ runner.os }}-aarch64-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-aarch64-cargo-
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: fixtures
           path: ${{ runner.temp }}
@@ -714,7 +718,7 @@ jobs:
         # ran, though, or there is no log and this step's red hides the real
         # one (#306).
         if: always() && steps.tier.outcome != 'skipped'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tier-logs-aarch64
           path: tmp/logs/*.log
@@ -741,7 +745,7 @@ jobs:
     runs-on: ${{ needs.guest-smoke-gate.outputs.runner }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
@@ -770,7 +774,7 @@ jobs:
         # though, or there is no log and this step's red hides the real one
         # (#306).
         if: always() && steps.smoke.outcome != 'skipped'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tier-logs-guest-smoke
           path: tmp/logs/*.log
@@ -797,7 +801,7 @@ jobs:
     runs-on: ${{ needs.wasm-gate.outputs.runner }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
@@ -811,7 +815,7 @@ jobs:
       - name: Install pinned Rust
         run: scripts/ci-install-rust.sh --target wasm32-unknown-unknown
       - name: Install Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
       - name: Cache cargo
@@ -840,7 +844,7 @@ jobs:
         run: chore test:wasm
       - name: Keep the tier logs
         if: always() && steps.tier.outcome != 'skipped'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tier-logs-wasm
           path: tmp/logs/*.log
@@ -877,7 +881,7 @@ jobs:
       # the answer -- which items broke -- so it is printed in full.
       OUTPUT_BUDGET_FAIL_TAIL: "200"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
@@ -907,7 +911,7 @@ jobs:
       # DOWNLOADS ONLY, never target/: the check builds in seconds, and a
       # restored build directory is more disk and page cache than it saves.
       - name: Cache cargo's downloads
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -921,7 +925,7 @@ jobs:
         # Not before the tier ran: there is no log then, and this step's red
         # would hide the real one (#306).
         if: always() && steps.tier.outcome != 'skipped'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tier-logs-semver
           path: tmp/logs/*.log
@@ -947,7 +951,7 @@ jobs:
     needs: [changes, msrv-gate]
     runs-on: ${{ needs.msrv-gate.outputs.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
@@ -995,7 +999,7 @@ jobs:
     runs-on: ${{ needs.cli-gate.outputs.runner }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
@@ -1037,7 +1041,7 @@ jobs:
         # Not before the tier ran: there is no log then, and this step's red
         # would hide the real one (#306).
         if: always() && steps.tier.outcome != 'skipped'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tier-logs-cli
           path: tmp/logs/*.log
@@ -1075,7 +1079,7 @@ jobs:
         shell: bash
         working-directory: rust-fs-ext4
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           path: rust-fs-ext4
@@ -1096,7 +1100,7 @@ jobs:
         with:
           toolchain: 1.95.0
       - name: Keep the verified jq for when its host is down
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: rust-fs-ext4/tmp/kept-downloads/jq
           key: ${{ runner.os }}-kept-jq-${{ hashFiles('rust-fs-ext4/scripts/ci-install-jq.sh') }}
@@ -1158,7 +1162,7 @@ jobs:
         shell: bash
         working-directory: rust-fs-ext4
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           path: rust-fs-ext4
@@ -1179,7 +1183,7 @@ jobs:
         with:
           toolchain: 1.95.0
       - name: Keep the verified jq for when its host is down
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: rust-fs-ext4/tmp/kept-downloads/jq
           key: ${{ runner.os }}-kept-jq-${{ hashFiles('rust-fs-ext4/scripts/ci-install-jq.sh') }}
@@ -1236,7 +1240,7 @@ jobs:
     runs-on: ${{ needs.provenance-gate.outputs.runner }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
@@ -1282,7 +1286,7 @@ jobs:
     needs: [changes-gate, changes, unit-gate, unit, fixtures-gate, fixtures, test-gate, test, test-arm64-gate, test-arm64, guest-smoke-gate, guest-smoke, wasm-gate, wasm, semver-gate, semver, msrv-gate, msrv, cli-gate, cli, cli-windows-x86_64-gate, cli-windows-x86_64, cli-windows-arm64-gate, cli-windows-arm64, provenance-gate, provenance, ci-ok-gate, are-dependency-updated, are-dependency-updated-gate]
     runs-on: ${{ needs.ci-ok-gate.outputs.runner || 'ubuntu-latest' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds

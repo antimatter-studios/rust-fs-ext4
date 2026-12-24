@@ -57,12 +57,12 @@ jobs:
     runs-on: ${{ needs.fuzz-gate.outputs.runner }}
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # The siblings come through `chore`, at the refs pinned in
       # chores.yml, the same way ci.yml gets them -- rather than a
@@ -90,7 +90,7 @@ jobs:
       # rather than on this repository's lockfile.
       - name: Cache cargo-fuzz
         id: cache-cargo-fuzz
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/cargo-fuzz
           key: cargo-fuzz-${{ runner.os }}-${{ runner.arch }}-v1
@@ -123,7 +123,7 @@ jobs:
       # targets found.
       - name: Keep the reproducers
         if: failure() || cancelled()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-artifacts
           path: fuzz/artifacts/
