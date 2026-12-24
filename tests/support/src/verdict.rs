@@ -323,7 +323,7 @@ fn lwext4(code: i32, stdout: &str, stderr: &str) -> Verdict {
 /// returns.
 #[must_use]
 pub struct Judged {
-    /// The call, as the `[oracle vm]` line prints it.
+    /// The call, as the `[oracle vm]` line prints it but with absolute paths.
     pub call: String,
     pub verdict: Verdict,
     pub output: Output,

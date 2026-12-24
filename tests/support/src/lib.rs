@@ -18,7 +18,7 @@ pub use kernel::{
 pub use lwext4::{
     lwext4_refusal, lwext4_report, lwext4_write, Report, PATCH as LWEXT4_PATCH, PIN as LWEXT4_PIN,
 };
-pub use oracle::{guest_base64, guest_quote, oracle, Oracle};
+pub use oracle::{from_root, guest_base64, guest_quote, oracle, Oracle};
 pub use verdict::{Judge, Judged, Verdict};
 
 use std::ffi::OsStr;

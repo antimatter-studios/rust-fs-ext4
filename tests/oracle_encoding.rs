@@ -7,7 +7,7 @@
 //! two, or a `debugfs` script arriving with a line missing. These are the
 //! pieces that do it, checked without a VM, so they are in the unit tier.
 
-use fs_ext4_test_support::{guest_base64, guest_quote};
+use fs_ext4_test_support::{from_root, guest_base64, guest_quote};
 
 #[test]
 fn an_argument_reaches_the_guest_as_one_word() {
@@ -79,4 +79,30 @@ fn every_byte_survives_the_round_trip_through_a_real_decoder() {
         .map(|n| n.parse().expect("a byte"))
         .collect();
     assert_eq!(decoded, all, "base64 -d did not return what was encoded");
+}
+
+/// The log line names every file from the repository root, and shortens
+/// nothing that is not a path under it.
+#[test]
+fn the_log_line_names_paths_from_the_repository_root() {
+    for (call, printed) in [
+        ("e2fsck -fn /r/repo/tmp/a.img", "e2fsck -fn tmp/a.img"),
+        (
+            "debugfs -R dump /d/f /r/repo/tmp/f /r/repo/tmp/a.img",
+            "debugfs -R dump /d/f tmp/f tmp/a.img",
+        ),
+        (
+            "debugfs -R dump \"/r/repo/tmp/f\"",
+            "debugfs -R dump \"tmp/f\"",
+        ),
+        ("tool --out=/r/repo/tmp/f", "tool --out=tmp/f"),
+        ("/r/repo/a", "a"),
+        // Not under the root: a sibling, a longer path, the root itself.
+        ("cat /r/repo-2/a", "cat /r/repo-2/a"),
+        ("cat /mnt/r/repo/a", "cat /mnt/r/repo/a"),
+        ("ls /r/repo", "ls /r/repo"),
+        ("debugfs -f -", "debugfs -f -"),
+    ] {
+        assert_eq!(from_root(call, "/r/repo"), printed, "{call}");
+    }
 }
