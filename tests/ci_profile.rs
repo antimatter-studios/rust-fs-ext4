@@ -1431,12 +1431,12 @@ fn pull_request_workflows_skip_runner_allocation_for_drafts() {
 
 /// The commits of rust-fs-core whose reusable workflows give every job its own
 /// runner gate. A `uses:` job has no `runs-on`, so the called workflow must.
-/// v0.6.0 (f89f64c0) for branch-reap and release-cli, and v0.7.1 (194332d5)
+/// v0.6.0 (f89f64c0) for branch-reap, and v0.7.2 (f0d455ca)
 /// for release-cli, read job by job: each job runs on the runner its `-gate`
 /// job picked.
 const GATED_CORE_WORKFLOWS: &[&str] = &[
     "f89f64c0732e5a1f92e273d9439f29ca76ab2d74",
-    "194332d50feb9b2ae540457b46c7a7d0cd8065ae",
+    "f0d455ca5b064e7c329eef781f7fc11be81eb161",
 ];
 
 /// NO WORKFLOW NAMES A RUNNER. Every job has a `<job>-gate` job with the same
