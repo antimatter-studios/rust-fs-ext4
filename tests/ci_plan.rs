@@ -129,9 +129,11 @@ fn every_planned_outcome_is_green() {
     assert_eq!(list(&ok, "\nfull_only=\"", '"'), names(&FULL_ONLY));
     assert_eq!(list(&ok, "\nvm_only=\"", '"'), names(&VM_ONLY));
     let ci = read(".github/workflows/ci.yml");
+    // run-pipeline comes first: ci-ok reads its answer in a step of its own,
+    // before the verdict (#789), so it must be needed but is no planned job.
     let needs: Vec<String> = list(
         &ci[ci.find("\n  ci-ok:\n").expect("ci.yml has a ci-ok job")..],
-        "\n    needs: [changes-gate, changes,",
+        "\n    needs: [run-pipeline, changes-gate, changes,",
         ']',
     )
     .iter()
