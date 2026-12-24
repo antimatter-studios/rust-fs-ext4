@@ -1395,7 +1395,7 @@ fn every_ci_job_takes_its_runner_from_its_own_gate_job() {
 const RUN_PIPELINE: &str = "run-pipeline";
 const RUN: &str = "needs.run-pipeline.outputs.run == 'true'";
 const PIPELINE_LABEL: &str = "run-pipeline:true";
-const PR_TYPES: &[&str] = &[
+const DRAFT_SWITCH_EVENTS: &[&str] = &[
     "opened",
     "synchronize",
     "reopened",
@@ -1446,49 +1446,17 @@ fn all_strings(node: &Yaml, out: &mut Vec<String>) {
     }
 }
 
-/// The `run:` script of the step with `id: decide` in the run-pipeline job.
-fn decide_script(job: &Yaml) -> Option<String> {
-    field(job, "steps")?
-        .as_sequence()?
-        .iter()
-        .find(|s| field(s, "id").and_then(Yaml::as_str) == Some("decide"))
-        .and_then(|s| field(s, "run"))
-        .and_then(Yaml::as_str)
-        .map(str::to_string)
-}
-
-/// What the decide step writes as `run=` for one event, run under bash
-/// exactly as the runner runs it.
-fn decide(script: &str, event: &str, draft: &str, labelled: &str) -> String {
-    // Unique per call: the tests that call this run in parallel.
-    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("ci-profile-decide-{}-{call}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("make a scratch directory");
-    let output = dir.join("output");
-    let summary = dir.join("summary");
-    std::fs::write(&output, "").unwrap();
-    std::fs::write(&summary, "").unwrap();
-    let status = std::process::Command::new("bash")
-        .args(["-e", "-c", script])
-        .env("EVENT", event)
-        .env("DRAFT", draft)
-        .env("LABELLED", labelled)
-        .env("GITHUB_OUTPUT", &output)
-        .env("GITHUB_STEP_SUMMARY", &summary)
-        .status()
-        .expect("run bash");
-    assert!(
-        status.success(),
-        "the decide step failed for {event}/{draft}/{labelled}"
-    );
-    let text = std::fs::read_to_string(&output).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    text.lines()
-        .filter_map(|l| l.strip_prefix("run="))
-        .next_back()
-        .unwrap_or_default()
-        .to_string()
+/// Whether the run-pipeline job has a step with `id: decide` that runs a
+/// script. What the script answers is graded by
+/// `tests/scripts/test-run-pipeline-decides.sh`: a test here runs no shell
+/// (tests/test_contract.rs).
+fn has_decide_script(job: &Yaml) -> bool {
+    field(job, "steps")
+        .and_then(Yaml::as_sequence)
+        .into_iter()
+        .flatten()
+        .filter(|s| field(s, "id").and_then(Yaml::as_str) == Some("decide"))
+        .any(|s| field(s, "run").and_then(Yaml::as_str).is_some())
 }
 
 fn run_pipeline_failures(path: &Path, document: &Yaml) -> Vec<String> {
@@ -1500,7 +1468,7 @@ fn run_pipeline_failures(path: &Path, document: &Yaml) -> Vec<String> {
     if !types.is_empty() && types.iter().all(|t| t == "closed") {
         return failures;
     }
-    for event in PR_TYPES {
+    for event in DRAFT_SWITCH_EVENTS {
         if !types.iter().any(|t| t == event) {
             failures.push(format!("{name}: missing pull_request.types entry {event}"));
         }
@@ -1532,38 +1500,20 @@ fn run_pipeline_failures(path: &Path, document: &Yaml) -> Vec<String> {
             "{name}: jobs.{RUN_PIPELINE} must publish outputs.run from its `decide` step"
         ));
     }
-    match decide_script(gate) {
-        None => failures.push(format!("{name}: jobs.{RUN_PIPELINE} has no `decide` step")),
-        Some(script) => {
-            let labelled = field(gate, "steps")
-                .map(|s| {
-                    let mut v = Vec::new();
-                    all_strings(s, &mut v);
-                    v.iter().any(|s| s.contains(&format!("'{PIPELINE_LABEL}'")))
-                })
-                .unwrap_or(false);
-            if !labelled {
-                failures.push(format!(
-                    "{name}: jobs.{RUN_PIPELINE} does not read the label {PIPELINE_LABEL}"
-                ));
-            }
-            for (event, draft, label, want) in [
-                ("pull_request", "true", "false", "false"),
-                ("pull_request", "true", "true", "true"),
-                ("pull_request", "false", "false", "true"),
-                ("push", "", "false", "true"),
-                ("merge_group", "", "false", "true"),
-                ("workflow_dispatch", "", "false", "true"),
-            ] {
-                let got = decide(&script, event, draft, label);
-                if got != want {
-                    failures.push(format!(
-                        "{name}: {RUN_PIPELINE} says run={got} for event={event} draft={draft} \
-                         label={label}; it should say {want}"
-                    ));
-                }
-            }
-        }
+    if !has_decide_script(gate) {
+        failures.push(format!("{name}: jobs.{RUN_PIPELINE} has no `decide` step"));
+    }
+    let mut strings = Vec::new();
+    if let Some(steps) = field(gate, "steps") {
+        all_strings(steps, &mut strings);
+    }
+    if !strings
+        .iter()
+        .any(|s| s.contains(&format!("'{PIPELINE_LABEL}'")))
+    {
+        failures.push(format!(
+            "{name}: jobs.{RUN_PIPELINE} does not read the label {PIPELINE_LABEL}"
+        ));
     }
     for (job, body) in jobs.iter() {
         let job = job.as_str().unwrap_or("?");
@@ -1699,18 +1649,49 @@ jobs:
     let ungated = good.replace("    if: needs.run-pipeline.outputs.run == 'true'\n", "");
     let ungated = ungated.replace("    needs: run-pipeline\n", "");
     assert!(!check(&ungated).is_empty());
-    // A decision that runs a draft without the label.
-    let always_runs = good.replace("            run=false\n", "            run=true\n");
-    assert!(!check(&always_runs).is_empty());
-    // A decision that holds back a labelled draft.
-    let ignores_label = good.replace(" && [ \"$LABELLED\" != true ]", "");
-    assert!(!check(&ignores_label).is_empty());
+    // No decision at all, and one that never reads the label.
+    let undecided = good.replace("      - id: decide\n", "      - id: other\n");
+    assert!(!check(&undecided).is_empty());
+    let unlabelled = good.replace("'run-pipeline:true'", "'other'");
+    assert!(!check(&unlabelled).is_empty());
     // A missing trigger type.
     let no_label_events = good.replace(", labeled, unlabeled", "");
     assert!(!check(&no_label_events).is_empty());
     // ci-ok that never reads the decision.
     let blind = good.replace("          RUN: ${{ needs.run-pipeline.outputs.run }}\n", "");
     assert!(!check(&blind).is_empty());
+}
+
+/// What the decision answers is graded by a shell guard, in the `changes` job
+/// so a wrong one is refused before any tier takes a runner. This holds the
+/// guard in place, with a row for every event, and its two broken decisions.
+#[test]
+fn the_run_pipeline_answers_are_graded_before_any_tier() {
+    let guard = "tests/scripts/test-run-pipeline-decides.sh";
+    let path = workflow_path("ci.yml");
+    let workflow = read_or_panic(&path);
+    let document = load_document(&workflow, &path);
+    let steps = steps_of(job(&document, "changes", &path), "changes");
+    assert!(
+        steps
+            .iter()
+            .any(|step| run_of(step).trim() == format!("bash {guard}")
+                && field(step, "if").is_none()),
+        "jobs.changes must run {guard} on every event"
+    );
+    let text = read_or_panic(&Path::new(env!("CARGO_MANIFEST_DIR")).join(guard));
+    for row in [
+        r#"("pull_request", "true", "false", "false")"#,
+        r#"("pull_request", "true", "true", "true")"#,
+        r#"("pull_request", "false", "false", "true")"#,
+        r#"("push", "", "false", "true")"#,
+        r#"("merge_group", "", "false", "true")"#,
+        r#"("workflow_dispatch", "", "false", "true")"#,
+        r#"("runs a draft without the label", "run=false", "run=true")"#,
+        r#"("holds back a labelled draft", ' && [ "$LABELLED" != true ]', "")"#,
+    ] {
+        assert!(text.contains(row), "{guard} no longer grades {row}");
+    }
 }
 
 /// The commits of rust-fs-core whose reusable workflows give every job its own

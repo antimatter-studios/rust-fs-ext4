@@ -160,7 +160,8 @@ jobs:
   # takes a runner, and ci-ok FAILS, naming why, because a skipped required
   # check reads as passing. The label runs a draft's whole pipeline, so its red
   # commit can be shown red; marking it ready runs everything.
-  # tests/ci_profile.rs runs the decide step for every event.
+  # tests/scripts/test-run-pipeline-decides.sh runs the decide step for every
+  # event.
   run-pipeline:
     # A hosted runner: the gate runner's job-started hook refuses any job
     # not named gate or <work job>-gate, and this job is named run-pipeline.
@@ -251,6 +252,9 @@ jobs:
         # Here so a draft's run that could cancel a ready one, or skip ci-ok,
         # is refused before any tier takes a runner (#789).
         run: bash tests/scripts/test-red-runs-uncancelled.sh
+      - name: Grade the run-pipeline decision
+        # Here so a draft wrongly held back, or wrongly run, is refused first.
+        run: bash tests/scripts/test-run-pipeline-decides.sh
       - name: Grade the kept release downloads
         # Here for the same reason: its network is a stub, and it takes seconds.
         run: bash tests/scripts/test-release-downloads-kept.sh
