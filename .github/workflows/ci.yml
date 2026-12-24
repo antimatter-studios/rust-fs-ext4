@@ -170,7 +170,7 @@ jobs:
     outputs:
       run: ${{ steps.decide.outputs.run }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
       - id: decide
