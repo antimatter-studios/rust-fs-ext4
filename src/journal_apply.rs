@@ -34,7 +34,7 @@
 //! be a live journal Linux wipes.
 
 use crate::error::{Error, Result};
-use crate::fs::Filesystem;
+use crate::fs::BorrowedFilesystem;
 use crate::inode::Inode;
 use crate::jbd2::{self, JournalSuperblock};
 use crate::journal::ReplayPlan;
@@ -79,7 +79,7 @@ pub(crate) fn write_needs_recovery(dev: &dyn crate::block_io::BlockDevice, on: b
 /// inodes count wrong" until something recounts (#506,
 /// `tests/lazy_write_over_kernel_log.rs`). Recovery is where the volume is
 /// brought back to consistent, so the recount happens here.
-fn finish_recovery(fs: &Filesystem) -> Result<()> {
+fn finish_recovery(fs: &BorrowedFilesystem<'_>) -> Result<()> {
     let at = crate::superblock::SUPERBLOCK_OFFSET;
     let mut raw = vec![0u8; 1024];
     fs.dev.read_at(at, &mut raw)?;
@@ -103,7 +103,11 @@ fn finish_recovery(fs: &Filesystem) -> Result<()> {
 
 /// Record a replayed journal as done: `s_start = 0` and `s_sequence` the one
 /// past the first uncommitted transaction, checksum redone, flushed.
-fn mark_journal_clean(fs: &Filesystem, jsb: &JournalSuperblock, plan: &ReplayPlan) -> Result<()> {
+fn mark_journal_clean(
+    fs: &BorrowedFilesystem<'_>,
+    jsb: &JournalSuperblock,
+    plan: &ReplayPlan,
+) -> Result<()> {
     let raw = fs.read_inode_raw(fs.sb.journal_inode)?;
     let jinode = Inode::parse(&raw)?;
     let phys = jbd2::journal_block_to_physical(fs, &jinode, 0)?
@@ -155,7 +159,7 @@ fn mark_journal_clean(fs: &Filesystem, jsb: &JournalSuperblock, plan: &ReplayPla
 /// filesystem does not contain means the journal is not describing this
 /// filesystem, so the replay stops and the mount fails rather than
 /// applying the part of it that happened to be in range.
-pub(crate) fn byte_offset_of(fs: &Filesystem, block: u64) -> Result<u64> {
+pub(crate) fn byte_offset_of(fs: &BorrowedFilesystem<'_>, block: u64) -> Result<u64> {
     byte_offset_in(
         block,
         fs.sb.blocks_count,
@@ -204,7 +208,7 @@ pub(crate) fn byte_offset_in(
 ///
 /// Returns the number of blocks written. Errors propagate from either the
 /// journal read or the final-location write.
-pub fn apply(fs: &Filesystem, plan: &ReplayPlan) -> Result<usize> {
+pub fn apply(fs: &BorrowedFilesystem<'_>, plan: &ReplayPlan) -> Result<usize> {
     if plan.writes.is_empty() {
         return Ok(0);
     }
@@ -264,7 +268,7 @@ pub fn apply(fs: &Filesystem, plan: &ReplayPlan) -> Result<usize> {
 /// untouched.
 ///
 /// Returns the number of blocks pinned: 0 for a clean journal or none.
-pub fn replay_into_cache(fs: &Filesystem) -> Result<usize> {
+pub fn replay_into_cache(fs: &BorrowedFilesystem<'_>) -> Result<usize> {
     let Some(jsb) = jbd2::read_superblock(fs)? else {
         return Ok(0);
     };
@@ -299,7 +303,7 @@ pub fn replay_into_cache(fs: &Filesystem) -> Result<usize> {
 
 /// Each entry's journal source and filesystem destination as device byte
 /// offsets, or the refusal for the first that has none.
-fn resolve(fs: &Filesystem, plan: &ReplayPlan) -> Result<Vec<(u64, u64)>> {
+fn resolve(fs: &BorrowedFilesystem<'_>, plan: &ReplayPlan) -> Result<Vec<(u64, u64)>> {
     let raw = fs.read_inode_raw(fs.sb.journal_inode)?;
     let jinode = Inode::parse(&raw)?;
     plan.writes
@@ -316,7 +320,7 @@ fn resolve(fs: &Filesystem, plan: &ReplayPlan) -> Result<Vec<(u64, u64)>> {
 /// if the journal is dirty AND the device is writable, walks + applies in
 /// one shot. Returns the number of blocks replayed (0 if clean or device
 /// is read-only — the latter is not an error; mount proceeds read-only).
-pub fn replay_if_dirty(fs: &Filesystem) -> Result<usize> {
+pub fn replay_if_dirty(fs: &BorrowedFilesystem<'_>) -> Result<usize> {
     // A read-only device cannot take a replay. Mount replays a dirty
     // journal into the cache instead (`replay_into_cache`, #72); this entry
     // point is the one that writes.

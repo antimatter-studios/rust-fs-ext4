@@ -53,7 +53,7 @@ use crate::block_io::{AlignedDevice, BlockDevice, CallbackDevice, FileDevice};
 use crate::dir::{self, DirEntryType};
 use crate::error::errno::{EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOSYS, ERANGE};
 use crate::error::{Error, Result};
-use crate::fs::{Filesystem, InodeRef};
+use crate::fs::{BorrowedFilesystem, Filesystem, InodeRef};
 use crate::inode::{Inode, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK};
 use crate::xattr;
 use std::cell::RefCell;
@@ -1108,7 +1108,7 @@ pub unsafe extern "C" fn fs_ext4_get_volume_info(
 
 /// Set the volume label to the NUL-terminated `label`: at most 16 bytes,
 /// written to the primary superblock and every backup
-/// (`Filesystem::set_volume_label`). An empty string clears it. Returns 0 on
+/// (`BorrowedFilesystem::set_volume_label`). An empty string clears it. Returns 0 on
 /// success, -1 with `fs_ext4_last_errno` set on failure: EINVAL for a label
 /// longer than 16 bytes, EROFS on a read-only mount. The caller must
 /// serialise: no other call on this handle may be in flight.
@@ -1143,10 +1143,10 @@ pub unsafe extern "C" fn fs_ext4_set_volume_label(
 
 /// Resolve a path to an inode number via `path::lookup`.
 ///
-/// Each intermediate inode read goes through `Filesystem::read_inode_verified`
+/// Each intermediate inode read goes through `BorrowedFilesystem::read_inode_verified`
 /// so the path-walk surfaces `Error::BadChecksum` if any directory inode is
 /// corrupt (when `RO_COMPAT_METADATA_CSUM` is enabled).
-fn resolve_path(fs: &Filesystem, path: &[u8]) -> Result<u32> {
+fn resolve_path(fs: &BorrowedFilesystem<'_>, path: &[u8]) -> Result<u32> {
     let ino = fs.lookup_path_bytes(path)?;
 
     // POSIX: a trailing slash implies the caller expects a directory. If the
@@ -1228,7 +1228,7 @@ pub unsafe extern "C" fn fs_ext4_dir_open(
 
 /// A directory iterator over every entry of the directory `dir`. The one
 /// implementation behind `fs_ext4_dir_open` and `fs_ext4_dir_open_ino`.
-fn dir_iter(fs: &Filesystem, dir: InodeRef) -> Result<*mut fs_ext4_dir_iter_t> {
+fn dir_iter(fs: &BorrowedFilesystem<'_>, dir: InodeRef) -> Result<*mut fs_ext4_dir_iter_t> {
     let entries = fs
         .read_dir_ino(dir)?
         .iter()
@@ -1244,7 +1244,7 @@ fn dir_iter(fs: &Filesystem, dir: InodeRef) -> Result<*mut fs_ext4_dir_iter_t> {
 
 /// Fill `attr` from the inode `r` names. The one implementation behind
 /// `fs_ext4_stat`, `fs_ext4_stat_ino` and every `attr` out-parameter.
-fn stat_into(fs: &Filesystem, r: InodeRef, attr: &mut fs_ext4_attr_t) -> Result<()> {
+fn stat_into(fs: &BorrowedFilesystem<'_>, r: InodeRef, attr: &mut fs_ext4_attr_t) -> Result<()> {
     let inode = fs.stat_ino(r)?;
     fill_attr(attr, r.ino, &inode);
     Ok(())
@@ -1254,7 +1254,7 @@ fn stat_into(fs: &Filesystem, r: InodeRef, attr: &mut fs_ext4_attr_t) -> Result<
 /// The one implementation behind `fs_ext4_read_file` and
 /// `fs_ext4_pread_ino`.
 unsafe fn read_into(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     r: InodeRef,
     buf: *mut c_void,
     offset: u64,
@@ -1409,7 +1409,7 @@ pub unsafe extern "C" fn fs_ext4_read_file(
 /// never a silent truncation.
 /// Handles both fast symlinks (target stored inline in i_block, size < 60 bytes)
 /// and long symlinks (target stored in data blocks); see
-/// [`Filesystem::read_link`].
+/// [`BorrowedFilesystem::read_link`].
 #[no_mangle]
 pub unsafe extern "C" fn fs_ext4_readlink(
     fs: *mut fs_ext4_fs_t,
@@ -1666,7 +1666,7 @@ pub const FS_EXT4_FALLOC_FL_ZERO_RANGE: c_int = 0x10;
 ///   as uninitialized extents in one call. `i_size` is preserved.
 ///
 /// Anything else returns ENOSYS (78). v1 limits documented per
-/// `Filesystem::apply_fallocate_punch_hole` and `apply_fallocate_keep_size`.
+/// `BorrowedFilesystem::apply_fallocate_punch_hole` and `apply_fallocate_keep_size`.
 #[no_mangle]
 pub unsafe extern "C" fn fs_ext4_fallocate(
     fs: *mut fs_ext4_fs_t,
@@ -1916,7 +1916,7 @@ pub unsafe extern "C" fn fs_ext4_write_file(
 /// Streaming writers should chunk above that — typical FS adapters
 /// dispatch at most ~1 MiB anyway.
 ///
-/// v1 limitations are documented on `Filesystem::apply_pwrite`.
+/// v1 limitations are documented on `BorrowedFilesystem::apply_pwrite`.
 #[no_mangle]
 pub unsafe extern "C" fn fs_ext4_pwrite(
     fs: *mut fs_ext4_fs_t,
@@ -2625,7 +2625,7 @@ fn ino_call<T: Copy>(
     fs: *mut fs_ext4_fs_t,
     fail: T,
     what: &dyn Fn() -> String,
-    body: impl FnOnce(&Filesystem) -> Result<T>,
+    body: impl FnOnce(&BorrowedFilesystem<'_>) -> Result<T>,
 ) -> T {
     ffi_guard(
         fail,
@@ -2670,7 +2670,7 @@ unsafe fn name_for_msg(name: *const c_char, name_len: usize) -> String {
 
 /// Fill an optional `attr` out-parameter for the inode just made or
 /// linked. A failure here is reported although the entry now exists.
-fn attr_out(fs: &Filesystem, ino: u32, attr: *mut fs_ext4_attr_t) -> Result<c_int> {
+fn attr_out(fs: &BorrowedFilesystem<'_>, ino: u32, attr: *mut fs_ext4_attr_t) -> Result<c_int> {
     if !attr.is_null() {
         // SAFETY: non-null; the caller passes a writable attr.
         stat_into(fs, InodeRef::any(ino), unsafe { &mut *attr })?;

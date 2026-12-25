@@ -72,7 +72,7 @@ pub(crate) mod test_image;
 pub mod capi;
 
 pub use error::{Error, Result};
-pub use fs::{Filesystem, InodeRef};
+pub use fs::{BorrowedFilesystem, Filesystem, InodeRef, SliceDevice};
 pub use superblock::Superblock;
 
 // DOES THIS BUILD ACTUALLY TRAP AN ARITHMETIC OVERFLOW?

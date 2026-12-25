@@ -45,7 +45,11 @@ fn on_both(test: fn(Make)) {
 }
 
 /// `change` is refused, and the image afterwards is the image before.
-fn refused<T>(dev: &Arc<Image>, what: &str, change: impl FnOnce(&Filesystem) -> Result<T>) {
+fn refused<T>(
+    dev: &Arc<Image>,
+    what: &str,
+    change: impl FnOnce(&BorrowedFilesystem<'_>) -> Result<T>,
+) {
     let before = dev.snapshot();
     let fs = mount(dev);
     let answer = change(&fs);
@@ -420,7 +424,7 @@ fn a_zero_range_longer_than_one_extent_is_done_whole() {
 }
 
 /// Grow `path` until the volume has no free block.
-fn fill(fs: &Filesystem, path: &str) {
+fn fill(fs: &BorrowedFilesystem<'_>, path: &str) {
     let mut at = 0;
     let mut step = 1 << 20;
     while step >= BS {
@@ -730,7 +734,7 @@ fn a_recovery_cut_short_without_a_journal_is_finished_by_the_next_mount() {
 }
 
 /// A file's whole contents, and its extents and tree nodes counted.
-fn contents(fs: &Filesystem, ino: u32, len: u64) -> (Vec<u8>, usize, usize) {
+fn contents(fs: &BorrowedFilesystem<'_>, ino: u32, len: u64) -> (Vec<u8>, usize, usize) {
     let (inode, _) = fs.read_inode_verified(ino).unwrap();
     let runs = fs.extent_tree_runs(ino, &inode).unwrap();
     let held: u64 = runs.iter().map(|run| run.1).sum();
@@ -840,7 +844,7 @@ fn a_volume_cut_mid_change_without_a_journal_asks_for_a_check() {
         fs.apply_create("/keep", 0o644).unwrap();
         fs.apply_pwrite("/keep", 0, &[5; 9000]).unwrap();
     }
-    type Change = fn(&Filesystem) -> Result<()>;
+    type Change = fn(&BorrowedFilesystem<'_>) -> Result<()>;
     let changes: [(&str, Change); 4] = [
         ("create", |fs| fs.apply_create("/c", 0o644).map(drop)),
         ("mkdir", |fs| fs.apply_mkdir("/d", 0o755).map(drop)),
@@ -851,7 +855,7 @@ fn a_volume_cut_mid_change_without_a_journal_asks_for_a_check() {
     for (what, change) in changes {
         cut_after_each_write(
             &dev,
-            |cut| change(&Filesystem::mount(cut.clone())?),
+            |cut| change(&BorrowedFilesystem::<'_>::mount(cut.clone())?),
             |left, image| {
                 let fs = mount(image);
                 let answers = [
@@ -1046,7 +1050,7 @@ fn leaf_on_a_system_block(dev: &Arc<Image>) -> (u32, u64) {
 fn a_tree_block_on_a_system_block_is_not_written() {
     on_both(|make| {
         let what = |op: &str| format!("{op}, journal {}", mount(&make(16 << 20)).journal.is_some());
-        type Op = fn(&Filesystem, u32) -> Result<()>;
+        type Op = fn(&BorrowedFilesystem<'_>, u32) -> Result<()>;
         let ops: [(&str, Op); 4] = [
             ("write into a zeroed block", |fs, _| {
                 fs.apply_pwrite("/f", 0, &[3; BS as usize]).map(drop)
@@ -1117,7 +1121,7 @@ fn orphan_cut_mid_commit(
     };
     edit_inode(dev, orphan, |raw| raw[0x1A..0x1C].fill(0));
     let fs = mount(dev);
-    let set_bits = |fs: &Filesystem, set: bool, restamp: bool| {
+    let set_bits = |fs: &BorrowedFilesystem<'_>, set: bool, restamp: bool| {
         let mut buf = BlockBuffer::new(BS as u32);
         let bitmap = buf.get_mut(fs, fs.groups[0].block_bitmap).unwrap();
         for &(start, len) in &runs {

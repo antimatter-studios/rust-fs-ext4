@@ -102,7 +102,7 @@ impl BlockBuffer {
     /// Fetch a mutable handle to `block`, loading from `fs` on first
     /// touch. Subsequent calls for the same block return the in-buffer
     /// copy so multiple helpers can compose patches.
-    pub fn get_mut(&mut self, fs: &Filesystem, block: u64) -> Result<&mut Vec<u8>> {
+    pub fn get_mut(&mut self, fs: &BorrowedFilesystem<'_>, block: u64) -> Result<&mut Vec<u8>> {
         if let std::collections::btree_map::Entry::Vacant(e) = self.dirty.entry(block) {
             let buf = fs.read_block(block)?;
             e.insert(buf);
@@ -202,7 +202,7 @@ fn pack_nsec_lo(nsec: u32) -> u32 {
     (nsec & 0x3FFF_FFFF) << 2
 }
 
-/// Passed to [`Filesystem::apply_utimens`] in place of a seconds value
+/// Passed to [`BorrowedFilesystem::apply_utimens`] in place of a seconds value
 /// to leave that timestamp unchanged — the equivalent of POSIX's
 /// `UTIME_OMIT`, which `utimensat(2)` spells in the nanoseconds field.
 ///
@@ -211,7 +211,7 @@ fn pack_nsec_lo(nsec: u32) -> u32 {
 /// sentinel. `i64::MIN` is far outside anything ext4 can store.
 pub const TIME_OMIT: i64 = i64::MIN;
 
-/// Passed to [`Filesystem::apply_utimens`] as a nanoseconds value to set
+/// Passed to [`BorrowedFilesystem::apply_utimens`] as a nanoseconds value to set
 /// that timestamp to the current time from the mount's
 /// [`Runtime`](crate::runtime::Runtime); the seconds beside it are
 /// ignored. The value `utimensat(2)` gives `UTIME_NOW` on Linux,
@@ -219,7 +219,7 @@ pub const TIME_OMIT: i64 = i64::MIN;
 /// nanoseconds are zero.
 pub const UTIME_NOW: u32 = (1 << 30) - 1;
 
-/// Passed to [`Filesystem::apply_utimens`] as a nanoseconds value to
+/// Passed to [`BorrowedFilesystem::apply_utimens`] as a nanoseconds value to
 /// leave that timestamp unchanged; the seconds beside it are ignored.
 /// The value `utimensat(2)` gives `UTIME_OMIT` on Linux, `(1 << 30) - 2`.
 /// Equivalent to [`TIME_OMIT`] in the seconds.
@@ -412,7 +412,7 @@ fn split_parent_and_base(path: &[u8]) -> Result<(&[u8], &[u8])> {
 /// `&dyn DeepReader` argument when the inline extent root overflows and
 /// the tree needs to be promoted to depth ≥ 1.
 pub(crate) struct FsBlockReader<'a> {
-    pub(crate) fs: &'a Filesystem,
+    pub(crate) fs: &'a BorrowedFilesystem<'a>,
 }
 
 impl<'a> crate::extent_mut::DeepReader for FsBlockReader<'a> {
@@ -441,7 +441,7 @@ impl<'a> crate::extent_mut::DeepReader for FsBlockReader<'a> {
 /// of space on a later sub-run, a failed commit, a power cut — left the tree
 /// mapping blocks the bitmap calls free, and bypassed the journal.
 struct StagedTreeNodes<'a> {
-    fs: &'a Filesystem,
+    fs: &'a BorrowedFilesystem<'a>,
     map: &'a PwriteMap,
     verify: crate::extent::ExtentVerifyCtx<'a>,
 }
@@ -542,7 +542,7 @@ fn write_inode_extra_isize(raw: &mut [u8]) {
 struct AllocationState {
     /// Group index to the descriptor flags its clear left behind.
     cleared: HashMap<usize, u16>,
-    /// `Filesystem::groups` with `cleared` applied. Built on first use and
+    /// `BorrowedFilesystem::groups` with `cleared` applied. Built on first use and
     /// shared by every read after it, until the next change.
     overridden: Option<Arc<[BlockGroupDescriptor]>>,
 }
@@ -586,7 +586,7 @@ impl std::ops::Deref for AllocationGroups<'_> {
     }
 }
 
-/// What one block of a directory holds (see [`Filesystem::dir_block_role`]).
+/// What one block of a directory holds (see [`BorrowedFilesystem::dir_block_role`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DirBlockRole {
     /// Block 0 of an indexed directory: `.`, `..` and the tree's root.
@@ -597,13 +597,99 @@ pub(crate) enum DirBlockRole {
     Entries,
 }
 
-pub struct Filesystem {
+/// A [`BlockDevice`] and [`fs_core::BlockRead`] over a borrowed byte slice.
+///
+/// Reads copy out of the slice; the image itself is never copied. Reads
+/// past the end are refused rather than padded, as a real device's would,
+/// and writes are refused: the slice is borrowed, not owned (#796).
+#[derive(Debug, Clone, Copy)]
+pub struct SliceDevice<'a>(pub &'a [u8]);
+
+impl<'a> SliceDevice<'a> {
+    /// A device whose bytes are `bytes`.
+    pub fn new(bytes: &'a [u8]) -> Self {
+        SliceDevice(bytes)
+    }
+}
+
+impl BlockDevice for SliceDevice<'_> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let start =
+            usize::try_from(offset).map_err(|_| Error::Corrupt("slice device: offset past end"))?;
+        let end = start
+            .checked_add(buf.len())
+            .ok_or(Error::Corrupt("slice device: read past end"))?;
+        let src = self
+            .0
+            .get(start..end)
+            .ok_or(Error::Corrupt("slice device: read past end"))?;
+        buf.copy_from_slice(src);
+        Ok(())
+    }
+
+    fn size_bytes(&self) -> u64 {
+        self.0.len() as u64
+    }
+}
+
+impl fs_core::BlockRead for SliceDevice<'_> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> fs_core::Result<()> {
+        let short = || fs_core::Error::ShortRead {
+            offset,
+            want: buf.len(),
+            got: usize::try_from(offset)
+                .map(|start| self.0.len().saturating_sub(start))
+                .unwrap_or(0),
+        };
+        let start = usize::try_from(offset).map_err(|_| short())?;
+        let end = start.checked_add(buf.len()).ok_or_else(short)?;
+        let src = self.0.get(start..end).ok_or_else(short)?;
+        buf.copy_from_slice(src);
+        Ok(())
+    }
+
+    fn size_bytes(&self) -> u64 {
+        self.0.len() as u64
+    }
+}
+
+/// The buffer cache a mount routes through: the owned device's cache, or
+/// the borrowed device's.
+enum CacheRef<'a> {
+    Owned(Arc<crate::block_cache::CachedDevice>),
+    Borrowed(Arc<crate::block_cache::BorrowedCachedDevice<'a>>),
+}
+
+impl CacheRef<'_> {
+    #[cfg(test)]
+    fn stats(&self) -> (u64, u64) {
+        match self {
+            Self::Owned(cache) => cache.stats(),
+            Self::Borrowed(cache) => cache.stats(),
+        }
+    }
+
+    fn pinned_blocks(&self) -> usize {
+        match self {
+            Self::Owned(cache) => cache.pinned_blocks(),
+            Self::Borrowed(cache) => cache.pinned_blocks(),
+        }
+    }
+}
+
+/// An ext2, ext3 or ext4 filesystem over a device that lives for `'a`.
+///
+/// Most callers want [`Filesystem`], the same type over a `'static`
+/// device. An image already in memory, such as a memory-mapped `&[u8]`,
+/// is opened without copying through [`BorrowedBorrowedFilesystem::open_slice`]
+/// or [`BorrowedBorrowedFilesystem::mount_slice`] (#796).
+pub struct BorrowedFilesystem<'a> {
     runtime: Arc<dyn crate::runtime::Runtime>,
     managed_recovery: bool,
     writer: Mutex<()>,
     /// The buffer cache `dev` routes through, kept typed for its statistics.
-    cache: Arc<crate::block_cache::CachedDevice>,
-    pub dev: Arc<dyn BlockDevice>,
+    cache: CacheRef<'a>,
+    pub dev: Arc<dyn BlockDevice + 'a>,
     pub sb: Superblock,
     pub groups: Vec<BlockGroupDescriptor>,
     /// Uninit flags this mount has already taken down on disk, by group.
@@ -617,7 +703,7 @@ pub struct Filesystem {
     /// very inode or block the first one just took — in the same mount, not
     /// merely the next one.
     ///
-    /// Read through [`Filesystem::allocation_groups`], which is what the
+    /// Read through [`BorrowedFilesystem::allocation_groups`], which is what the
     /// planners must be given.
     uninit_cleared: Mutex<AllocationState>,
     /// The blocks the volume's own structures hold, as sorted runs. Worked
@@ -669,7 +755,7 @@ pub struct Filesystem {
 /// handle). A volume that was not clean when mounted stays not clean. Best
 /// effort: a drop cannot report an error, and a device that refuses the
 /// write leaves the volume marked not clean, which errs the safe way.
-impl Drop for Filesystem {
+impl<'a> Drop for BorrowedFilesystem<'a> {
     fn drop(&mut self) {
         // A journal whose commit failed mid-write leaves the device to the
         // next owner's replay: nothing more is written through this handle.
@@ -693,10 +779,73 @@ impl Drop for Filesystem {
     }
 }
 
+/// An ext2, ext3 or ext4 filesystem over devices that own their bytes.
+///
+/// [`Filesystem::mount`] takes an `Arc<dyn BlockDevice>`, which is
+/// `'static`. To open an image that is borrowed — a `&[u8]` from a memory
+/// map, say — without copying it, use [`BorrowedBorrowedFilesystem::open_slice`]
+/// or [`BorrowedBorrowedFilesystem::mount_slice`].
+pub struct Filesystem(BorrowedFilesystem<'static>);
+
+impl std::ops::Deref for Filesystem {
+    type Target = BorrowedFilesystem<'static>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Filesystem {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl From<Filesystem> for BorrowedFilesystem<'static> {
+    fn from(fs: Filesystem) -> Self {
+        fs.0
+    }
+}
+
+impl Filesystem {
+    /// See [`BorrowedFilesystem::mount`].
+    pub fn mount(dev: Arc<dyn BlockDevice>) -> Result<Self> {
+        BorrowedFilesystem::mount(dev).map(Filesystem)
+    }
+
+    /// See [`BorrowedFilesystem::mount_recovering`].
+    pub fn mount_recovering(dev: Arc<dyn BlockDevice>) -> Result<Self> {
+        BorrowedFilesystem::mount_recovering(dev).map(Filesystem)
+    }
+
+    /// See [`BorrowedFilesystem::mount_with_cache`].
+    pub fn mount_with_cache(dev: Arc<dyn BlockDevice>, blocks: usize) -> Result<Self> {
+        BorrowedFilesystem::mount_with_cache(dev, blocks).map(Filesystem)
+    }
+
+    /// See [`BorrowedFilesystem::mount_lazy`].
+    pub fn mount_lazy(dev: Arc<dyn BlockDevice>) -> Result<Self> {
+        BorrowedFilesystem::mount_lazy(dev).map(Filesystem)
+    }
+
+    /// See [`BorrowedFilesystem::mount_with_runtime`].
+    pub fn mount_with_runtime(
+        dev: Arc<dyn BlockDevice>,
+        runtime: Arc<dyn crate::runtime::Runtime>,
+    ) -> Result<Self> {
+        BorrowedFilesystem::mount_with_runtime(dev, runtime).map(Filesystem)
+    }
+
+    /// Finish a checked mount, propagating flush errors (see
+    /// [`BorrowedFilesystem::finish`]).
+    pub fn finish(self) -> Result<()> {
+        self.0.finish()
+    }
+}
+
 /// Encapsulates the common setup for creating a new inode in a directory:
 /// resolved parent, pre-allocated inode number, and a `BlockBuffer` with the
 /// inode-bitmap + BGD + SB counter updates already staged. Produced by
-/// `Filesystem::plan_new_inode_in_dir`.
+/// `BorrowedFilesystem::plan_new_inode_in_dir`.
 struct NewInodePlan {
     /// Newly allocated inode number (1-based).
     new_ino: u32,
@@ -710,7 +859,7 @@ struct NewInodePlan {
 
 /// Where a write's blocks are: the file's extent tree as the open
 /// transaction has it, and what the last call to
-/// `Filesystem::buffer_map_pwrite` allocated.
+/// `BorrowedFilesystem::buffer_map_pwrite` allocated.
 struct PwriteMap {
     /// The 60-byte root in the inode.
     root: Vec<u8>,
@@ -739,7 +888,7 @@ impl PwriteMap {
 }
 
 /// Which BGD "uninit" flag a bitmap-marking call is about — see
-/// `Filesystem::clear_bgd_uninit_flag_if_set`.
+/// `BorrowedFilesystem::clear_bgd_uninit_flag_if_set`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BgdUninitFlag {
     Inode,
@@ -754,7 +903,7 @@ pub(crate) enum BgdUninitFlag {
 /// one extent.
 const PWRITE_CHUNK_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
-/// The longest volume label [`Filesystem::set_volume_label`] takes: the
+/// The longest volume label [`BorrowedFilesystem::set_volume_label`] takes: the
 /// 16 bytes of `s_volume_name`.
 pub const VOLUME_LABEL_MAX: usize = 16;
 
@@ -767,7 +916,7 @@ pub const MAX_SYMLINKS: u32 = 40;
 /// measured tree (#68).
 pub const DEFAULT_CACHE_BLOCKS: usize = 256;
 
-impl Filesystem {
+impl<'a> BorrowedFilesystem<'a> {
     pub(crate) fn lock_write(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
         #[cfg(test)]
         match self.writer.try_lock() {
@@ -990,7 +1139,7 @@ impl Filesystem {
 
     /// Like `mount`, but skips the mount-time journal replay even when the
     /// device is writable. The caller is responsible for invoking
-    /// [`Filesystem::replay_journal_if_dirty`] once the underlying write
+    /// [`BorrowedFilesystem::replay_journal_if_dirty`] once the underlying write
     /// path is actually ready to service writes (e.g. in the FSKit case the
     /// kernel-level write FD on `FSBlockDeviceResource` only becomes
     /// writable AFTER `loadResource` returns successfully — replaying mid-
@@ -1025,15 +1174,7 @@ impl Filesystem {
         cache_blocks: usize,
         runtime: Arc<dyn crate::runtime::Runtime>,
     ) -> Result<Self> {
-        let sb = Superblock::read(dev.as_ref())?;
-        features::check_mountable(sb.feature_incompat, sb.feature_ro_compat)?;
-        let flavor = features::FsFlavor::detect(sb.feature_compat, sb.feature_incompat);
-        let csum = Checksummer::from_superblock(&sb);
-        if csum.enabled && !csum.verify_superblock(&sb.raw) {
-            return Err(Error::BadChecksum { what: "superblock" });
-        }
-        let groups = bgd::read_all(dev.as_ref(), &sb, &csum)?;
-        sb.check_fits_device(dev.size_bytes())?;
+        let (sb, groups) = Self::prepare_mount(dev.as_ref())?;
         // Wrap the raw device in a write-through buffer cache. All
         // reads and writes for the rest of this mount session route
         // through the cache. A read-only mount that replays a dirty
@@ -1047,6 +1188,103 @@ impl Filesystem {
             cache_blocks,
         ));
         let dev: Arc<dyn BlockDevice> = cache.clone();
+        Self::finish_mount(
+            CacheRef::Owned(cache),
+            dev,
+            sb,
+            groups,
+            defer_replay,
+            runtime,
+        )
+    }
+
+    /// Open a filesystem over a borrowed `&[u8]`, reading it where it is.
+    ///
+    /// Nothing is copied: the filesystem borrows `bytes` for as long as it
+    /// lives, which the lifetime says. Reads behave as [`Filesystem::mount`]
+    /// over a read-only device, including replaying a dirty journal into
+    /// the in-memory cache.
+    ///
+    /// The filesystem cannot outlive the bytes it reads:
+    ///
+    /// ```compile_fail
+    /// let fs = {
+    ///     let bytes = vec![0u8; 4096];
+    ///     fs_ext4::BorrowedBorrowedFilesystem::open_slice(&bytes)
+    /// };
+    /// ```
+    pub fn open_slice(bytes: &'a [u8]) -> Result<Self> {
+        Self::mount_borrowed_inner(
+            Arc::new(SliceDevice::new(bytes)),
+            false,
+            DEFAULT_CACHE_BLOCKS,
+            Arc::new(crate::runtime::SystemRuntime),
+        )
+    }
+
+    /// [`BorrowedBorrowedFilesystem::open_slice`] under the mount spelling.
+    pub fn mount_slice(bytes: &'a [u8]) -> Result<Self> {
+        Self::open_slice(bytes)
+    }
+
+    /// Mount a filesystem on a borrowed device, without copying it.
+    ///
+    /// For a device that is not `'static`; [`Self::open_slice`] is this
+    /// over a `&[u8]`.
+    pub fn mount_borrowed(dev: Arc<dyn BlockDevice + 'a>) -> Result<Self> {
+        Self::mount_borrowed_inner(
+            dev,
+            false,
+            DEFAULT_CACHE_BLOCKS,
+            Arc::new(crate::runtime::SystemRuntime),
+        )
+    }
+
+    fn mount_borrowed_inner(
+        dev: Arc<dyn BlockDevice + 'a>,
+        defer_replay: bool,
+        cache_blocks: usize,
+        runtime: Arc<dyn crate::runtime::Runtime>,
+    ) -> Result<Self> {
+        let (sb, groups) = Self::prepare_mount(dev.as_ref())?;
+        let cache = Arc::new(crate::block_cache::BorrowedCachedDevice::new(
+            dev,
+            sb.block_size(),
+            cache_blocks,
+        ));
+        let dev: Arc<dyn BlockDevice + 'a> = cache.clone();
+        Self::finish_mount(
+            CacheRef::Borrowed(cache),
+            dev,
+            sb,
+            groups,
+            defer_replay,
+            runtime,
+        )
+    }
+
+    fn prepare_mount(dev: &dyn BlockDevice) -> Result<(Superblock, Vec<BlockGroupDescriptor>)> {
+        let sb = Superblock::read(dev)?;
+        features::check_mountable(sb.feature_incompat, sb.feature_ro_compat)?;
+        let csum = Checksummer::from_superblock(&sb);
+        if csum.enabled && !csum.verify_superblock(&sb.raw) {
+            return Err(Error::BadChecksum { what: "superblock" });
+        }
+        let groups = bgd::read_all(dev, &sb, &csum)?;
+        sb.check_fits_device(dev.size_bytes())?;
+        Ok((sb, groups))
+    }
+
+    fn finish_mount(
+        cache: CacheRef<'a>,
+        dev: Arc<dyn BlockDevice + 'a>,
+        sb: Superblock,
+        groups: Vec<BlockGroupDescriptor>,
+        defer_replay: bool,
+        runtime: Arc<dyn crate::runtime::Runtime>,
+    ) -> Result<Self> {
+        let flavor = features::FsFlavor::detect(sb.feature_compat, sb.feature_incompat);
+        let csum = Checksummer::from_superblock(&sb);
         let mut fs = Self {
             runtime,
             managed_recovery: false,
@@ -1439,7 +1677,7 @@ impl Filesystem {
     /// and return its members in chain order.
     ///
     /// The chain has TWO kinds of member, and they are not distinguished
-    /// here — see [`Filesystem::recover_orphans`], which branches on
+    /// here — see [`BorrowedFilesystem::recover_orphans`], which branches on
     /// `i_links_count` to tell them apart. An inode with
     /// no links is an unlink-while-open: its blocks and its inode should
     /// be reclaimed. An inode that still has links is a `truncate()` a
@@ -10228,7 +10466,7 @@ mod tests {
     }
 
     /// `/f` holding `len` bytes of 0xAA; returns its inode number.
-    fn file_of_aa(fs: &Filesystem, len: usize) -> u32 {
+    fn file_of_aa(fs: &BorrowedFilesystem<'_>, len: usize) -> u32 {
         let ino = fs.apply_create("/f", 0o644).unwrap();
         fs.apply_replace_file_content("/f", &vec![0xAAu8; len])
             .unwrap();
@@ -10238,7 +10476,7 @@ mod tests {
     /// The file's bytes, and how many of them disagree with "0xAA outside
     /// `zeroed`, 0 inside it".
     fn bytes_wrong_after_zeroing(
-        fs: &Filesystem,
+        fs: &BorrowedFilesystem<'_>,
         ino: u32,
         zeroed: std::ops::Range<usize>,
     ) -> usize {
@@ -10331,7 +10569,7 @@ mod tests {
 
     /// `/f` with one block written at every other logical block from 0 to
     /// 10: six extents, so its tree is depth 1. Returns its inode number.
-    fn striped_file(fs: &Filesystem) -> u32 {
+    fn striped_file(fs: &BorrowedFilesystem<'_>) -> u32 {
         let ino = fs.apply_create("/f", 0o644).unwrap();
         for lb in [0u64, 2, 4, 6, 8, 10] {
             fs.apply_pwrite("/f", lb * BS as u64, &[1u8; BS as usize])
@@ -10344,7 +10582,7 @@ mod tests {
     }
 
     /// Fill the volume with `/fill`, leaving no more than a few blocks free.
-    fn fill_leaving_a_few_free(fs: &Filesystem) {
+    fn fill_leaving_a_few_free(fs: &BorrowedFilesystem<'_>) {
         let mut n = fs.sb.free_blocks_count.saturating_sub(4);
         loop {
             let r = fs.apply_create("/fill", 0o644).and_then(|_| {
@@ -10490,7 +10728,7 @@ mod tests {
         dev.write_at(bgt_block * bs, &raw).unwrap();
     }
 
-    fn block_uninit(fs: &Filesystem, gi: usize) -> bool {
+    fn block_uninit(fs: &BorrowedFilesystem<'_>, gi: usize) -> bool {
         fs.allocation_groups()[gi]
             .flags()
             .contains(crate::bgd::BgdFlags::BLOCK_UNINIT)
@@ -10498,7 +10736,7 @@ mod tests {
 
     /// Clear group `gi`'s BLOCK_UNINIT in a transaction of its own and
     /// commit it, which is what publishes the change to the mount.
-    fn clear_and_publish(fs: &Filesystem, gi: usize) {
+    fn clear_and_publish(fs: &BorrowedFilesystem<'_>, gi: usize) {
         let mut buf = BlockBuffer::new(fs.sb.block_size());
         assert!(fs
             .clear_bgd_uninit_flag_if_set(&mut buf, gi, BgdUninitFlag::Block)
@@ -10778,7 +11016,7 @@ mod tests {
         }
     }
 
-    fn resolve(fs: &Filesystem, path: &str) -> Result<u32> {
+    fn resolve(fs: &BorrowedFilesystem<'_>, path: &str) -> Result<u32> {
         let mut reader = |ino: u32| fs.read_inode_verified(ino).map(|(i, _)| i);
         crate::path::lookup(fs.dev.as_ref(), &fs.sb, &mut reader, path)
     }
@@ -10789,11 +11027,11 @@ mod tests {
     /// with a lowered `size` is the shape a crash during `truncate()`
     /// leaves: `i_size` already reduced, the extents still covering the
     /// old range, the inode still named by its directory entries.
-    fn plant_orphan(fs: &Filesystem, ino: u32, links: u16, new_size: Option<u64>) {
+    fn plant_orphan(fs: &BorrowedFilesystem<'_>, ino: u32, links: u16, new_size: Option<u64>) {
         let mut buf = BlockBuffer::new(fs.sb.block_size());
         let (inode, mut raw) = fs.read_inode_verified(ino).expect("read inode");
         if let Some(size) = new_size {
-            Filesystem::patch_inode_size_and_blocks(&mut raw, size, inode.blocks)
+            BorrowedFilesystem::patch_inode_size_and_blocks(&mut raw, size, inode.blocks)
                 .expect("patch size");
         }
         raw[0x1A..0x1C].copy_from_slice(&links.to_le_bytes());
@@ -10810,7 +11048,7 @@ mod tests {
 
     /// Give `ino` an external xattr block the way a security label that does
     /// not fit in the inode would, counted in `i_blocks`. Returns the block.
-    fn give_xattr_block(fs: &Filesystem, ino: u32) -> u64 {
+    fn give_xattr_block(fs: &BorrowedFilesystem<'_>, ino: u32) -> u64 {
         let mut buf = BlockBuffer::new(BS);
         let xb = fs.buffer_allocate_block(&mut buf, ino).unwrap();
         let mut blk = vec![0u8; BS as usize];
@@ -10819,8 +11057,9 @@ mod tests {
         fs.csum.patch_xattr_block(xb, &mut blk);
         buf.put(xb, blk);
         let (inode, mut raw) = fs.read_inode_verified(ino).unwrap();
-        Filesystem::write_file_acl(&mut raw, xb).unwrap();
-        Filesystem::patch_inode_size_and_blocks(&mut raw, inode.size, inode.blocks + 8).unwrap();
+        BorrowedFilesystem::write_file_acl(&mut raw, xb).unwrap();
+        BorrowedFilesystem::patch_inode_size_and_blocks(&mut raw, inode.size, inode.blocks + 8)
+            .unwrap();
         fs.finalize_inode_raw(ino, inode.generation, &mut raw)
             .unwrap();
         fs.buffer_write_inode(&mut buf, ino, &raw).unwrap();
@@ -10829,7 +11068,7 @@ mod tests {
     }
 
     /// Whether `block` is marked in use in its group's bitmap.
-    fn block_bit_set(fs: &Filesystem, block: u64) -> bool {
+    fn block_bit_set(fs: &BorrowedFilesystem<'_>, block: u64) -> bool {
         let rel = block - fs.sb.first_data_block as u64;
         let gi = (rel / fs.sb.blocks_per_group as u64) as usize;
         let bit = (rel % fs.sb.blocks_per_group as u64) as usize;
@@ -11082,7 +11321,7 @@ mod tests {
     /// fsck finds nothing after the retry of a cut recovery: every group's
     /// free counts equal its bitmaps, and the superblock's equal their sum
     /// (#696), as well as every structural check.
-    fn assert_audit_clean(fs: &Filesystem, cut: usize) {
+    fn assert_audit_clean(fs: &BorrowedFilesystem<'_>, cut: usize) {
         let report = crate::fsck::audit(fs, u32::MAX, u32::MAX).expect("audit");
         assert!(
             report.anomalies.is_empty(),
@@ -11244,7 +11483,7 @@ mod tests {
         let dev = ImageDev::new("fs", V);
         crate::mkfs::format_filesystem(dev.as_ref(), Some("orphan"), None, V, SMALL as u32)
             .expect("format");
-        let group1_free_bits = |fs: &Filesystem| {
+        let group1_free_bits = |fs: &BorrowedFilesystem<'_>| {
             let bpg = u64::from(fs.sb.blocks_per_group);
             let first = u64::from(fs.sb.first_data_block) + bpg;
             let bits = bpg.min(fs.sb.blocks_count - first) as u32;
@@ -11469,7 +11708,7 @@ mod tests {
 
     /// Every group whose `bg_used_dirs_count` differs from the directories
     /// its inode bitmap holds, as e2fsck's pass 5 counts them.
-    fn used_dirs_mismatches(fs: &Filesystem) -> Vec<String> {
+    fn used_dirs_mismatches(fs: &BorrowedFilesystem<'_>) -> Vec<String> {
         let ipg = fs.sb.inodes_per_group;
         let mut wrong = Vec::new();
         for (gi, group) in fs.groups.iter().enumerate() {
@@ -11614,7 +11853,7 @@ mod tests {
         assert!(report.anomalies.is_empty(), "{:?}", report.anomalies);
 
         let mut buf = BlockBuffer::new(BS);
-        Filesystem::patch_inode_size_and_blocks(&mut raw, inode.size, inode.blocks + 8)
+        BorrowedFilesystem::patch_inode_size_and_blocks(&mut raw, inode.size, inode.blocks + 8)
             .expect("patch");
         fs.finalize_inode_raw(ino, inode.generation, &mut raw)
             .expect("finalize");
@@ -11658,8 +11897,12 @@ mod tests {
             let at = 128 + usize::from(u16::from_le_bytes([raw[128], raw[129]])) + 4;
             raw[at + 8..at + 12].copy_from_slice(&VALUE.to_le_bytes());
             let charge = u64::from(VALUE.div_ceil(BS)) * u64::from(BS / 512);
-            Filesystem::patch_inode_size_and_blocks(&mut raw, inode.size, inode.blocks + charge)
-                .expect("patch");
+            BorrowedFilesystem::patch_inode_size_and_blocks(
+                &mut raw,
+                inode.size,
+                inode.blocks + charge,
+            )
+            .expect("patch");
             let mut buf = BlockBuffer::new(BS);
             fs.finalize_inode_raw(owner, inode.generation, &mut raw)
                 .expect("finalize");
@@ -11684,8 +11927,12 @@ mod tests {
         let report = crate::fsck::audit(&fs, u32::MAX, u32::MAX).expect("audit");
         assert!(report.anomalies.is_empty(), "{:?}", report.anomalies);
 
-        Filesystem::patch_inode_size_and_blocks(&mut raw, inode.size, 3 * u64::from(BS / 512))
-            .expect("patch");
+        BorrowedFilesystem::patch_inode_size_and_blocks(
+            &mut raw,
+            inode.size,
+            3 * u64::from(BS / 512),
+        )
+        .expect("patch");
         let mut buf = BlockBuffer::new(BS);
         fs.finalize_inode_raw(owner, inode.generation, &mut raw)
             .expect("finalize");
@@ -11764,7 +12011,7 @@ mod tests {
             }
         }
 
-        let blocks_count = |fs: &Filesystem| -> Vec<crate::fsck::Anomaly> {
+        let blocks_count = |fs: &BorrowedFilesystem<'_>| -> Vec<crate::fsck::Anomaly> {
             crate::fsck::audit(fs, u32::MAX, u32::MAX)
                 .expect("audit")
                 .anomalies
@@ -11773,7 +12020,7 @@ mod tests {
                 .collect()
         };
         assert_eq!(blocks_count(&fs), vec![], "five blocks is the floor, met");
-        Filesystem::patch_inode_size_and_blocks(&mut raw, inode.size, u64::from(BS / 512))
+        BorrowedFilesystem::patch_inode_size_and_blocks(&mut raw, inode.size, u64::from(BS / 512))
             .expect("patch");
         let mut buf = BlockBuffer::new(BS);
         fs.finalize_inode_raw(owner, inode.generation, &mut raw)
@@ -12110,7 +12357,7 @@ mod tests {
         assert!(inode.blocks > 0, "the orphan's body was zeroed");
     }
 
-    fn resolve_ino(fs: &Filesystem, path: &str) -> u32 {
+    fn resolve_ino(fs: &BorrowedFilesystem<'_>, path: &str) -> u32 {
         let mut reader = |ino: u32| fs.read_inode_verified(ino).map(|(inode, _)| inode);
         crate::path::lookup(fs.dev.as_ref(), &fs.sb, &mut reader, path).expect("resolve")
     }
@@ -12159,7 +12406,7 @@ mod tests {
     /// turning it into an inline directory leaves it: an inline-data inode
     /// holds no block, and Linux stores `i_blocks` 0 for one
     /// (`ext4-inline.img`).
-    fn release_blocks_for_inline(fs: &Filesystem, dir: u32, raw: &mut [u8]) {
+    fn release_blocks_for_inline(fs: &BorrowedFilesystem<'_>, dir: u32, raw: &mut [u8]) {
         let (inode, _) = fs.read_inode_verified(dir).unwrap();
         let mut buf = BlockBuffer::new(fs.sb.block_size());
         let mut freed = 0;
@@ -12171,14 +12418,19 @@ mod tests {
         fs.buffer_patch_sb_counters(&mut buf, freed as i64, 0)
             .unwrap();
         fs.commit_block_buffer(buf).unwrap();
-        Filesystem::patch_inode_size_and_blocks(raw, inode.size, 0).unwrap();
+        BorrowedFilesystem::patch_inode_size_and_blocks(raw, inode.size, 0).unwrap();
     }
 
     /// Turn the directory `dir` (child of `parent`) into an inline-data
     /// directory the way the kernel lays one out: `i_block` holds the
     /// parent's inode number, then entries; `i_size` is 60. `entry`, if
     /// given, is `(inode, name, file_type)` placed as its one entry.
-    fn make_inline_dir(fs: &Filesystem, dir: u32, parent: u32, entry: Option<(u32, &[u8], u8)>) {
+    fn make_inline_dir(
+        fs: &BorrowedFilesystem<'_>,
+        dir: u32,
+        parent: u32,
+        entry: Option<(u32, &[u8], u8)>,
+    ) {
         let (inode, mut raw) = fs.read_inode_verified(dir).unwrap();
         release_blocks_for_inline(fs, dir, &mut raw);
         let mut flags = u32::from_le_bytes(raw[0x20..0x24].try_into().unwrap());
@@ -12235,7 +12487,7 @@ mod tests {
 
     /// The names in directory `path`, `.` and `..` excluded, sorted, and
     /// whether it is inline.
-    fn names_in(fs: &Filesystem, path: &str) -> (Vec<String>, bool) {
+    fn names_in(fs: &BorrowedFilesystem<'_>, path: &str) -> (Vec<String>, bool) {
         let ino = resolve(fs, path).unwrap();
         let mut names: Vec<String> = fs
             .read_dir_ino(ino)
@@ -12248,7 +12500,7 @@ mod tests {
         (names, fs.stat_ino(ino).unwrap().has_inline_data())
     }
 
-    fn links(fs: &Filesystem, path: &str) -> u16 {
+    fn links(fs: &BorrowedFilesystem<'_>, path: &str) -> u16 {
         fs.stat_ino(resolve(fs, path).unwrap()).unwrap().links_count
     }
 
@@ -12279,9 +12531,9 @@ mod tests {
     /// audit is clean after each.
     #[test]
     fn every_mutation_of_an_inline_directory_succeeds() {
-        type Op = fn(&Filesystem) -> Result<()>;
-        type Check = fn(&Filesystem);
-        fn ino(fs: &Filesystem, path: &str) -> u32 {
+        type Op = fn(&BorrowedFilesystem<'_>) -> Result<()>;
+        type Check = fn(&BorrowedFilesystem<'_>);
+        fn ino(fs: &BorrowedFilesystem<'_>, path: &str) -> u32 {
             resolve(fs, path).unwrap()
         }
         let ops: [(&str, Op, Check); 16] = [
@@ -13052,7 +13304,13 @@ mod tests {
     /// `decoy` — which is the shape that makes the defect quiet. The
     /// decoy is a real, in-range value, so a parser that ignores
     /// `e_value_inum` returns plausible bytes rather than failing.
-    fn plant_ea_inode_xattr(fs: &Filesystem, ino: u32, name: &str, value_inum: u32, decoy: &[u8]) {
+    fn plant_ea_inode_xattr(
+        fs: &BorrowedFilesystem<'_>,
+        ino: u32,
+        name: &str,
+        value_inum: u32,
+        decoy: &[u8],
+    ) {
         let (inode, mut raw) = fs.read_inode_verified(ino).expect("read inode");
         let inode_size = fs.sb.inode_size as usize;
         let extra_isize = u16::from_le_bytes(raw[128..130].try_into().unwrap()) as usize;
@@ -13076,7 +13334,7 @@ mod tests {
 
     /// Turn an ordinary file into an EA inode: set the flag its own
     /// reader checks for, and leave its body as the attribute's value.
-    fn mark_as_ea_inode(fs: &Filesystem, ino: u32) {
+    fn mark_as_ea_inode(fs: &BorrowedFilesystem<'_>, ino: u32) {
         let (inode, mut raw) = fs.read_inode_verified(ino).expect("read inode");
         let flags = u32::from_le_bytes(raw[0x20..0x24].try_into().unwrap());
         let flags = flags | crate::inode::InodeFlags::EA_INODE.bits();
@@ -13515,8 +13773,8 @@ mod tests {
         let block: u64 = 0x0003_1234_5678; // bits above 32 set
         let mut raw = synthetic_inode();
 
-        Filesystem::write_file_acl(&mut raw, block).expect("write_file_acl");
-        Filesystem::patch_inode_size_and_blocks(&mut raw, 4096, 0x0000_0002_0000_0008)
+        BorrowedFilesystem::write_file_acl(&mut raw, block).expect("write_file_acl");
+        BorrowedFilesystem::patch_inode_size_and_blocks(&mut raw, 4096, 0x0000_0002_0000_0008)
             .expect("patch_inode_size_and_blocks");
 
         let inode = Inode::parse(&raw).expect("parse");
@@ -13538,7 +13796,7 @@ mod tests {
     #[test]
     fn the_splice_leaves_i_blocks_hi_to_the_function_that_owns_it() {
         let mut raw = synthetic_inode();
-        Filesystem::patch_inode_size_and_blocks(&mut raw, 4096, 0x0000_0002_0000_0008)
+        BorrowedFilesystem::patch_inode_size_and_blocks(&mut raw, 4096, 0x0000_0002_0000_0008)
             .expect("patch");
         let blocks_hi_before = read_le16(&raw, 0x74);
         assert_eq!(
@@ -13546,7 +13804,7 @@ mod tests {
             "the fixture must set a nonzero blocks_hi"
         );
 
-        Filesystem::write_file_acl(&mut raw, 0x0003_1234_5678).expect("write_file_acl");
+        BorrowedFilesystem::write_file_acl(&mut raw, 0x0003_1234_5678).expect("write_file_acl");
         assert_eq!(
             read_le16(&raw, 0x74),
             blocks_hi_before,
@@ -13580,8 +13838,8 @@ mod tests {
             "the fixture must present an inode whose file_acl needs both halves"
         );
 
-        Filesystem::write_file_acl(&mut raw, 0).expect("clear");
-        Filesystem::patch_inode_size_and_blocks(&mut raw, 4096, 0x0000_0002_0000_0008)
+        BorrowedFilesystem::write_file_acl(&mut raw, 0).expect("clear");
+        BorrowedFilesystem::patch_inode_size_and_blocks(&mut raw, 4096, 0x0000_0002_0000_0008)
             .expect("patch");
         assert_eq!(
             Inode::parse(&raw).expect("parse").file_acl,
@@ -13597,8 +13855,8 @@ mod tests {
     #[test]
     fn a_small_file_acl_block_round_trips_as_it_always_did() {
         let mut raw = synthetic_inode();
-        Filesystem::write_file_acl(&mut raw, 0x1234_5678).expect("write_file_acl");
-        Filesystem::patch_inode_size_and_blocks(&mut raw, 4096, 8).expect("patch");
+        BorrowedFilesystem::write_file_acl(&mut raw, 0x1234_5678).expect("write_file_acl");
+        BorrowedFilesystem::patch_inode_size_and_blocks(&mut raw, 4096, 8).expect("patch");
         assert_eq!(Inode::parse(&raw).expect("parse").file_acl, 0x1234_5678);
     }
 
@@ -13610,7 +13868,7 @@ mod tests {
     fn an_inode_too_short_for_the_high_half_refuses_a_block_that_needs_one() {
         let mut short = vec![0u8; 0x76];
         assert!(
-            Filesystem::write_file_acl(&mut short, 0x0003_1234_5678).is_err(),
+            BorrowedFilesystem::write_file_acl(&mut short, 0x0003_1234_5678).is_err(),
             "a 0x76-byte inode has no room for 0x76..0x78 and must not truncate"
         );
         assert_eq!(
@@ -13622,12 +13880,12 @@ mod tests {
         // ...but a block number that fits in 32 bits is fine there, which
         // is what makes the refusal a bound rather than a blanket no.
         let mut short = vec![0u8; 0x76];
-        Filesystem::write_file_acl(&mut short, 0x1234_5678).expect("the low half fits");
+        BorrowedFilesystem::write_file_acl(&mut short, 0x1234_5678).expect("the low half fits");
         assert_eq!(read_le32(&short, 0x68), 0x1234_5678);
 
         let mut tiny = vec![0u8; 0x6B];
         assert!(
-            Filesystem::write_file_acl(&mut tiny, 0).is_err(),
+            BorrowedFilesystem::write_file_acl(&mut tiny, 0).is_err(),
             "a buffer too short for even the low half must be refused"
         );
     }
@@ -13741,7 +13999,7 @@ mod tests {
     /// Make the regular file `ino` an inline-data file whose 4 content
     /// bytes, held in `i_block`, are `content` — the way the kernel keeps a
     /// file that fits in the inode.
-    fn make_inline_file(fs: &Filesystem, ino: u32, content: u32) {
+    fn make_inline_file(fs: &BorrowedFilesystem<'_>, ino: u32, content: u32) {
         let (inode, mut raw) = fs.read_inode_verified(ino).unwrap();
         let mut flags = u32::from_le_bytes(raw[0x20..0x24].try_into().unwrap());
         flags &= !crate::inode::InodeFlags::EXTENTS.bits();
@@ -13756,7 +14014,7 @@ mod tests {
     }
 
     /// Whether `block` is marked in use in its group's bitmap.
-    fn block_in_use(fs: &Filesystem, block: u64) -> bool {
+    fn block_in_use(fs: &BorrowedFilesystem<'_>, block: u64) -> bool {
         let rel = block - fs.sb.first_data_block as u64;
         let gi = (rel / fs.sb.blocks_per_group as u64) as usize;
         let bit = (rel % fs.sb.blocks_per_group as u64) as usize;
@@ -13795,7 +14053,7 @@ mod tests {
     }
 
     /// The inline file's bytes and whether it is still inline.
-    fn file_bytes(fs: &Filesystem, ino: u32) -> (Vec<u8>, bool) {
+    fn file_bytes(fs: &BorrowedFilesystem<'_>, ino: u32) -> (Vec<u8>, bool) {
         let (inode, raw) = fs.read_inode_verified(ino).unwrap();
         let mut out = vec![0u8; inode.size as usize];
         let n = crate::file_io::read_with_raw(fs, &inode, &raw, 0, inode.size, &mut out).unwrap();
@@ -13820,7 +14078,7 @@ mod tests {
         drop(fs);
 
         let mut model = b"abc\n".to_vec();
-        type Step = fn(&Filesystem, u32) -> Result<()>;
+        type Step = fn(&BorrowedFilesystem<'_>, u32) -> Result<()>;
         type Model = fn(&mut Vec<u8>);
         let steps: [(&str, Step, Model, bool); 6] = [
             (
@@ -14023,7 +14281,7 @@ mod tests {
                 .unwrap()
             };
             let boundary = 2 * 4096u64; // group 2 starts here
-            let bit_set = |fs: &Filesystem, gi: usize, bit: u64| {
+            let bit_set = |fs: &BorrowedFilesystem<'_>, gi: usize, bit: u64| {
                 let bm = fs.read_block(fs.groups[gi].block_bitmap).unwrap();
                 bm[(bit / 8) as usize] & (1 << (bit % 8)) != 0
             };
@@ -14281,7 +14539,7 @@ mod tests {
 
     /// The value length of every copy of `name` on `ino`, in the order the
     /// reader finds them: in-inode first, then the external block.
-    fn xattr_copies(fs: &Filesystem, ino: u32, name: &str) -> Vec<usize> {
+    fn xattr_copies(fs: &BorrowedFilesystem<'_>, ino: u32, name: &str) -> Vec<usize> {
         let (inode, raw) = fs.read_inode_verified(ino).expect("read inode");
         crate::xattr::read_all_resolved(fs, &inode, &raw)
             .expect("read xattrs")
@@ -14352,16 +14610,16 @@ mod tests {
 
     /// Point `f`'s `i_file_acl` at `block_nr`, re-checksummed, as a stale
     /// or bit-rotted pointer would leave it.
-    fn point_file_acl_at(fs: &Filesystem, ino: u32, block_nr: u64) {
+    fn point_file_acl_at(fs: &BorrowedFilesystem<'_>, ino: u32, block_nr: u64) {
         let (inode, mut raw) = fs.read_inode_verified(ino).expect("read inode");
-        Filesystem::write_file_acl(&mut raw, block_nr).expect("write_file_acl");
+        BorrowedFilesystem::write_file_acl(&mut raw, block_nr).expect("write_file_acl");
         fs.finalize_inode_raw(ino, inode.generation, &mut raw)
             .expect("finalize");
         fs.write_inode_raw(ino, &raw).expect("write inode");
     }
 
     /// `/g`, one block of 0x5A, and the number of that block.
-    fn a_data_block(fs: &Filesystem) -> u64 {
+    fn a_data_block(fs: &BorrowedFilesystem<'_>) -> u64 {
         let g = fs.apply_create("/g", 0o644).expect("create g");
         fs.apply_replace_file_content("/g", &[0x5Au8; 4096])
             .expect("write g");
@@ -14484,7 +14742,7 @@ mod tests {
     // --- an inode with i_extra_isize = 0 (#380) ------------------------
 
     /// Rewrite `ino`'s raw image through `f`, re-checksummed.
-    fn patch_inode(fs: &Filesystem, ino: u32, f: impl FnOnce(&mut Vec<u8>)) {
+    fn patch_inode(fs: &BorrowedFilesystem<'_>, ino: u32, f: impl FnOnce(&mut Vec<u8>)) {
         let (inode, mut raw) = fs.read_inode_verified(ino).expect("read inode");
         f(&mut raw);
         fs.finalize_inode_raw(ino, inode.generation, &mut raw)
@@ -14577,7 +14835,7 @@ mod tests {
     }
 
     /// Overwrite an inode's raw record in place, re-stamping its checksum.
-    fn audit70_patch_inode(fs: &Filesystem, ino: u32, f: impl FnOnce(&mut Vec<u8>)) {
+    fn audit70_patch_inode(fs: &BorrowedFilesystem<'_>, ino: u32, f: impl FnOnce(&mut Vec<u8>)) {
         let (inode, mut raw) = fs.read_inode_verified(ino).unwrap();
         f(&mut raw);
         fs.finalize_inode_raw(ino, inode.generation, &mut raw)
@@ -14585,13 +14843,13 @@ mod tests {
         fs.write_inode_raw(ino, &raw).unwrap();
     }
 
-    fn audit70_set_links(fs: &Filesystem, ino: u32, count: u16) {
+    fn audit70_set_links(fs: &BorrowedFilesystem<'_>, ino: u32, count: u16) {
         audit70_patch_inode(fs, ino, |raw| {
             raw[0x1A..0x1C].copy_from_slice(&count.to_le_bytes())
         });
     }
 
-    fn audit70_links(fs: &Filesystem, ino: u32) -> u16 {
+    fn audit70_links(fs: &BorrowedFilesystem<'_>, ino: u32) -> u16 {
         fs.read_inode_verified(ino).unwrap().0.links_count
     }
 
@@ -14778,7 +15036,7 @@ mod tests {
     }
 
     /// The type byte of the root-directory entry `name`.
-    fn root_entry_type(fs: &Filesystem, name: &[u8]) -> crate::dir::DirEntryType {
+    fn root_entry_type(fs: &BorrowedFilesystem<'_>, name: &[u8]) -> crate::dir::DirEntryType {
         let (root, _) = fs.read_inode_verified(2).unwrap();
         let phys = fs.map_inode_logical(&root, 0).unwrap().unwrap();
         let blk = fs.read_block(phys).unwrap();
@@ -14848,7 +15106,7 @@ mod tests {
         /// `i_block` = `parent` + `in_block` (56 bytes), and `continuation`
         /// as the `system.data` xattr value; `i_size` = 60 + its length.
         fn make_inline_dir(
-            fs: &Filesystem,
+            fs: &BorrowedFilesystem<'_>,
             dir: u32,
             parent: u32,
             in_block: &[u8],
@@ -15000,11 +15258,11 @@ mod tests {
     }
 }
 
-/// [`Filesystem::dir_block_role`] against indexed directories the kernel
+/// [`BorrowedFilesystem::dir_block_role`] against indexed directories the kernel
 /// and debugfs built.
 #[cfg(test)]
 mod dir_block_role_tests {
-    use super::{DirBlockRole, Filesystem};
+    use super::{BorrowedFilesystem, DirBlockRole};
     use crate::inode::{Inode, InodeFlags};
 
     fn dir(indexed: bool) -> Inode {
@@ -15028,7 +15286,7 @@ mod dir_block_role_tests {
         let node = block_starting_with(0, 1024);
         let leaf = block_starting_with(12, 16);
         let empty_leaf_start = block_starting_with(0, 16);
-        let role = Filesystem::dir_block_role;
+        let role = BorrowedFilesystem::dir_block_role;
         assert_eq!(role(&dir(true), 0, &leaf), DirBlockRole::IndexRoot);
         assert_eq!(role(&dir(true), 3, &node), DirBlockRole::IndexNode);
         assert_eq!(role(&dir(true), 3, &leaf), DirBlockRole::Entries);
@@ -15043,7 +15301,7 @@ mod dir_block_role_tests {
 
     /// Tests that ask the kernel and debugfs in the harness VM.
     mod needs_host {
-        use super::super::{DirBlockRole, Filesystem};
+        use super::super::{BorrowedFilesystem, DirBlockRole, Filesystem};
         use crate::block_io::FileDevice;
         use std::collections::BTreeSet;
         use std::sync::Arc;
@@ -15117,7 +15375,7 @@ mod dir_block_role_tests {
                     DirBlockRole::Entries
                 };
                 assert_eq!(
-                    Filesystem::dir_block_role(&inode, logical, block),
+                    BorrowedFilesystem::dir_block_role(&inode, logical, block),
                     want,
                     "[{built_by}] logical block {logical}"
                 );

@@ -1721,7 +1721,7 @@ fn write_atomic(target: &OsString, offset: u64, path: &[u8]) -> Result<Outcome, 
                         "--atomic: {path_name} is immutable or append-only; nothing was written"
                     )));
                 }
-                if !Filesystem::atomic_write_preserves_flags(&inode) {
+                if !fs_ext4::BorrowedFilesystem::atomic_write_preserves_flags(&inode) {
                     return Err(CliError::not_implemented(format!(
                         "--atomic: {path_name} has inode flags that cannot be preserved on replacement; nothing was written"
                     )));

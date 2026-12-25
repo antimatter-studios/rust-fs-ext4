@@ -17,7 +17,7 @@
 
 use crate::error::{Error, Result};
 use crate::file_io;
-use crate::fs::Filesystem;
+use crate::fs::BorrowedFilesystem;
 use crate::inode::{Inode, InodeFlags};
 
 /// Follow an `e_value_inum` pointer and return the raw value bytes.
@@ -40,7 +40,11 @@ use crate::inode::{Inode, InodeFlags};
 /// work: an entry declaring 64 bytes against an inode declaring 2 GiB
 /// would otherwise allocate and read the two gigabytes before anyone
 /// could notice they were not asked for.
-pub fn read_value_inode(fs: &Filesystem, value_inum: u32, declared: u32) -> Result<Vec<u8>> {
+pub fn read_value_inode(
+    fs: &BorrowedFilesystem<'_>,
+    value_inum: u32,
+    declared: u32,
+) -> Result<Vec<u8>> {
     if value_inum == 0 {
         return Err(Error::InvalidInode(value_inum));
     }
@@ -70,6 +74,7 @@ pub fn read_value_inode(fs: &Filesystem, value_inum: u32, declared: u32) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::Filesystem;
     use crate::inode::InodeFlags;
 
     /// Quick property check: EA_INODE flag bit is 0x200000 per spec.
@@ -88,7 +93,6 @@ mod tests {
     mod value_size {
         use super::*;
         use crate::error::Error;
-        use crate::fs::Filesystem;
         use crate::test_image::ImageDev;
 
         const BS: u32 = 1024;

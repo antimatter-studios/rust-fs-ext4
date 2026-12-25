@@ -18,7 +18,11 @@ struct AtomicDestination<'a> {
 impl AtomicDestination<'_> {
     // Use the same buffered namespace edits for the estimate and the commit,
     // so inode-table, bitmap and descriptor blocks are counted once each.
-    fn buffer_publication(&self, fs: &Filesystem, stage_ino: u32) -> Result<BlockBuffer> {
+    fn buffer_publication(
+        &self,
+        fs: &BorrowedFilesystem<'_>,
+        stage_ino: u32,
+    ) -> Result<BlockBuffer> {
         let mut buf = BlockBuffer::new(fs.sb.block_size());
         fs.buffer_install_rename_destination(
             &mut buf,
@@ -45,7 +49,7 @@ impl AtomicDestination<'_> {
         Ok(buf)
     }
 
-    fn check_replacement_size(&self, fs: &Filesystem) -> Result<()> {
+    fn check_replacement_size(&self, fs: &BorrowedFilesystem<'_>) -> Result<()> {
         if self.old.is_some() {
             let (stage_ino, _) = fs.buffer_new_file_inode(self.dir.ino)?;
             let plan = self.buffer_publication(fs, stage_ino)?;
@@ -55,7 +59,7 @@ impl AtomicDestination<'_> {
     }
 }
 
-impl Filesystem {
+impl BorrowedFilesystem<'_> {
     /// Stage a new regular inode on the orphan chain, then publish it with
     /// the namespace and reclamation steps of rename in one journal commit.
     /// No intermediate name can survive a crash. A recovering mount reaps

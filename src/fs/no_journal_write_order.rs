@@ -148,13 +148,13 @@ fn verify_errors(image: &Arc<ImageDev>, files: &[u32]) -> Vec<String> {
     errors
 }
 
-fn extent_nodes(fs: &Filesystem, ino: u32) -> Result<Vec<u64>> {
+fn extent_nodes(fs: &BorrowedFilesystem<'_>, ino: u32) -> Result<Vec<u64>> {
     let (inode, _) = fs.read_inode_verified(ino)?;
     crate::extent::collect_all_with_nodes(&inode.block, fs.dev.as_ref(), fs.sb.block_size())
         .map(|(_, nodes)| nodes)
 }
 
-fn node_is_allocated(fs: &Filesystem, block: u64) -> Result<bool> {
+fn node_is_allocated(fs: &BorrowedFilesystem<'_>, block: u64) -> Result<bool> {
     let (group, bit, _) = fs.group_chunks(block, 1)?[0];
     let bitmap = fs.committed_block_bitmap(group)?;
     Ok(bitmap[(bit / 8) as usize] & (1 << (bit % 8)) != 0)
@@ -169,7 +169,7 @@ fn volume() -> (Arc<RecordingDev>, Filesystem) {
 }
 
 /// The extent root's (depth, entries) for `ino`.
-fn shape(fs: &Filesystem, ino: u32) -> (u16, u16) {
+fn shape(fs: &BorrowedFilesystem<'_>, ino: u32) -> (u16, u16) {
     let (inode, _) = fs.read_inode_verified(ino).unwrap();
     let root = crate::extent::ExtentHeader::parse(&inode.block).unwrap();
     (root.depth, root.entries)
@@ -184,7 +184,7 @@ fn every_cut(
     dev: &Arc<RecordingDev>,
     fs: Filesystem,
     files: &[u32],
-    change: impl FnOnce(&Filesystem),
+    change: impl FnOnce(&BorrowedFilesystem<'_>),
 ) -> (Vec<String>, usize) {
     let read_all = |image: &Arc<ImageDev>| -> Vec<std::result::Result<Vec<u8>, String>> {
         files.iter().map(|&ino| read_file(image, ino)).collect()
@@ -529,7 +529,7 @@ fn initialised_groups_volume(seed: u8) -> Arc<RecordingDev> {
 
 /// The names in each of `dirs` that resolve on `fs`, with the inode each
 /// names, leaving out `.` and `..`.
-fn named_inodes(fs: &Filesystem, dirs: &[&str]) -> Vec<(String, u32)> {
+fn named_inodes(fs: &BorrowedFilesystem<'_>, dirs: &[&str]) -> Vec<(String, u32)> {
     let mut names = Vec::new();
     for dir in dirs {
         let Ok(ino) = fs.resolve(dir.as_bytes()) else {
@@ -553,8 +553,8 @@ fn named_inodes(fs: &Filesystem, dirs: &[&str]) -> Vec<(String, u32)> {
 fn every_cut_names_only_allocated_inodes(
     dev: &Arc<RecordingDev>,
     dirs: &[&str],
-    change: impl FnOnce(&Filesystem) -> u32,
-    more: impl Fn(&Filesystem),
+    change: impl FnOnce(&BorrowedFilesystem<'_>) -> u32,
+    more: impl Fn(&BorrowedFilesystem<'_>),
 ) -> (Vec<String>, usize) {
     let per_group = {
         let fs = Filesystem::mount(dev.clone()).unwrap();
@@ -843,7 +843,7 @@ fn descriptors_ahead_of_bitmaps(pristine: &Arc<ImageDev>, writes: &[RecordedWrit
 fn descriptor_cuts(
     dev: &Arc<RecordingDev>,
     fs: Filesystem,
-    change: impl FnOnce(&Filesystem),
+    change: impl FnOnce(&BorrowedFilesystem<'_>),
 ) -> (Vec<String>, usize) {
     let pristine = dev.image.snapshot();
     dev.recording.store(true, Ordering::SeqCst);
@@ -989,7 +989,7 @@ fn volume_with_names(block_size: u32, csum: bool, seed: u8) -> Arc<RecordingDev>
 /// `/d`, no inode may carry two names (#717).
 fn every_cut_names_only_live_inodes(
     dev: &Arc<RecordingDev>,
-    change: impl FnOnce(&Filesystem),
+    change: impl FnOnce(&BorrowedFilesystem<'_>),
 ) -> (Vec<String>, usize) {
     const DIRS: [&str; 3] = ["/", "/d", "/d/s"];
     let pristine = dev.image.snapshot();
@@ -1055,7 +1055,7 @@ fn every_cut_names_only_live_inodes(
 /// Each of unlink, rmdir and rename-over, cut after every write, on each
 /// kind of volume. Returns what went wrong, labelled.
 fn freed_inode_cuts(block_size: u32, csum: bool) -> Vec<String> {
-    type Change = fn(&Filesystem);
+    type Change = fn(&BorrowedFilesystem<'_>);
     let changes: [(&str, Change); 3] = [
         ("unlink /d/a", |fs| fs.apply_unlink("/d/a").unwrap()),
         ("rmdir /d/s", |fs| fs.apply_rmdir("/d/s").unwrap()),

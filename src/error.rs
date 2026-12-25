@@ -83,7 +83,7 @@ pub enum Error {
 
     /// A write refused because the volume's journal holds committed
     /// transactions this mount has not yet replayed onto the device: a
-    /// lazy mount before [`crate::fs::Filesystem::replay_journal_if_dirty`].
+    /// lazy mount before [`crate::fs::BorrowedFilesystem::replay_journal_if_dirty`].
     /// Writing first would commit over the unreplayed log and lose it.
     /// Maps to EROFS: the mount is read-only until the replay runs.
     JournalNotReplayed,

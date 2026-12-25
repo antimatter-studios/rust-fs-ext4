@@ -686,7 +686,7 @@ mod tests {
     //
     // THESE THREE ASSERTIONS ARE THE FIX. Before the extraction the
     // same three decisions were inline in
-    // `Filesystem::buffer_extend_dir_deep`, and each could be
+    // `BorrowedFilesystem::buffer_extend_dir_deep`, and each could be
     // reverted with 278 library tests green, EXIT=0, 0 compile errors:
     // dropping the data run, no-oping the meta push, and reserving only
     // `first_block` instead of the whole `count` run. Nothing in the
