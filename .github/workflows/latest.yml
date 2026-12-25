@@ -18,12 +18,14 @@ permissions:
 jobs:
   latest-gate:
     timeout-minutes: 1
-    runs-on: antimatter-vps-gate
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-24.04' || 'antimatter-vps-gate' }}
     outputs:
-      runner: ${{ steps.pick.outputs.runner }}
+      runner: ${{ steps.pick.outputs.runner || 'ubuntu-24.04' }}
     steps:
       - id: pick
+        if: ${{ !github.event.pull_request.head.repo.fork }}
         run: runner-gate pick linux-x64
+
 
   latest:
     needs: [latest-gate]
