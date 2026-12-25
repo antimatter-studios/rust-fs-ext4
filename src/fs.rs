@@ -840,6 +840,356 @@ impl Filesystem {
     pub fn finish(self) -> Result<()> {
         self.0.finish()
     }
+
+    /// See [`BorrowedFilesystem::apply_chmod`].
+    pub fn apply_chmod(&self, path: &str, mode: u16) -> Result<()> {
+        self.0.apply_chmod(path, mode)
+    }
+
+    /// See [`BorrowedFilesystem::apply_chmod_ino`].
+    pub fn apply_chmod_ino(&self, r: impl Into<InodeRef>, mode: u16) -> Result<()> {
+        self.0.apply_chmod_ino(r, mode)
+    }
+
+    /// See [`BorrowedFilesystem::apply_chown`].
+    pub fn apply_chown(&self, path: &str, uid: u32, gid: u32) -> Result<()> {
+        self.0.apply_chown(path, uid, gid)
+    }
+
+    /// See [`BorrowedFilesystem::apply_chown_ino`].
+    pub fn apply_chown_ino(&self, r: impl Into<InodeRef>, uid: u32, gid: u32) -> Result<()> {
+        self.0.apply_chown_ino(r, uid, gid)
+    }
+
+    /// See [`BorrowedFilesystem::apply_create`].
+    pub fn apply_create(&self, path: &str, mode: u16) -> Result<u32> {
+        self.0.apply_create(path, mode)
+    }
+
+    /// See [`BorrowedFilesystem::apply_create_at`].
+    pub fn apply_create_at(&self, dir: impl Into<InodeRef>, name: &[u8], mode: u16) -> Result<u32> {
+        self.0.apply_create_at(dir, name, mode)
+    }
+
+    /// See [`BorrowedFilesystem::apply_fallocate_keep_size`].
+    pub fn apply_fallocate_keep_size(&self, ino: u32, offset: u64, len: u64) -> Result<()> {
+        self.0.apply_fallocate_keep_size(ino, offset, len)
+    }
+
+    /// See [`BorrowedFilesystem::apply_fallocate_punch_hole`].
+    pub fn apply_fallocate_punch_hole(&self, ino: u32, offset: u64, len: u64) -> Result<()> {
+        self.0.apply_fallocate_punch_hole(ino, offset, len)
+    }
+
+    /// See [`BorrowedFilesystem::apply_fallocate_zero_range`].
+    pub fn apply_fallocate_zero_range(&self, ino: u32, offset: u64, len: u64) -> Result<()> {
+        self.0.apply_fallocate_zero_range(ino, offset, len)
+    }
+
+    /// See [`BorrowedFilesystem::apply_link`].
+    pub fn apply_link(&self, src: &str, dst: &str) -> Result<()> {
+        self.0.apply_link(src, dst)
+    }
+
+    /// See [`BorrowedFilesystem::apply_link_at`].
+    pub fn apply_link_at(
+        &self,
+        target: impl Into<InodeRef>,
+        dir: impl Into<InodeRef>,
+        dst_name: &[u8],
+    ) -> Result<()> {
+        self.0.apply_link_at(target, dir, dst_name)
+    }
+
+    /// See [`BorrowedFilesystem::apply_mkdir`].
+    pub fn apply_mkdir(&self, path: &str, mode: u16) -> Result<u32> {
+        self.0.apply_mkdir(path, mode)
+    }
+
+    /// See [`BorrowedFilesystem::apply_mkdir_at`].
+    pub fn apply_mkdir_at(&self, dir: impl Into<InodeRef>, name: &[u8], mode: u16) -> Result<u32> {
+        self.0.apply_mkdir_at(dir, name, mode)
+    }
+
+    /// See [`BorrowedFilesystem::apply_mknod`].
+    pub fn apply_mknod(&self, path: &str, mode: u16, major: u32, minor: u32) -> Result<u32> {
+        self.0.apply_mknod(path, mode, major, minor)
+    }
+
+    /// See [`BorrowedFilesystem::apply_mknod_at`].
+    pub fn apply_mknod_at(
+        &self,
+        dir: impl Into<InodeRef>,
+        name: &[u8],
+        mode: u16,
+        major: u32,
+        minor: u32,
+    ) -> Result<u32> {
+        self.0.apply_mknod_at(dir, name, mode, major, minor)
+    }
+
+    /// See [`BorrowedFilesystem::apply_pwrite`].
+    pub fn apply_pwrite(&self, path: &str, offset: u64, data: &[u8]) -> Result<u64> {
+        self.0.apply_pwrite(path, offset, data)
+    }
+
+    /// See [`BorrowedFilesystem::apply_pwrite_ino`].
+    pub fn apply_pwrite_ino(
+        &self,
+        r: impl Into<InodeRef>,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<u64> {
+        self.0.apply_pwrite_ino(r, offset, data)
+    }
+
+    /// See [`BorrowedFilesystem::apply_removexattr`].
+    pub fn apply_removexattr(&self, path: &str, name: &str) -> Result<()> {
+        self.0.apply_removexattr(path, name)
+    }
+
+    /// See [`BorrowedFilesystem::apply_rename`].
+    pub fn apply_rename(&self, src: &str, dst: &str, replace_if_exists: bool) -> Result<()> {
+        self.0.apply_rename(src, dst, replace_if_exists)
+    }
+
+    /// See [`BorrowedFilesystem::apply_rename_at`].
+    pub fn apply_rename_at(
+        &self,
+        src_dir: impl Into<InodeRef>,
+        src_name: &[u8],
+        dst_dir: impl Into<InodeRef>,
+        dst_name: &[u8],
+        replace_if_exists: bool,
+    ) -> Result<()> {
+        self.0
+            .apply_rename_at(src_dir, src_name, dst_dir, dst_name, replace_if_exists)
+    }
+
+    /// See [`BorrowedFilesystem::apply_replace_file_content`].
+    pub fn apply_replace_file_content(&self, path: &str, data: &[u8]) -> Result<u64> {
+        self.0.apply_replace_file_content(path, data)
+    }
+
+    /// See [`BorrowedFilesystem::apply_rmdir`].
+    pub fn apply_rmdir(&self, path: &str) -> Result<()> {
+        self.0.apply_rmdir(path)
+    }
+
+    /// See [`BorrowedFilesystem::apply_rmdir_at`].
+    pub fn apply_rmdir_at(&self, dir: impl Into<InodeRef>, name: &[u8]) -> Result<()> {
+        self.0.apply_rmdir_at(dir, name)
+    }
+
+    /// See [`BorrowedFilesystem::apply_set_flags`].
+    pub fn apply_set_flags(&self, path: &str, flags: u32) -> Result<()> {
+        self.0.apply_set_flags(path, flags)
+    }
+
+    /// See [`BorrowedFilesystem::apply_setxattr`].
+    pub fn apply_setxattr(&self, path: &str, name: &str, value: &[u8]) -> Result<()> {
+        self.0.apply_setxattr(path, name, value)
+    }
+
+    /// See [`BorrowedFilesystem::apply_setxattr_bytes`].
+    pub fn apply_setxattr_bytes(&self, path: &[u8], name: &[u8], value: &[u8]) -> Result<()> {
+        self.0.apply_setxattr_bytes(path, name, value)
+    }
+
+    /// See [`BorrowedFilesystem::apply_symlink`].
+    pub fn apply_symlink(&self, target: &str, linkpath: &str) -> Result<u32> {
+        self.0.apply_symlink(target, linkpath)
+    }
+
+    /// See [`BorrowedFilesystem::apply_symlink_at`].
+    pub fn apply_symlink_at(
+        &self,
+        dir: impl Into<InodeRef>,
+        name: &[u8],
+        target: &[u8],
+    ) -> Result<u32> {
+        self.0.apply_symlink_at(dir, name, target)
+    }
+
+    /// See [`BorrowedFilesystem::apply_truncate_grow`].
+    pub fn apply_truncate_grow(&self, ino: u32, new_size: u64) -> Result<()> {
+        self.0.apply_truncate_grow(ino, new_size)
+    }
+
+    /// See [`BorrowedFilesystem::apply_truncate_ino`].
+    pub fn apply_truncate_ino(&self, r: impl Into<InodeRef>, new_size: u64) -> Result<()> {
+        self.0.apply_truncate_ino(r, new_size)
+    }
+
+    /// See [`BorrowedFilesystem::apply_truncate_shrink`].
+    pub fn apply_truncate_shrink(&self, ino: u32, new_size: u64) -> Result<()> {
+        self.0.apply_truncate_shrink(ino, new_size)
+    }
+
+    /// See [`BorrowedFilesystem::apply_unlink`].
+    pub fn apply_unlink(&self, path: &str) -> Result<()> {
+        self.0.apply_unlink(path)
+    }
+
+    /// See [`BorrowedFilesystem::apply_unlink_at`].
+    pub fn apply_unlink_at(&self, dir: impl Into<InodeRef>, name: &[u8]) -> Result<()> {
+        self.0.apply_unlink_at(dir, name)
+    }
+
+    /// See [`BorrowedFilesystem::apply_utimens`].
+    pub fn apply_utimens(
+        &self,
+        path: &str,
+        atime_sec: i64,
+        atime_nsec: u32,
+        mtime_sec: i64,
+        mtime_nsec: u32,
+    ) -> Result<()> {
+        self.0
+            .apply_utimens(path, atime_sec, atime_nsec, mtime_sec, mtime_nsec)
+    }
+
+    /// See [`BorrowedFilesystem::apply_utimens_ino`].
+    pub fn apply_utimens_ino(
+        &self,
+        r: impl Into<InodeRef>,
+        atime_sec: i64,
+        atime_nsec: u32,
+        mtime_sec: i64,
+        mtime_nsec: u32,
+    ) -> Result<()> {
+        self.0
+            .apply_utimens_ino(r, atime_sec, atime_nsec, mtime_sec, mtime_nsec)
+    }
+
+    /// See [`BorrowedFilesystem::byte_ceiling`].
+    pub fn byte_ceiling(&self) -> Result<u64> {
+        self.0.byte_ceiling()
+    }
+
+    /// See [`BorrowedFilesystem::cache_pinned_blocks`].
+    pub fn cache_pinned_blocks(&self) -> usize {
+        self.0.cache_pinned_blocks()
+    }
+
+    /// See [`BorrowedFilesystem::flush`].
+    pub fn flush(&self) -> Result<()> {
+        self.0.flush()
+    }
+
+    /// See [`BorrowedFilesystem::fresh_read`].
+    pub fn fresh_read(&mut self) -> Result<()> {
+        self.0.fresh_read()
+    }
+
+    /// See [`BorrowedFilesystem::lookup_at`].
+    pub fn lookup_at(&self, dir: impl Into<InodeRef>, name: &[u8]) -> Result<u32> {
+        self.0.lookup_at(dir, name)
+    }
+
+    /// See [`BorrowedFilesystem::lookup_dir_path_bytes`].
+    pub fn lookup_dir_path_bytes(&self, path: &[u8]) -> Result<u32> {
+        self.0.lookup_dir_path_bytes(path)
+    }
+
+    /// See [`BorrowedFilesystem::lookup_path_bytes`].
+    pub fn lookup_path_bytes(&self, path: &[u8]) -> Result<u32> {
+        self.0.lookup_path_bytes(path)
+    }
+
+    /// See [`BorrowedFilesystem::map_inode_logical`].
+    pub fn map_inode_logical(&self, inode: &Inode, logical_block: u64) -> Result<Option<u64>> {
+        self.0.map_inode_logical(inode, logical_block)
+    }
+
+    /// See [`BorrowedFilesystem::max_file_size_ino`].
+    pub fn max_file_size_ino(&self, ino: u32) -> Result<u64> {
+        self.0.max_file_size_ino(ino)
+    }
+
+    /// See [`BorrowedFilesystem::orphan_list`].
+    pub fn orphan_list(&self) -> Result<Vec<u32>> {
+        self.0.orphan_list()
+    }
+
+    /// See [`BorrowedFilesystem::patch_inode_block_area`].
+    pub fn patch_inode_block_area(raw: &mut [u8], new_root: &[u8]) -> Result<()> {
+        BorrowedFilesystem::patch_inode_block_area(raw, new_root)
+    }
+
+    /// See [`BorrowedFilesystem::patch_inode_size_and_blocks`].
+    pub fn patch_inode_size_and_blocks(
+        raw: &mut [u8],
+        new_size: u64,
+        new_block_count: u64,
+    ) -> Result<()> {
+        BorrowedFilesystem::patch_inode_size_and_blocks(raw, new_size, new_block_count)
+    }
+
+    /// See [`BorrowedFilesystem::read_block`].
+    pub fn read_block(&self, block_num: u64) -> Result<Vec<u8>> {
+        self.0.read_block(block_num)
+    }
+
+    /// See [`BorrowedFilesystem::read_dir_ino`].
+    pub fn read_dir_ino(&self, dir: impl Into<InodeRef>) -> Result<Vec<crate::dir::DirEntry>> {
+        self.0.read_dir_ino(dir)
+    }
+
+    /// See [`BorrowedFilesystem::read_ino`].
+    pub fn read_ino(&self, r: impl Into<InodeRef>, offset: u64, out: &mut [u8]) -> Result<usize> {
+        self.0.read_ino(r, offset, out)
+    }
+
+    /// See [`BorrowedFilesystem::read_inode_raw`].
+    pub fn read_inode_raw(&self, ino: u32) -> Result<Vec<u8>> {
+        self.0.read_inode_raw(ino)
+    }
+
+    /// See [`BorrowedFilesystem::read_inode_verified`].
+    pub fn read_inode_verified(&self, ino: u32) -> Result<(Inode, Vec<u8>)> {
+        self.0.read_inode_verified(ino)
+    }
+
+    /// See [`BorrowedFilesystem::read_link`].
+    pub fn read_link(&self, ino: u32) -> Result<Vec<u8>> {
+        self.0.read_link(ino)
+    }
+
+    /// See [`BorrowedFilesystem::read_link_ino`].
+    pub fn read_link_ino(&self, r: impl Into<InodeRef>) -> Result<Vec<u8>> {
+        self.0.read_link_ino(r)
+    }
+
+    /// See [`BorrowedFilesystem::recover_orphans`].
+    pub fn recover_orphans(&self) -> Result<usize> {
+        self.0.recover_orphans()
+    }
+
+    /// See [`BorrowedFilesystem::replay_journal_if_dirty`].
+    pub fn replay_journal_if_dirty(&mut self) -> Result<usize> {
+        self.0.replay_journal_if_dirty()
+    }
+
+    /// See [`BorrowedFilesystem::set_volume_label`].
+    pub fn set_volume_label(&mut self, label: &[u8]) -> Result<()> {
+        self.0.set_volume_label(label)
+    }
+
+    /// See [`BorrowedFilesystem::stamp_extent_tail`].
+    pub fn stamp_extent_tail(&self, ino: u32, generation: u32, block: &mut [u8]) -> Result<()> {
+        self.0.stamp_extent_tail(ino, generation, block)
+    }
+
+    /// See [`BorrowedFilesystem::stat_ino`].
+    pub fn stat_ino(&self, r: impl Into<InodeRef>) -> Result<Inode> {
+        self.0.stat_ino(r)
+    }
+
+    /// See [`BorrowedFilesystem::write_inode_raw`].
+    pub fn write_inode_raw(&self, ino: u32, raw: &[u8]) -> Result<()> {
+        self.0.write_inode_raw(ino, raw)
+    }
 }
 
 /// Encapsulates the common setup for creating a new inode in a directory:

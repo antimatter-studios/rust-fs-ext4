@@ -30,7 +30,7 @@ use crate::checksum::ExtentTailPlace;
 use crate::dir::{self, DirBlockIter, DirEntryType};
 use crate::error::{Error, Result};
 use crate::features;
-use crate::fs::{BlockBuffer, BorrowedFilesystem};
+use crate::fs::{BlockBuffer, BorrowedFilesystem, Filesystem};
 use crate::inode::Inode;
 use crate::runtime::Stopwatch;
 use crate::superblock::Superblock;
@@ -2152,6 +2152,23 @@ impl BorrowedFilesystem<'_> {
             |_| {},
             repair,
         )
+    }
+}
+
+impl Filesystem {
+    /// See [`BorrowedFilesystem::audit`].
+    pub fn audit(&self, max_dirs_visited: u32, max_entries_per_dir: u32) -> Result<AuditReport> {
+        BorrowedFilesystem::audit(self, max_dirs_visited, max_entries_per_dir)
+    }
+
+    /// See [`BorrowedFilesystem::audit_repair`].
+    pub fn audit_repair(
+        &self,
+        max_dirs_visited: u32,
+        max_entries_per_dir: u32,
+        repair: bool,
+    ) -> Result<AuditReport> {
+        BorrowedFilesystem::audit_repair(self, max_dirs_visited, max_entries_per_dir, repair)
     }
 }
 
