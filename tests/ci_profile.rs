@@ -1307,6 +1307,24 @@ fn gate_condition(name: &str, body: &Yaml) -> Option<String> {
     field(body, "if").and_then(Yaml::as_str).map(str::to_string)
 }
 
+/// A fork head runs the gate job on GitHub's hosted ubuntu-24.04, skips the
+/// self-hosted pick and answers its class's hosted fallback; every other run
+/// keeps asking the runner gate on antimatter-vps-gate.
+const FORK_GATE_RUNS_ON: &str =
+    "${{ github.event.pull_request.head.repo.fork && 'ubuntu-24.04' || 'antimatter-vps-gate' }}";
+const FORK_PICK_IF: &str = "${{ !github.event.pull_request.head.repo.fork }}";
+
+fn hosted_fallback(class: &str) -> &'static str {
+    match class {
+        "linux-x64" | "linux-x64-kvm" => "ubuntu-24.04",
+        "linux-arm64" => "ubuntu-24.04-arm",
+        "macos-arm64" => "macos-15",
+        "windows-x64" => "windows-latest",
+        "windows-arm64" => "windows-11-arm",
+        other => panic!("no hosted fallback for class {other}"),
+    }
+}
+
 #[test]
 fn every_ci_job_takes_its_runner_from_its_own_gate_job() {
     let path = workflow_path("ci.yml");
@@ -1335,16 +1353,29 @@ fn every_ci_job_takes_its_runner_from_its_own_gate_job() {
         let gate = job(&document, &gate_name, &path);
         assert_eq!(
             field(gate, "runs-on").and_then(Yaml::as_str),
-            Some("antimatter-vps-gate"),
-            "jobs.{gate_name} must run on the gate runner"
+            Some(FORK_GATE_RUNS_ON),
+            "jobs.{gate_name} must run on the gate runner for non-fork runs and route a fork head to GitHub-hosted ubuntu-24.04"
         );
         let steps = steps_of(gate, &gate_name);
         assert_eq!(steps.len(), 1, "jobs.{gate_name} has the one pick step");
         assert_eq!(field(&steps[0], "id").and_then(Yaml::as_str), Some("pick"));
         assert_eq!(
+            condition_of(&steps[0]),
+            FORK_PICK_IF,
+            "jobs.{gate_name} must skip the self-hosted pick for a fork head"
+        );
+        assert_eq!(
             field(&steps[0], "run").and_then(Yaml::as_str),
             Some(format!("runner-gate pick {class}").as_str()),
             "jobs.{gate_name} must ask for the {class} class"
+        );
+        let fallback = hosted_fallback(class);
+        assert_eq!(
+            field(gate, "outputs")
+                .and_then(|outputs| field(outputs, "runner"))
+                .and_then(Yaml::as_str),
+            Some(format!("${{{{ steps.pick.outputs.runner || '{fallback}' }}}}").as_str()),
+            "jobs.{gate_name} must default its runner output to {fallback} when the pick is skipped"
         );
         let gated = job(&document, name, &path);
         assert!(
@@ -1748,19 +1779,39 @@ fn every_workflow_job_takes_its_runner_from_its_own_gate_job() {
             if name.ends_with("-gate") {
                 assert_eq!(
                     runs_on,
-                    Some("antimatter-vps-gate"),
-                    "{file} jobs.{name} must run on the gate runner"
+                    Some(FORK_GATE_RUNS_ON),
+                    "{file} jobs.{name} must run on the gate runner for non-fork runs and route a fork head to GitHub-hosted ubuntu-24.04"
                 );
+                let steps = steps_of(body, name);
+                assert!(!steps.is_empty(), "{file} jobs.{name} has no pick step");
                 // Linux classes, and the Windows ones the cli-windows jobs
                 // ask for (the release zip is tested where it runs).
-                for step in steps_of(body, name) {
+                for step in steps {
                     let run = run_of(step);
+                    let class = run.strip_prefix("runner-gate pick ").unwrap_or_else(|| {
+                        panic!("{file} jobs.{name} must only pick a runner, not run {run:?}")
+                    });
                     assert!(
-                        run.starts_with("runner-gate pick linux-")
-                            || run.starts_with("runner-gate pick windows-"),
-                        "{file} jobs.{name} must only pick a runner"
+                        class.starts_with("linux-") || class.starts_with("windows-"),
+                        "{file} jobs.{name} must only pick a Linux or Windows runner"
+                    );
+                    assert_eq!(
+                        condition_of(step),
+                        FORK_PICK_IF,
+                        "{file} jobs.{name} must skip the self-hosted pick for a fork head"
                     );
                 }
+                let class = run_of(&steps[0])
+                    .strip_prefix("runner-gate pick ")
+                    .expect("the pick class was checked above");
+                let fallback = hosted_fallback(class);
+                assert_eq!(
+                    field(body, "outputs")
+                        .and_then(|outputs| field(outputs, "runner"))
+                        .and_then(Yaml::as_str),
+                    Some(format!("${{{{ steps.pick.outputs.runner || '{fallback}' }}}}").as_str()),
+                    "{file} jobs.{name} must default its runner output to {fallback} when the pick is skipped"
+                );
                 continue;
             }
             // The one decision job comes before any gate, on a hosted runner:

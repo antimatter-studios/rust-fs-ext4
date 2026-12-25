@@ -44,13 +44,15 @@ concurrency:
 jobs:
   save-gate:
     if: github.ref == 'refs/heads/main'
-    runs-on: antimatter-vps-gate
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-24.04' || 'antimatter-vps-gate' }}
     timeout-minutes: 5
     outputs:
-      runner: ${{ steps.pick.outputs.runner }}
+      runner: ${{ steps.pick.outputs.runner || 'ubuntu-24.04' }}
     steps:
       - id: pick
+        if: ${{ !github.event.pull_request.head.repo.fork }}
         run: runner-gate pick linux-x64-kvm
+
 
   save:
     needs: save-gate
