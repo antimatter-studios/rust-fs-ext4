@@ -62,6 +62,48 @@ pub(crate) struct BlockBuffer {
     pub(crate) finishing: Option<FinishedFrees>,
 }
 
+/// The device as an open [`BlockBuffer`] would leave it: its staged blocks
+/// laid over the device's bytes. Read-only; used where a `buffer_*` writer
+/// must walk a structure (an extent tree) the same transaction has changed.
+pub(crate) struct BufferedDev<'a> {
+    dev: &'a dyn crate::block_io::BlockDevice,
+    dirty: &'a BTreeMap<u64, Vec<u8>>,
+    block_size: u64,
+}
+
+impl<'a> BufferedDev<'a> {
+    pub(crate) fn new(fs: &'a Filesystem, buf: &'a BlockBuffer) -> Self {
+        Self {
+            dev: fs.dev.as_ref(),
+            dirty: &buf.dirty,
+            block_size: u64::from(fs.sb.block_size()),
+        }
+    }
+}
+
+impl crate::block_io::BlockDevice for BufferedDev<'_> {
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<()> {
+        self.dev.read_at(offset, out)?;
+        if out.is_empty() {
+            return Ok(());
+        }
+        let end = offset + out.len() as u64;
+        let bs = self.block_size;
+        for (&block, bytes) in self.dirty.range(offset / bs..=(end - 1) / bs) {
+            let start = block * bs;
+            let from = start.max(offset);
+            let to = (start + bs).min(end);
+            out[(from - offset) as usize..(to - offset) as usize]
+                .copy_from_slice(&bytes[(from - start) as usize..(to - start) as usize]);
+        }
+        Ok(())
+    }
+
+    fn size_bytes(&self) -> u64 {
+        self.dev.size_bytes()
+    }
+}
+
 /// See [`BlockBuffer::finishing`].
 pub(crate) struct FinishedFrees {
     blocks: Vec<(u64, u64)>,
@@ -3241,6 +3283,20 @@ impl<'a> BorrowedFilesystem<'a> {
     /// share that cache (file_io's read paths build a longer-lived cache
     /// to amortize across blocks).
     pub fn map_inode_logical(&self, inode: &Inode, logical_block: u64) -> Result<Option<u64>> {
+        self.map_inode_logical_on(self.dev.as_ref(), inode, logical_block)
+    }
+
+    /// [`Self::map_inode_logical`] reading the tree's off-inode nodes from
+    /// `dev`. The `buffer_*` writers pass a [`BufferedDev`], so a node their
+    /// open transaction has staged -- the leaf a directory's growth just
+    /// promoted its root to -- is read as staged, not as the device still
+    /// has it (zeros: "bad extent header magic").
+    pub(crate) fn map_inode_logical_on(
+        &self,
+        dev: &dyn crate::block_io::BlockDevice,
+        inode: &Inode,
+        logical_block: u64,
+    ) -> Result<Option<u64>> {
         // An inline-data inode's i_block holds bytes, not pointers: for a
         // directory, its parent's inode number and then entries; for a
         // file, its first 60 bytes. Read as a block map, they name blocks
@@ -3253,16 +3309,10 @@ impl<'a> BorrowedFilesystem<'a> {
         }
         let bs = self.sb.block_size();
         if (inode.flags & crate::inode::InodeFlags::EXTENTS.bits()) != 0 {
-            crate::extent::map_logical(&inode.block, self.dev.as_ref(), bs, logical_block)
+            crate::extent::map_logical(&inode.block, dev, bs, logical_block)
         } else {
             let mut cache = crate::indirect::IndirectCache::new();
-            crate::indirect::lookup(
-                &inode.block,
-                self.dev.as_ref(),
-                bs,
-                logical_block,
-                &mut cache,
-            )
+            crate::indirect::lookup(&inode.block, dev, bs, logical_block, &mut cache)
         }
     }
 
@@ -5625,7 +5675,9 @@ impl<'a> BorrowedFilesystem<'a> {
         let has_ft = self.sb.feature_incompat & features::Incompat::FILETYPE.bits() != 0;
         let n_blocks = parent_inode.size.div_ceil(bs as u64);
         for logical in 0..n_blocks {
-            let Some(phys) = self.map_inode_logical(parent_inode, logical)? else {
+            let Some(phys) =
+                self.map_inode_logical_on(&BufferedDev::new(self, buf), parent_inode, logical)?
+            else {
                 continue;
             };
             let block = buf.get_mut(self, phys)?;
@@ -5673,7 +5725,7 @@ impl<'a> BorrowedFilesystem<'a> {
             return self.buffer_store_inline_dir(buf, dir_ino, &inode, raw, &dir);
         }
         let phys = self
-            .map_inode_logical(dir_inode, 0)?
+            .map_inode_logical_on(&BufferedDev::new(self, buf), dir_inode, 0)?
             .ok_or(Error::Corrupt("buffer_update_dotdot: dir block 0 missing"))?;
         let block = buf.get_mut(self, phys)?;
         if block.len() < 24 {
@@ -5743,7 +5795,9 @@ impl<'a> BorrowedFilesystem<'a> {
         }
         let n_blocks = parent_inode.size.div_ceil(bs as u64);
         for logical in 0..n_blocks {
-            let Some(phys) = self.map_inode_logical(parent_inode, logical)? else {
+            let Some(phys) =
+                self.map_inode_logical_on(&BufferedDev::new(self, buf), parent_inode, logical)?
+            else {
                 continue;
             };
             let block = buf.get_mut(self, phys)?;
@@ -5805,7 +5859,7 @@ impl<'a> BorrowedFilesystem<'a> {
         }
         let mut read_logical = |logical: u64| -> Result<Vec<u8>> {
             let phys = self
-                .map_inode_logical(parent_inode, logical)?
+                .map_inode_logical_on(&BufferedDev::new(self, buf), parent_inode, logical)?
                 .ok_or(Error::CorruptDirEntry("htree block is not mapped"))?;
             Ok(buf.get_mut(self, phys)?.to_vec())
         };
@@ -5832,7 +5886,7 @@ impl<'a> BorrowedFilesystem<'a> {
             ));
         }
         let phys = self
-            .map_inode_logical(parent_inode, u64::from(leaf))?
+            .map_inode_logical_on(&BufferedDev::new(self, buf), parent_inode, u64::from(leaf))?
             .ok_or(Error::CorruptDirEntry("htree leaf is not mapped"))?;
         let block = buf.get_mut(self, phys)?;
         let reserved_tail = if self.csum.enabled && crate::dir::has_csum_tail(block) {
@@ -5907,7 +5961,7 @@ impl<'a> BorrowedFilesystem<'a> {
         }
         let bs = self.sb.block_size() as usize;
         let physical = |logical: u64| {
-            self.map_inode_logical(&inode, logical)?
+            self.map_inode_logical_on(&BufferedDev::new(self, buf), &inode, logical)?
                 .ok_or(Error::CorruptDirEntry("htree block is not mapped"))
         };
 
@@ -9924,7 +9978,7 @@ impl<'a> BorrowedFilesystem<'a> {
         }
         let bs = self.sb.block_size() as usize;
         let physical = |logical: u32| {
-            self.map_inode_logical(&dir, u64::from(logical))?
+            self.map_inode_logical_on(&BufferedDev::new(self, buf), &dir, u64::from(logical))?
                 .ok_or(Error::CorruptDirEntry("htree block is not mapped"))
         };
 
@@ -10647,6 +10701,9 @@ mod no_journal_write_order;
 
 #[cfg(test)]
 mod refused_changes;
+
+#[cfg(test)]
+mod rename_dir_growth;
 
 #[cfg(test)]
 mod tests {
