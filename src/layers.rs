@@ -646,7 +646,11 @@ macro_rules! impl_file_api {
             if entry.name == b"." || entry.name == b".." {
                 continue;
             }
-            let child = fs.stat_ino(entry.inode)?;
+            let child = match fs.stat_ino(entry.inode) {
+                Ok(child) => child,
+                Err(crate::Error::Stale) => continue,
+                Err(error) => return Err(error.into()),
+            };
             let (name, lossy) = match String::from_utf8(entry.name.clone()) {
                 Ok(name) => (name, false),
                 Err(_) => (String::from_utf8_lossy(&entry.name).into_owned(), true),
