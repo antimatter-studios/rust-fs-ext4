@@ -47,7 +47,7 @@
 //! ```
 
 use crate::error::{Error, Result};
-use crate::fs::Filesystem;
+use crate::fs::BorrowedFilesystem;
 use crate::inode::Inode;
 
 /// JBD2 header magic — big-endian `0xc0 0x3b 0x39 0x98` on disk.
@@ -372,7 +372,7 @@ impl JournalSuperblock {
 /// blocks, `Ok(None)` for sparse holes (which a healthy journal should
 /// never have, but we don't enforce that here).
 pub fn journal_block_to_physical(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     journal_inode: &Inode,
     journal_block: u64,
 ) -> Result<Option<u64>> {
@@ -394,7 +394,7 @@ pub fn journal_block_to_physical(
 ///   4. Parse the first 256 bytes as a `JournalSuperblock`.
 ///
 /// Returns `Ok(None)` if `sb.journal_inode == 0` (filesystem lacks a journal).
-pub fn read_superblock(fs: &Filesystem) -> Result<Option<JournalSuperblock>> {
+pub fn read_superblock(fs: &BorrowedFilesystem<'_>) -> Result<Option<JournalSuperblock>> {
     let jino_num = fs.sb.journal_inode;
     if jino_num == 0 {
         return Ok(None);

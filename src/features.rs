@@ -251,7 +251,7 @@ pub const READ_BREAKING_RO_COMPAT: u32 = 0;
 ///   which `e2fsck` reports later as a mismatch the user cannot connect
 ///   to having plugged the disk into a Mac.
 /// - `ORPHAN_PRESENT` is absent for the same reason: the orphan file is
-///   read (see `Filesystem::orphan_list`) and not maintained.
+///   read (see `BorrowedFilesystem::orphan_list`) and not maintained.
 /// - `GDT_CSUM` is present, and was not at first. Its group-descriptor
 ///   checksums are crc16 rather than `METADATA_CSUM`'s crc32c, and until
 ///   [`crate::checksum::group_desc_csum`] existed nothing here computed

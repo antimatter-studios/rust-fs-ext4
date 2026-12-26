@@ -14,7 +14,7 @@ pub(super) enum Event {
 
 pub(super) type Hook = Arc<dyn Fn(Event) + Send + Sync>;
 
-impl Filesystem {
+impl BorrowedFilesystem<'_> {
     pub(super) fn write_test_event(&self, event: Event) {
         let hook = self.write_test_hook.lock().unwrap().clone();
         if let Some(hook) = hook {
@@ -67,7 +67,7 @@ pub(crate) fn formatted(flavor: FsFlavor, large_file: bool) -> Arc<ImageDev> {
 }
 
 pub(crate) fn interleave<A, B, First, Second>(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     first: A,
     second: B,
 ) -> (First, Second)

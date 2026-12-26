@@ -52,7 +52,7 @@ fn a_write_lock_does_not_serialize_unrelated_mounts() {
 
 /// Put `ino` on the orphan chain the way an unlink of an open file does: its
 /// name gone, no links, and the superblock's chain head naming it.
-fn plant_unlinked_orphan(fs: &mut Filesystem, name: &[u8], ino: u32) {
+fn plant_unlinked_orphan(fs: &mut BorrowedFilesystem<'_>, name: &[u8], ino: u32) {
     let (root, _) = fs.read_inode_verified(2).unwrap();
     let (inode, mut raw) = fs.read_inode_verified(ino).unwrap();
     raw[0x1A..0x1C].copy_from_slice(&0u16.to_le_bytes());

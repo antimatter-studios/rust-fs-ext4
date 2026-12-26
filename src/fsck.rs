@@ -30,7 +30,7 @@ use crate::checksum::ExtentTailPlace;
 use crate::dir::{self, DirBlockIter, DirEntryType};
 use crate::error::{Error, Result};
 use crate::features;
-use crate::fs::{BlockBuffer, Filesystem};
+use crate::fs::{BlockBuffer, BorrowedFilesystem, Filesystem};
 use crate::inode::Inode;
 use crate::runtime::Stopwatch;
 use crate::superblock::Superblock;
@@ -262,7 +262,7 @@ impl FsckPhase {
 /// deliberately-cyclic or extremely large image can still be audited
 /// in bounded time. For a real fsck pass, set both to `u32::MAX`.
 pub fn audit(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     max_dirs_visited: u32,
     max_entries_per_dir: u32,
 ) -> Result<AuditReport> {
@@ -302,7 +302,7 @@ pub fn audit(
 /// replay before calling this function and emits the phase from
 /// there.
 pub fn audit_with_callbacks<P, F>(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     max_dirs_visited: u32,
     max_entries_per_dir: u32,
     mut on_progress: P,
@@ -336,7 +336,7 @@ where
 /// The audits compare block bitmaps and descriptor free counts with the
 /// blocks they observe. Under BIGALLOC both count clusters, so every group
 /// would be reported inconsistent (#75).
-pub(crate) fn refuse_bigalloc(fs: &Filesystem) -> Result<()> {
+pub(crate) fn refuse_bigalloc(fs: &BorrowedFilesystem<'_>) -> Result<()> {
     if fs.sb.feature_ro_compat & crate::features::RoCompat::BIGALLOC.bits() != 0 {
         return Err(crate::error::Error::Unsupported(
             "bigalloc: bitmaps and group free counts are in clusters, which the audit does not model",
@@ -346,7 +346,7 @@ pub(crate) fn refuse_bigalloc(fs: &Filesystem) -> Result<()> {
 }
 
 fn audit_inner(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     max_dirs_visited: u32,
     max_entries_per_dir: u32,
     on_progress: &mut dyn FnMut(FsckPhase, u64, u64),
@@ -687,7 +687,7 @@ fn audit_inner(
 /// and not after its last entry slot: Linux refuses such a block. A tree that cannot be
 /// walked or a block that cannot be read is not this finding's to say.
 fn audit_extent_blocks(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     ino: u32,
     inode: &crate::inode::Inode,
     on_finding: &mut dyn FnMut(&Anomaly),
@@ -717,7 +717,7 @@ fn audit_extent_blocks(
 /// so the EA-inode charge is not known, what the tree and the xattr block hold is still
 /// a floor: an `i_blocks` below it is reported, with `held` that floor.
 fn audit_blocks_count(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     ino: u32,
     inode: &Inode,
     raw: &[u8],
@@ -864,7 +864,7 @@ fn extent_block_is_sound(block: &[u8], block_size: usize, depth: u16) -> bool {
 /// Every index and leaf block below `inode`'s root, with the depth its parent says it
 /// has (0 for a leaf). Each is read once. An error is any block that cannot be read or
 /// whose header cannot be followed.
-fn extent_nodes_with_depth(fs: &Filesystem, inode: &Inode) -> Result<Vec<(u64, u16)>> {
+fn extent_nodes_with_depth(fs: &BorrowedFilesystem<'_>, inode: &Inode) -> Result<Vec<(u64, u16)>> {
     let root_depth = u16::from_le_bytes([inode.block[6], inode.block[7]]);
     let bs = fs.sb.block_size() as usize;
     let mut found: Vec<(u64, u16)> = Vec::new();
@@ -925,7 +925,7 @@ fn repair_extent_findings(
 /// still has its checksum at its end, and is sound; it is then stamped where the format
 /// puts it, which clears the old place.
 fn repair_extent_block_checksum(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     ino: u32,
     block: u64,
     report: &mut AuditReport,
@@ -960,7 +960,7 @@ fn repair_extent_block_checksum(
 /// count zero bits within `[0, group_size_bits)` to mirror that
 /// convention so a partial last group doesn't get double-counted.
 fn audit_free_counts(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     on_finding: &mut dyn FnMut(&Anomaly),
     report: &mut AuditReport,
 ) -> Result<()> {
@@ -1088,7 +1088,7 @@ fn emit_dir_progress(
 }
 
 fn collect_dir_entries(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     ino: u32,
     inode: &Inode,
     inode_raw: &[u8],
@@ -1115,7 +1115,7 @@ enum DirBlockChecksum {
 ///
 /// An htree index block is checked as one: block 0 of an indexed directory
 /// is the dx_root and a block whose first record is an empty entry spanning
-/// it is a dx_node (`Filesystem::is_htree_index_block`, the format's rule).
+/// it is a dx_node (`BorrowedFilesystem::is_htree_index_block`, the format's rule).
 /// Its checksum is the `dx_tail`'s, and only a count/limit pair that leaves
 /// exactly room for one says there is a tail to check: the format
 /// documentation places `struct dx_tail` right after the `limit` entries a
@@ -1123,7 +1123,7 @@ enum DirBlockChecksum {
 /// in bytes that look like a dirent tail (#233), which is why the index
 /// test comes first.
 fn dir_block_checksum(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     dir_ino: u32,
     dir: &Inode,
     logical: u64,
@@ -1132,7 +1132,7 @@ fn dir_block_checksum(
     if !fs.csum.enabled {
         return DirBlockChecksum::Unchecked;
     }
-    if Filesystem::is_htree_index_block(dir, logical, block) {
+    if BorrowedFilesystem::is_htree_index_block(dir, logical, block) {
         let count_offset = if logical == 0 {
             // dx_root_info's length byte; the format fixes it at 8.
             if block.get(29) != Some(&8) {
@@ -1179,7 +1179,13 @@ fn dir_block_checksum(
 /// block that still fails here is one that repair declined: restamping it
 /// would bless whatever it holds with a valid checksum and destroy the
 /// evidence (#344, the fsck twin of #161 and #322).
-fn may_restamp(fs: &Filesystem, dir_ino: u32, dir: &Inode, logical: u64, block: &[u8]) -> bool {
+fn may_restamp(
+    fs: &BorrowedFilesystem<'_>,
+    dir_ino: u32,
+    dir: &Inode,
+    logical: u64,
+    block: &[u8],
+) -> bool {
     !matches!(
         dir_block_checksum(fs, dir_ino, dir, logical, block),
         DirBlockChecksum::Mismatch { .. }
@@ -1221,7 +1227,7 @@ fn dir_block_passes_checks(block: &[u8], has_filetype: bool) -> bool {
 /// `inode_raw` is the directory's on-disk inode, for the `system.data`
 /// xattr an inline directory's entries continue into.
 fn collect_dir_entries_checked(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     dir_ino: u32,
     inode: &Inode,
     inode_raw: &[u8],
@@ -1318,7 +1324,7 @@ fn collect_dir_entries_checked(
 /// gets the streaming events; the returned report counts are always
 /// authoritative.
 pub fn audit_with_repair<P, F>(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     max_dirs_visited: u32,
     max_entries_per_dir: u32,
     on_progress: P,
@@ -1345,7 +1351,7 @@ where
 /// why. The pass goes on to the rest, and the block is still reported by the re-scan.
 #[doc(hidden)]
 pub fn audit_with_repair_naming_skipped<P, F, S>(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     max_dirs_visited: u32,
     max_entries_per_dir: u32,
     mut on_progress: P,
@@ -1607,7 +1613,7 @@ where
 /// parent's dirent). Stale link counts caused by the multi-parent
 /// state are corrected here so a subsequent audit returns clean.
 fn repair_duplicate_dir_inode(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     ino: u32,
     dirents: &[(u32, String)],
     report: &mut AuditReport,
@@ -1704,7 +1710,7 @@ fn repair_duplicate_dir_inode(
 /// Directory, excluding "." and "..". Used by repair to recompute
 /// `i_links_count` from scratch after removing duplicate dirents.
 fn count_subdirs(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     dir_ino: u32,
     dir_inode: &Inode,
     dir_raw: &[u8],
@@ -1741,7 +1747,7 @@ fn count_subdirs(
 /// path, not a 0 link count) is left as a TODO and the audit still
 /// reports the underlying anomaly.
 fn repair_link_count(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     ino: u32,
     observed: u32,
     report: &mut AuditReport,
@@ -1792,7 +1798,7 @@ fn repair_link_count(
 /// - The ".." entry isn't found in block 0 (corruption broader than
 ///   what this repair handles).
 fn repair_wrong_dotdot(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     dir_ino: u32,
     actual_parent: u32,
     report: &mut AuditReport,
@@ -1816,7 +1822,7 @@ fn repair_wrong_dotdot(
     // dx_tail's and covers `..`. A kernel-grown root also ends in bytes
     // that look like a dirent tail (#233); stamping one there would
     // overwrite the index's own tail.
-    let index = Filesystem::is_htree_index_block(&dir_inode, 0, block);
+    let index = BorrowedFilesystem::is_htree_index_block(&dir_inode, 0, block);
     if index && block.get(29) != Some(&8) {
         return Ok(());
     }
@@ -1887,7 +1893,7 @@ fn repair_wrong_dotdot(
 ///   accounting; left for a follow-up).
 /// - The child's mode bits are zero or otherwise nonsensical.
 fn repair_bogus_entry(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     parent_ino: u32,
     child_ino: u32,
     name: &[u8],
@@ -1998,7 +2004,7 @@ fn repair_bogus_entry(
 /// one it rebuilds; neither is done here, so both stay reported, and every
 /// other repair refuses to restamp them (`may_restamp`).
 fn repair_dir_block_checksum(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     dir_ino: u32,
     logical: u64,
     htree: bool,
@@ -2032,12 +2038,12 @@ fn repair_dir_block_checksum(
 
 /// Repair a `BlockGroupFreeCountDrift` finding by patching the
 /// descriptor's free-block / free-inode counters to match the bitmap
-/// reality. Reuses `Filesystem::patch_bgd_counters` (the same path the
+/// reality. Reuses `BorrowedFilesystem::patch_bgd_counters` (the same path the
 /// allocator already uses for live counter updates), which handles
 /// the lo+hi 64-bit fields and recomputes the GD checksum when
 /// `metadata_csum` is on.
 fn repair_block_group_free_counts(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     group_index: u32,
     stored_blocks: u32,
     observed_blocks: u32,
@@ -2073,10 +2079,10 @@ fn repair_block_group_free_counts(
 }
 
 /// Repair a `SuperblockFreeCountDrift` finding by patching the
-/// superblock totals. Reuses `Filesystem::patch_sb_counters` so the SB
+/// superblock totals. Reuses `BorrowedFilesystem::patch_sb_counters` so the SB
 /// checksum is recomputed on metadata_csum images.
 fn repair_superblock_free_counts(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     stored_blocks: u64,
     observed_blocks: u64,
     stored_inodes: u32,
@@ -2100,7 +2106,7 @@ fn repair_superblock_free_counts(
 /// back through the journal writer. Inode-only mutations get a single
 /// journal txn — matches how `commit_inode_write` does chmod / chown.
 fn finalize_and_commit_inode(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     ino: u32,
     generation: u32,
     raw: &mut [u8],
@@ -2113,7 +2119,7 @@ fn finalize_and_commit_inode(
     fs.commit_block_buffer(buf)
 }
 
-impl Filesystem {
+impl BorrowedFilesystem<'_> {
     /// Run an ext4 audit tool-style read-only audit.
     ///
     /// Walks from root, counts how many directory entries reference
@@ -2146,6 +2152,23 @@ impl Filesystem {
             |_| {},
             repair,
         )
+    }
+}
+
+impl Filesystem {
+    /// See [`BorrowedFilesystem::audit`].
+    pub fn audit(&self, max_dirs_visited: u32, max_entries_per_dir: u32) -> Result<AuditReport> {
+        BorrowedFilesystem::audit(self, max_dirs_visited, max_entries_per_dir)
+    }
+
+    /// See [`BorrowedFilesystem::audit_repair`].
+    pub fn audit_repair(
+        &self,
+        max_dirs_visited: u32,
+        max_entries_per_dir: u32,
+        repair: bool,
+    ) -> Result<AuditReport> {
+        BorrowedFilesystem::audit_repair(self, max_dirs_visited, max_entries_per_dir, repair)
     }
 }
 

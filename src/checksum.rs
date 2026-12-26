@@ -22,7 +22,7 @@
 //! Verification is enforced, not informational. A superblock or group
 //! descriptor whose checksum does not match aborts the mount with
 //! `Error::BadChecksum`, as does an inode read through
-//! `Filesystem::read_inode_verified`, and extent and directory blocks are
+//! `BorrowedFilesystem::read_inode_verified`, and extent and directory blocks are
 //! checked as they are read. Every write recomputes the checksums of what it
 //! rewrites -- inodes in `finalize_inode_raw`, group descriptors and the
 //! superblock in `buffer_patch_bgd_counters` / `buffer_patch_sb_counters`,

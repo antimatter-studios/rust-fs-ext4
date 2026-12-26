@@ -18,7 +18,7 @@
 //!   in-memory copy and the next allocator scan would re-read stale
 //!   bytes from disk. A read-only mount's journal replay
 //!   (`journal_apply::replay_into_cache`) populates `pinned`; the
-//!   `Filesystem::replay_journal_if_dirty` hook calls `unpin_all`
+//!   `BorrowedFilesystem::replay_journal_if_dirty` hook calls `unpin_all`
 //!   when the journal has been checkpointed. A journaled commit pins
 //!   nothing: it checkpoints before returning, and its write-through
 //!   leaves clean entries (#328).
@@ -303,6 +303,112 @@ impl BlockDevice for CachedDevice {
 
     fn is_writable(&self) -> bool {
         self.inner.is_writable()
+    }
+
+    fn populate_cache(&self, block: u64, bytes: Vec<u8>) {
+        let mut state = self.state.lock().expect("cache mutex poisoned");
+        state.pin(block, bytes);
+    }
+
+    fn unpin_all(&self) {
+        let mut state = self.state.lock().expect("cache mutex poisoned");
+        state.unpin_all();
+    }
+
+    fn invalidate_cache(&self) -> Result<()> {
+        let mut state = self.state.lock().expect("cache mutex poisoned");
+        if !state.pinned.is_empty() {
+            return Err(crate::error::Error::Corrupt(
+                "cache contains uncheckpointed journal metadata",
+            ));
+        }
+        self.inner.invalidate_cache()?;
+        state.entries.clear();
+        Ok(())
+    }
+}
+
+/// LRU-cached `BlockDevice` over a device that lives for `'a`.
+///
+/// The same cache as [`CachedDevice`], for the borrowed mount path: the
+/// inner device is an `Arc<dyn BlockDevice + 'a>`, so an image borrowed
+/// from a caller is never copied (see `SliceDevice` and
+/// `BorrowedBorrowedFilesystem::open_slice`, #796). Writes are refused because
+/// borrowed slices are read-only; journal replay pins blocks here.
+pub struct BorrowedCachedDevice<'a> {
+    inner: std::sync::Arc<dyn BlockDevice + 'a>,
+    block_size: u32,
+    state: Mutex<CacheState>,
+}
+
+impl<'a> BorrowedCachedDevice<'a> {
+    pub fn new(
+        inner: std::sync::Arc<dyn BlockDevice + 'a>,
+        block_size: u32,
+        capacity: usize,
+    ) -> Self {
+        Self {
+            inner,
+            block_size,
+            state: Mutex::new(CacheState::new(capacity)),
+        }
+    }
+
+    pub fn stats(&self) -> (u64, u64) {
+        let s = self.state.lock().expect("cache mutex poisoned");
+        (s.hits, s.misses)
+    }
+
+    pub fn pinned_blocks(&self) -> usize {
+        let s = self.state.lock().expect("cache mutex poisoned");
+        s.pinned.len()
+    }
+}
+
+impl BlockDevice for BorrowedCachedDevice<'_> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let bs = self.block_size as u64;
+        let block = offset / bs;
+        let off_in_block = (offset % bs) as usize;
+        let len = buf.len();
+
+        if off_in_block + len <= bs as usize {
+            {
+                let mut state = self.state.lock().expect("cache mutex poisoned");
+                if let Some(blk) = state.get(block) {
+                    buf.copy_from_slice(&blk[off_in_block..off_in_block + len]);
+                    return Ok(());
+                }
+            }
+            let mut blk = vec![0u8; bs as usize];
+            self.inner.read_at(block * bs, &mut blk)?;
+            buf.copy_from_slice(&blk[off_in_block..off_in_block + len]);
+            let mut state = self.state.lock().expect("cache mutex poisoned");
+            state.put(block, blk);
+            return Ok(());
+        }
+
+        self.inner.read_at(offset, buf)?;
+        let state = self.state.lock().expect("cache mutex poisoned");
+        if state.pinned.is_empty() {
+            return Ok(());
+        }
+        let end = offset + len as u64;
+        for block in offset / bs..end.div_ceil(bs) {
+            let Some(img) = state.pinned.get(&block) else {
+                continue;
+            };
+            let block_start = block * bs;
+            let from = offset.max(block_start);
+            let to = end.min(block_start + bs);
+            buf[(from - offset) as usize..(to - offset) as usize]
+                .copy_from_slice(&img[(from - block_start) as usize..(to - block_start) as usize]);
+        }
+        Ok(())
+    }
+
+    fn size_bytes(&self) -> u64 {
+        self.inner.size_bytes()
     }
 
     fn populate_cache(&self, block: u64, bytes: Vec<u8>) {

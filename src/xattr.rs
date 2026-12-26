@@ -28,7 +28,7 @@
 
 use crate::block_io::BlockDevice;
 use crate::error::{Error, Result};
-use crate::fs::Filesystem;
+use crate::fs::BorrowedFilesystem;
 use crate::inode::Inode;
 
 /// Magic number at the start of an xattr region (in-inode or external block).
@@ -1007,7 +1007,7 @@ pub(crate) fn check_external_block(
 /// returns what is in it. See [`check_external_block`]: without it a block
 /// whose checksum fails still answers, with bytes that may be another
 /// attribute's or none at all.
-fn check_block_of(fs: &Filesystem, inode: &Inode) -> Result<()> {
+fn check_block_of(fs: &BorrowedFilesystem<'_>, inode: &Inode) -> Result<()> {
     if inode.file_acl == 0 {
         return Ok(());
     }
@@ -1054,7 +1054,7 @@ pub fn get(
 /// the wrong one — the failure is visible instead of plausible, which is
 /// the whole point.
 pub fn read_all_resolved(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     inode: &Inode,
     inode_raw: &[u8],
 ) -> Result<Vec<XattrEntry>> {
@@ -1084,7 +1084,11 @@ pub fn read_all_resolved(
 ///
 /// A name that is not UTF-8 is listed lossily, which names nothing on the
 /// volume; [`list_raw_names`] gives each name's exact bytes.
-pub fn list_names(fs: &Filesystem, inode: &Inode, inode_raw: &[u8]) -> Result<Vec<String>> {
+pub fn list_names(
+    fs: &BorrowedFilesystem<'_>,
+    inode: &Inode,
+    inode_raw: &[u8],
+) -> Result<Vec<String>> {
     Ok(names_of(fs, inode, inode_raw)?
         .into_iter()
         .map(|e| e.name)
@@ -1093,7 +1097,11 @@ pub fn list_names(fs: &Filesystem, inode: &Inode, inode_raw: &[u8]) -> Result<Ve
 
 /// [`list_names`] with each name's exact bytes, which need not be UTF-8
 /// (#541): what `fs_ext4_listxattr` hands back.
-pub fn list_raw_names(fs: &Filesystem, inode: &Inode, inode_raw: &[u8]) -> Result<Vec<Vec<u8>>> {
+pub fn list_raw_names(
+    fs: &BorrowedFilesystem<'_>,
+    inode: &Inode,
+    inode_raw: &[u8],
+) -> Result<Vec<Vec<u8>>> {
     Ok(names_of(fs, inode, inode_raw)?
         .into_iter()
         .map(|e| e.raw_name)
@@ -1101,7 +1109,11 @@ pub fn list_raw_names(fs: &Filesystem, inode: &Inode, inode_raw: &[u8]) -> Resul
 }
 
 /// Every entry of `inode`, EA-inode values left unread.
-fn names_of(fs: &Filesystem, inode: &Inode, inode_raw: &[u8]) -> Result<Vec<XattrEntry>> {
+fn names_of(
+    fs: &BorrowedFilesystem<'_>,
+    inode: &Inode,
+    inode_raw: &[u8],
+) -> Result<Vec<XattrEntry>> {
     check_block_of(fs, inode)?;
     read_all(
         fs.dev.as_ref(),
@@ -1115,7 +1127,7 @@ fn names_of(fs: &Filesystem, inode: &Inode, inode_raw: &[u8]) -> Result<Vec<Xatt
 /// One xattr by fully-qualified name, with an EA-inode value followed.
 /// See [`read_all_resolved`].
 pub fn get_resolved(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     inode: &Inode,
     inode_raw: &[u8],
     name: &str,
@@ -1126,7 +1138,7 @@ pub fn get_resolved(
 /// [`get_resolved`] for a name given as its exact bytes, which need not be
 /// UTF-8 (#541): matched against [`XattrEntry::raw_name`].
 pub fn get_resolved_raw(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     inode: &Inode,
     inode_raw: &[u8],
     name: &[u8],
@@ -1653,7 +1665,7 @@ mod hash_tests {
         };
         use super::sign_extending_entry_hash;
         use crate::block_io::FileDevice;
-        use crate::fs::Filesystem;
+        use crate::fs::{BorrowedFilesystem, Filesystem};
         use std::sync::Arc;
 
         /// Two attribute sets: one ordinary (with an empty value, a value
@@ -1706,7 +1718,7 @@ mod hash_tests {
 
         /// `(e_hash of each entry in on-disk order, h_hash)` of `path`'s
         /// external block.
-        fn block_hashes(fs: &Filesystem, path: &str) -> (Vec<u32>, u32, Vec<u8>) {
+        fn block_hashes(fs: &BorrowedFilesystem<'_>, path: &str) -> (Vec<u32>, u32, Vec<u8>) {
             let ino = fs.lookup_path_bytes(path.as_bytes()).unwrap();
             let inode = fs.read_inode_verified(ino).unwrap().0;
             assert_ne!(inode.file_acl, 0, "{path} has no external block");

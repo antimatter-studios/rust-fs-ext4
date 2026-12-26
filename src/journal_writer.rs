@@ -61,7 +61,7 @@
 
 use crate::block_io::BlockDevice;
 use crate::error::{Error, Result};
-use crate::fs::Filesystem;
+use crate::fs::BorrowedFilesystem;
 use crate::inode::Inode;
 use crate::jbd2::{self, JournalSuperblock, JBD2_MAGIC_NUMBER};
 use crate::transaction::Transaction;
@@ -123,7 +123,7 @@ impl JournalWriter {
     /// Flavor-aware: walks the journal inode's block tree via
     /// [`crate::indirect::map_logical_any`], so ext3 journals (legacy
     /// indirect block pointers) work the same as ext4 ones (extent tree).
-    pub fn open(fs: &Filesystem) -> Result<Option<Self>> {
+    pub fn open(fs: &BorrowedFilesystem<'_>) -> Result<Option<Self>> {
         let Some(jsb) = jbd2::read_superblock(fs)? else {
             return Ok(None);
         };
@@ -451,6 +451,7 @@ impl JournalWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::Filesystem;
 
     #[test]
     fn a_journal_must_fit_its_inode_and_the_device() {

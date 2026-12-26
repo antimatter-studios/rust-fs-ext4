@@ -20,7 +20,7 @@
 
 use crate::error::Result;
 use crate::extent;
-use crate::fs::Filesystem;
+use crate::fs::BorrowedFilesystem;
 use crate::indirect;
 use crate::inode::{Inode, InodeFlags};
 
@@ -61,7 +61,7 @@ impl VerifyReport {
 /// Costs: O(allocated_inodes + claimed_blocks). For test-fixture-sized
 /// images (single group, < 100 MiB) this is sub-millisecond. Multi-group
 /// volumes scale linearly with allocated content.
-pub fn verify(fs: &Filesystem) -> Result<VerifyReport> {
+pub fn verify(fs: &BorrowedFilesystem<'_>) -> Result<VerifyReport> {
     crate::fsck::refuse_bigalloc(fs)?;
     let mut report = VerifyReport::default();
 
@@ -113,7 +113,7 @@ pub fn verify(fs: &Filesystem) -> Result<VerifyReport> {
 // Phase 1: superblock
 // ---------------------------------------------------------------------------
 
-fn verify_superblock(fs: &Filesystem, r: &mut VerifyReport) {
+fn verify_superblock(fs: &BorrowedFilesystem<'_>, r: &mut VerifyReport) {
     let sb = &fs.sb;
 
     if sb.magic != crate::superblock::EXT4_MAGIC {
@@ -151,7 +151,7 @@ fn verify_superblock(fs: &Filesystem, r: &mut VerifyReport) {
 // Phase 2: BGDs
 // ---------------------------------------------------------------------------
 
-fn verify_bgds(fs: &Filesystem, r: &mut VerifyReport) {
+fn verify_bgds(fs: &BorrowedFilesystem<'_>, r: &mut VerifyReport) {
     let total = fs.sb.blocks_count;
     let bpg = fs.sb.blocks_per_group as u64;
     let ipg = fs.sb.inodes_per_group;
@@ -230,7 +230,7 @@ impl ClaimedBitmap {
     }
 }
 
-fn mark_metadata_blocks(fs: &Filesystem, claimed: &mut ClaimedBitmap) {
+fn mark_metadata_blocks(fs: &BorrowedFilesystem<'_>, claimed: &mut ClaimedBitmap) {
     // Block 0 (boot sector + first SB) is FS-owned. For 1 KiB blocks the
     // SB lives in block 1 too — also FS-owned.
     let bs = fs.sb.block_size();
@@ -277,7 +277,7 @@ fn mark_metadata_blocks(fs: &Filesystem, claimed: &mut ClaimedBitmap) {
 }
 
 fn walk_all_allocated_inodes(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     claimed: &mut ClaimedBitmap,
     r: &mut VerifyReport,
 ) -> Result<()> {
@@ -347,7 +347,7 @@ fn walk_all_allocated_inodes(
 /// Mark every block reachable from `inode`'s i_block region. Catches
 /// double-claims (set bit was already set → another inode beat us).
 fn walk_inode_block_tree(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     ino: u32,
     inode: &Inode,
     claimed: &mut ClaimedBitmap,
@@ -449,7 +449,7 @@ fn walk_inode_block_tree(
 }
 
 fn reconcile_with_bitmaps(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     claimed: &ClaimedBitmap,
     r: &mut VerifyReport,
 ) -> Result<()> {

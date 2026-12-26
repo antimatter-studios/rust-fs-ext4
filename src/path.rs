@@ -433,12 +433,14 @@ mod tests {
         use crate::bgd;
         use crate::block_io::FileDevice;
         use crate::extent;
-        use crate::fs::Filesystem;
+        use crate::fs::{BorrowedFilesystem, Filesystem};
         use std::sync::Arc;
 
         /// Build a read_inode closure that reads raw bytes via Filesystem and
         /// parses them through Inode::parse.
-        fn read_inode_fn(fs: &Filesystem) -> impl FnMut(u32) -> Result<Inode> + '_ {
+        fn read_inode_fn<'a>(
+            fs: &'a BorrowedFilesystem<'a>,
+        ) -> impl FnMut(u32) -> Result<Inode> + 'a {
             move |ino: u32| {
                 let (block, offset) = bgd::locate_inode(&fs.sb, &fs.groups, ino)?;
                 let block_data = fs.read_block(block)?;

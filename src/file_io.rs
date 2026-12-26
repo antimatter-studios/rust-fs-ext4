@@ -5,7 +5,7 @@
 
 use crate::error::{Error, Result};
 use crate::extent;
-use crate::fs::Filesystem;
+use crate::fs::BorrowedFilesystem;
 use crate::indirect;
 use crate::inline_data;
 use crate::inode::{Inode, InodeFlags};
@@ -48,7 +48,7 @@ pub fn refuse_encrypted_names(dir: &Inode) -> Result<()> {
 /// carry. Callers must use [`read_with_raw`] or [`read_inline`] instead;
 /// this function returns `Err(Corrupt)` on inline inodes.
 pub fn read(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     inode: &Inode,
     offset: u64,
     length: u64,
@@ -158,7 +158,7 @@ pub fn read(
 /// For inline-data files, callers should use [`read_all_with_raw`] to provide
 /// the raw inode bytes (needed to read the in-inode xattr region holding
 /// data overflow).
-pub fn read_all(fs: &Filesystem, inode: &Inode) -> Result<Vec<u8>> {
+pub fn read_all(fs: &BorrowedFilesystem<'_>, inode: &Inode) -> Result<Vec<u8>> {
     // A whole-file read materialises the file, so it cannot need more
     // memory than the filesystem has bytes. `inode.size` is
     // `join32(i_size_high, i_size_lo)` straight off the disk with
@@ -183,7 +183,11 @@ pub fn read_all(fs: &Filesystem, inode: &Inode) -> Result<Vec<u8>> {
 /// Read an inline-data file. Equivalent to `read_all` but for files with
 /// `EXT4_INLINE_DATA_FL` set — needs the raw on-disk inode bytes since the
 /// data overflow lives in the in-inode xattr region.
-pub fn read_inline(fs: &Filesystem, inode: &Inode, inode_raw: &[u8]) -> Result<Vec<u8>> {
+pub fn read_inline(
+    fs: &BorrowedFilesystem<'_>,
+    inode: &Inode,
+    inode_raw: &[u8],
+) -> Result<Vec<u8>> {
     refuse_encrypted(inode)?;
     inline_data::read_all(
         fs.dev.as_ref(),
@@ -198,7 +202,7 @@ pub fn read_inline(fs: &Filesystem, inode: &Inode, inode_raw: &[u8]) -> Result<V
 /// already have the raw inode bytes (and don't want to special-case inline
 /// at the call site).
 pub fn read_with_raw(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     inode: &Inode,
     inode_raw: &[u8],
     offset: u64,
@@ -230,7 +234,7 @@ pub fn read_with_raw(
 /// Inline-data files must use [`read_with_raw_verified`] (or the unverified
 /// `read_inline`) — extent verification is meaningless without an extent tree.
 pub fn read_verified(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     inode: &Inode,
     ino: u32,
     offset: u64,
@@ -338,9 +342,9 @@ pub fn read_verified(
 /// file is extent-backed and `fs.csum.enabled`). Inline-data files dispatch
 /// straight to `inline_data::read_range` — there's nothing to verify in that
 /// path beyond the inode itself, which the caller should already have read
-/// via `Filesystem::read_inode_verified`.
+/// via `BorrowedFilesystem::read_inode_verified`.
 pub fn read_with_raw_verified(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     inode: &Inode,
     inode_raw: &[u8],
     ino: u32,

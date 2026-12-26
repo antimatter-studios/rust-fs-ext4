@@ -59,7 +59,7 @@
 //! refused outright.
 
 use crate::error::{Error, Result};
-use crate::fs::Filesystem;
+use crate::fs::BorrowedFilesystem;
 use crate::inode::Inode;
 use crate::jbd2::{
     self, JournalSuperblock, JBD2_COMMIT_BLOCK, JBD2_DESCRIPTOR_BLOCK, JBD2_MAGIC_NUMBER,
@@ -144,7 +144,7 @@ fn sequence_after(a: u32, b: u32) -> bool {
 /// no revokes). Stops at the first block whose header is not a valid
 /// JBD2 block, or once a transaction's commit block has been processed and
 /// the sequence number rolls past what we expected.
-pub fn walk(fs: &Filesystem, jsb: &JournalSuperblock) -> Result<ReplayPlan> {
+pub fn walk(fs: &BorrowedFilesystem<'_>, jsb: &JournalSuperblock) -> Result<ReplayPlan> {
     let mut plan = ReplayPlan::default();
     if jsb.is_clean() {
         return Ok(plan);
@@ -326,7 +326,7 @@ fn try_parse_header(block: &[u8]) -> Option<JournalHeader> {
 /// Read one journal block (journal-relative block number) by resolving it
 /// through the journal inode's extent tree.
 fn read_journal_block(
-    fs: &Filesystem,
+    fs: &BorrowedFilesystem<'_>,
     jinode: &Inode,
     journal_block: u64,
     block_size: u64,

@@ -290,6 +290,7 @@ mod suites {
     mod nul_in_names;
     mod one_binary_on_path;
     mod one_kib_group_count;
+    mod open_from_slice;
     #[cfg(feature = "ffi")]
     mod oracle_debugfs;
     mod oracle_encoding;

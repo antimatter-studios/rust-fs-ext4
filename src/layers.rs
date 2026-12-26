@@ -13,7 +13,7 @@
 //! file layer uses is given a device whose writes fail.
 
 use crate::features::FsFlavor;
-use crate::fs::Filesystem;
+use crate::fs::{BorrowedFilesystem, Filesystem, SliceDevice};
 use crate::inode::{InodeFlags, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 use crate::salvage::{self as native, Ext4Salvage};
 use crate::superblock::{Superblock, SUPERBLOCK_OFFSET, SUPERBLOCK_SIZE};
@@ -119,7 +119,7 @@ pub struct Ext4Volume<S> {
     sb: Superblock,
     /// The mount the file layer reads through; `None` when the volume was
     /// opened for salvage and the mount refused it.
-    fs: Option<Filesystem>,
+    fs: Option<BorrowedFilesystem<'static>>,
     /// Why the mount refused, when it did.
     refusal: Option<String>,
 }
@@ -134,6 +134,7 @@ impl<S: BlockRead + 'static> Ext4Volume<S> {
             .ok_or(LayerError::Salvage(native::SalvageError::NoGeometry))?;
         let mounted = if chosen.group == 0 && chosen.is_sound() {
             Filesystem::mount(Arc::new(ReadOnlySource(source.clone())))
+                .map(BorrowedFilesystem::from)
         } else {
             Err(crate::Error::Corrupt(
                 "the primary superblock is damaged; the geometry came from a backup",
@@ -166,61 +167,206 @@ impl<S: BlockRead + 'static> Ext4Volume<S> {
 
     /// The crate's own mount, for what the layers do not cover; `None` on a
     /// volume opened for salvage whose mount was refused.
-    pub fn filesystem(&self) -> Option<&Filesystem> {
+    pub fn filesystem(&self) -> Option<&BorrowedFilesystem<'static>> {
         self.fs.as_ref()
-    }
-
-    fn fs(&self) -> Result<&Filesystem, LayerError> {
-        self.fs
-            .as_ref()
-            .ok_or(LayerError::Api(ApiError::Unsupported(
-                "the namespace of a volume whose mount was refused",
-            )))
-    }
-
-    fn block_size(&self) -> u64 {
-        u64::from(self.sb.block_size())
     }
 }
 
-impl<S: BlockRead + 'static> VolumeAPI for Ext4Volume<S> {
+/// An ext2, ext3 or ext4 volume opened over a borrowed `&[u8]` (#796).
+///
+/// The three layers over [`SliceDevice`], reading the image where it is:
+/// nothing is copied, and the lifetime keeps the volume from outliving the
+/// bytes. Use [`BorrowedExt4Volume::open_slice`] or
+/// [`BorrowedExt4Volume::mount_slice`] to build one.
+pub struct BorrowedExt4Volume<'a> {
+    source: Arc<SliceDevice<'a>>,
+    chosen: native::SuperblockCopy,
+    sb: Superblock,
+    fs: Option<BorrowedFilesystem<'a>>,
+    refusal: Option<String>,
+}
+
+impl<'a> BorrowedExt4Volume<'a> {
+    fn build(source: SliceDevice<'a>, mount_required: bool) -> Result<Self, LayerError> {
+        let source = Arc::new(source);
+        let chosen = native::find_superblock(&*source)?;
+        let sb = chosen
+            .superblock
+            .clone()
+            .ok_or(LayerError::Salvage(native::SalvageError::NoGeometry))?;
+        let mounted = if chosen.group == 0 && chosen.is_sound() {
+            BorrowedFilesystem::mount_borrowed(Arc::new(ReadOnlySource(source.clone())))
+        } else {
+            Err(crate::Error::Corrupt(
+                "the primary superblock is damaged; the geometry came from a backup",
+            ))
+        };
+        let (fs, refusal) = match mounted {
+            Ok(fs) => (Some(fs), None),
+            Err(error) if mount_required => return Err(error.into()),
+            Err(error) => (None, Some(error.to_string())),
+        };
+        Ok(Self {
+            source,
+            chosen,
+            sb,
+            fs,
+            refusal,
+        })
+    }
+
+    /// Open the three layers over an ext4 image held in memory.
+    pub fn open_slice(bytes: &'a [u8]) -> Result<Self, LayerError> {
+        Self::build(SliceDevice::new(bytes), true)
+    }
+
+    /// Open for salvage, keeping the namespace only when the mount accepts
+    /// the volume.
+    pub fn open_slice_for_salvage(bytes: &'a [u8]) -> Result<Self, LayerError> {
+        Self::build(SliceDevice::new(bytes), false)
+    }
+
+    /// [`BorrowedExt4Volume::open_slice`] under the mount spelling.
+    pub fn mount_slice(bytes: &'a [u8]) -> Result<Self, LayerError> {
+        Self::open_slice(bytes)
+    }
+
+    /// The superblock copy the geometry came from.
+    pub fn chosen_superblock(&self) -> &native::SuperblockCopy {
+        &self.chosen
+    }
+
+    /// The borrowed device, shared.
+    pub fn source_arc(&self) -> &Arc<SliceDevice<'a>> {
+        &self.source
+    }
+
+    /// The crate's own mount, for what the layers do not cover.
+    pub fn filesystem(&self) -> Option<&BorrowedFilesystem<'a>> {
+        self.fs.as_ref()
+    }
+}
+
+/// Everything the layer trait implementations need from a volume, so the
+/// owned [`Ext4Volume`] and the borrowed [`BorrowedExt4Volume`] share one
+/// set of implementations.
+trait VolumeAccess {
+    type Source: BlockRead;
+
+    fn source_arc(&self) -> &Arc<Self::Source>;
+    fn sb(&self) -> &Superblock;
+    fn fs_opt(&self) -> Option<&BorrowedFilesystem<'_>>;
+    fn refusal(&self) -> Option<&str>;
+    fn build_from_source(source: Self::Source, mount_required: bool) -> Result<Self, LayerError>
+    where
+        Self: Sized;
+
+    fn source_ref(&self) -> &dyn BlockRead {
+        &**self.source_arc()
+    }
+
+    fn fs(&self) -> Result<&BorrowedFilesystem<'_>, LayerError> {
+        self.fs_opt().ok_or(LayerError::Api(ApiError::Unsupported(
+            "the namespace of a volume whose mount was refused",
+        )))
+    }
+
+    fn block_size(&self) -> u64 {
+        u64::from(self.sb().block_size())
+    }
+}
+
+impl<S: BlockRead + 'static> VolumeAccess for Ext4Volume<S> {
+    type Source = S;
+
+    fn source_arc(&self) -> &Arc<S> {
+        &self.source
+    }
+
+    fn sb(&self) -> &Superblock {
+        &self.sb
+    }
+
+    fn fs_opt(&self) -> Option<&BorrowedFilesystem<'_>> {
+        self.fs.as_ref()
+    }
+
+    fn refusal(&self) -> Option<&str> {
+        self.refusal.as_deref()
+    }
+
+    fn build_from_source(source: S, mount_required: bool) -> Result<Self, LayerError> {
+        Self::build(source, mount_required)
+    }
+}
+
+impl<'a> VolumeAccess for BorrowedExt4Volume<'a> {
+    type Source = SliceDevice<'a>;
+
+    fn source_arc(&self) -> &Arc<SliceDevice<'a>> {
+        &self.source
+    }
+
+    fn sb(&self) -> &Superblock {
+        &self.sb
+    }
+
+    fn fs_opt(&self) -> Option<&BorrowedFilesystem<'_>> {
+        self.fs.as_ref()
+    }
+
+    fn refusal(&self) -> Option<&str> {
+        self.refusal.as_deref()
+    }
+
+    fn build_from_source(
+        source: SliceDevice<'a>,
+        mount_required: bool,
+    ) -> Result<Self, LayerError> {
+        Self::build(source, mount_required)
+    }
+}
+
+macro_rules! impl_volume_api {
+    ([$($generics:tt)*] $ty:ty) => {
+        impl<$($generics)*> VolumeAPI for $ty {
     type Error = LayerError;
     type Superblock = Superblock;
 
     fn format(&self) -> &'static str {
-        FsFlavor::detect(self.sb.feature_compat, self.sb.feature_incompat).name()
+        FsFlavor::detect(self.sb().feature_compat, self.sb().feature_incompat).name()
     }
 
     fn size_bytes(&self) -> u64 {
-        let declared = self.sb.filesystem_bytes().unwrap_or(u64::MAX);
-        self.source.size_bytes().min(declared)
+        let declared = self.sb().filesystem_bytes().unwrap_or(u64::MAX);
+        self.source_ref().size_bytes().min(declared)
     }
 
     fn read_volume_bytes(&self, offset: u64, output: &mut [u8]) -> Result<(), LayerError> {
         check_bounds(offset, output.len(), self.size_bytes())?;
-        self.source.read_at(offset, output)?;
+        self.source_ref().read_at(offset, output)?;
         Ok(())
     }
 
     fn geometry(&self) -> Result<Geometry, LayerError> {
-        let label = self.sb.volume_name.trim_end_matches('\0').to_string();
+        let label = self.sb().volume_name.trim_end_matches('\0').to_string();
         Ok(Geometry {
             sector_size: 512,
             allocation_unit: self.block_size(),
-            allocation_units: self.sb.blocks_count,
-            declared_bytes: self.sb.filesystem_bytes().unwrap_or(u64::MAX),
-            layout: Some(block_layout(&self.sb)),
+            allocation_units: self.sb().blocks_count,
+            declared_bytes: self.sb().filesystem_bytes().unwrap_or(u64::MAX),
+            layout: Some(block_layout(self.sb())),
             label: (!label.is_empty()).then_some(label),
-            serial: Some(uuid_text(&self.sb.uuid)),
+            serial: Some(uuid_text(&self.sb().uuid)),
         })
     }
 
     fn superblock(&self) -> Result<Superblock, LayerError> {
-        Ok(self.sb.clone())
+        Ok(self.sb().clone())
     }
 
     fn superblocks(&self) -> Result<Vec<SuperblockCopy<Superblock>>, LayerError> {
-        Ok(native::superblock_copies(&*self.source, &self.sb)
+        Ok(native::superblock_copies(self.source_ref(), self.sb())
             .into_iter()
             .enumerate()
             .map(|(copy, found)| SuperblockCopy {
@@ -235,15 +381,15 @@ impl<S: BlockRead + 'static> VolumeAPI for Ext4Volume<S> {
     fn support(&self) -> Result<VolumeSupport, LayerError> {
         let mut unsupported = Vec::new();
         if let Err(error) =
-            crate::features::check_mountable(self.sb.feature_incompat, self.sb.feature_ro_compat)
+            crate::features::check_mountable(self.sb().feature_incompat, self.sb().feature_ro_compat)
         {
             unsupported.push(error.to_string());
         }
-        if let Some(refusal) = &self.refusal {
+        if let Some(refusal) = self.refusal() {
             unsupported.push(format!("the namespace: {refusal}"));
         }
         Ok(VolumeSupport {
-            files: self.fs.is_some(),
+            files: self.fs_opt().is_some(),
             salvage: Capabilities {
                 missing: Vec::new(),
             },
@@ -254,17 +400,24 @@ impl<S: BlockRead + 'static> VolumeAPI for Ext4Volume<S> {
     fn health(&self) -> Result<VolumeHealth, LayerError> {
         // Quick: the superblocks, descriptor tables and root directory.
         // Every inode is the damage report's (PrimitiveAPI::salvage).
-        let findings = Ext4Salvage::from_superblock(self.sb.clone())
-            .quick_damage(&*self.source)
+        let findings = Ext4Salvage::from_superblock(self.sb().clone())
+            .quick_damage(self.source_ref())
             .into_iter()
             .map(damage)
             .collect();
         Ok(VolumeHealth::from_findings(findings))
     }
-}
 
-impl<S: BlockRead + 'static> OpenVolume for Ext4Volume<S> {
-    type Source = S;
+        }
+    };
+}
+impl_volume_api!([S: BlockRead + 'static] Ext4Volume<S>);
+impl_volume_api!(['a] BorrowedExt4Volume<'a>);
+
+macro_rules! impl_open_volume {
+    ([$($generics:tt)*] $ty:ty, $source:ty) => {
+        impl<$($generics)*> OpenVolume for $ty {
+    type Source = $source;
 
     fn probe(source: &dyn BlockRead) -> Result<Probe, fs_core::Error> {
         let mut raw = vec![0u8; SUPERBLOCK_SIZE];
@@ -299,14 +452,19 @@ impl<S: BlockRead + 'static> OpenVolume for Ext4Volume<S> {
         })
     }
 
-    fn open(source: S) -> Result<Self, LayerError> {
-        Self::build(source, true)
+    fn open(source: $source) -> Result<Self, LayerError> {
+        <Self as VolumeAccess>::build_from_source(source, true)
     }
 
-    fn open_for_salvage(source: S) -> Result<Self, LayerError> {
-        Self::build(source, false)
+    fn open_for_salvage(source: $source) -> Result<Self, LayerError> {
+        <Self as VolumeAccess>::build_from_source(source, false)
     }
+
+        }
+    };
 }
+impl_open_volume!([S: BlockRead + 'static] Ext4Volume<S>, S);
+impl_open_volume!(['a] BorrowedExt4Volume<'a>, SliceDevice<'a>);
 
 /// A guess at where a usable superblock is, for a volume whose own copies
 /// are gone or disagree: a byte offset holding 1024 bytes that parse as an
@@ -324,7 +482,9 @@ pub struct Ext4Hypothesis {
     pub sound: bool,
 }
 
-impl<S: BlockRead + 'static> PrimitiveAPI for Ext4Volume<S> {
+macro_rules! impl_primitive_api {
+    ([$($generics:tt)*] $ty:ty) => {
+        impl<$($generics)*> PrimitiveAPI for $ty {
     type Adapter = Ext4Adapter;
     type Hypothesis = Ext4Hypothesis;
 
@@ -332,7 +492,7 @@ impl<S: BlockRead + 'static> PrimitiveAPI for Ext4Volume<S> {
     /// the layout's copies, then the default backup groups at every block
     /// size, sound ones first.
     fn hypotheses(&self) -> Result<Vec<Ext4Hypothesis>, SalvageError> {
-        let source = &*self.source;
+        let source = self.source_ref();
         let mut found: Vec<Ext4Hypothesis> = Vec::new();
         let mut push = |copy: native::SuperblockCopy| {
             if copy.superblock.is_some() && !found.iter().any(|h| h.offset == copy.location.offset)
@@ -344,7 +504,7 @@ impl<S: BlockRead + 'static> PrimitiveAPI for Ext4Volume<S> {
                 });
             }
         };
-        for copy in native::superblock_copies(source, &self.sb) {
+        for copy in native::superblock_copies(source, self.sb()) {
             push(copy);
         }
         for copy in native::probe_backup_copies(source) {
@@ -355,27 +515,27 @@ impl<S: BlockRead + 'static> PrimitiveAPI for Ext4Volume<S> {
     }
 
     fn adapter_with(&self, hypothesis: &Ext4Hypothesis) -> Result<Ext4Adapter, SalvageError> {
-        let copy = native::read_superblock_at(&*self.source, hypothesis.group, hypothesis.offset);
+        let copy = native::read_superblock_at(self.source_ref(), hypothesis.group, hypothesis.offset);
         copy.superblock
             .map(Ext4Adapter::new)
             .ok_or(SalvageError::NoGeometry)
     }
 
     fn source(&self) -> &dyn BlockRead {
-        &*self.source
+        self.source_ref()
     }
 
     fn adapter(&self) -> Result<Ext4Adapter, SalvageError> {
         Ok(Ext4Adapter {
-            salvage: Ext4Salvage::from_superblock(self.sb.clone()),
+            salvage: Ext4Salvage::from_superblock(self.sb().clone()),
         })
     }
 
     fn structures(&self) -> Result<Vec<Structure>, SalvageError> {
-        let source = &*self.source;
+        let source = self.source_ref();
         let block_size = self.block_size();
         let mut found = Vec::new();
-        for (copy, sb) in native::superblock_copies(source, &self.sb)
+        for (copy, sb) in native::superblock_copies(source, self.sb())
             .into_iter()
             .enumerate()
         {
@@ -391,12 +551,12 @@ impl<S: BlockRead + 'static> PrimitiveAPI for Ext4Volume<S> {
                 integrity: integrity(sb.integrity),
             });
         }
-        let tables = native::descriptor_table_copies(&self.sb);
-        let inode_table_blocks = (u64::from(self.sb.inodes_per_group)
-            * u64::from(self.sb.inode_size))
+        let tables = native::descriptor_table_copies(self.sb());
+        let inode_table_blocks = (u64::from(self.sb().inodes_per_group)
+            * u64::from(self.sb().inode_size))
         .div_ceil(block_size);
         for copy in 0..tables {
-            for record in native::group_descriptors(source, &self.sb, copy) {
+            for record in native::group_descriptors(source, self.sb(), copy) {
                 found.push(Structure {
                     name: format!("group descriptor {}", record.group),
                     role: StructureRole::RecordTable,
@@ -441,7 +601,7 @@ impl<S: BlockRead + 'static> PrimitiveAPI for Ext4Volume<S> {
                 }
             }
         }
-        if let Ok(journal) = native::scan_journal(source, &self.sb) {
+        if let Ok(journal) = native::scan_journal(source, self.sb()) {
             if let Some(location) = journal.superblock_location {
                 found.push(Structure {
                     name: "journal superblock".to_string(),
@@ -458,9 +618,16 @@ impl<S: BlockRead + 'static> PrimitiveAPI for Ext4Volume<S> {
         }
         Ok(found)
     }
-}
 
-impl<S: BlockRead + 'static> FileAPI for Ext4Volume<S> {
+        }
+    };
+}
+impl_primitive_api!([S: BlockRead + 'static] Ext4Volume<S>);
+impl_primitive_api!(['a] BorrowedExt4Volume<'a>);
+
+macro_rules! impl_file_api {
+    ([$($generics:tt)*] $ty:ty) => {
+        impl<$($generics)*> FileAPI for $ty {
     type Node = u32;
 
     fn root(&self) -> Result<u32, LayerError> {
@@ -547,7 +714,12 @@ impl<S: BlockRead + 'static> FileAPI for Ext4Volume<S> {
     fn read_link(&self, link: &u32) -> Result<Vec<u8>, LayerError> {
         Ok(self.fs()?.read_link_ino(*link)?)
     }
+
+        }
+    };
 }
+impl_file_api!([S: BlockRead + 'static] Ext4Volume<S>);
+impl_file_api!(['a] BorrowedExt4Volume<'a>);
 
 /// The ext4 part of a candidate: what the inode or superblock copy says.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
