@@ -262,6 +262,7 @@ mod suites {
     mod layers_conformance;
     mod layers_fixtures;
     mod layers_oracle;
+    mod layers_stale_dir;
     mod lazy_replay_reloads_state;
     mod lazy_write_over_kernel_log;
     mod leading_hole_deep_tree;
