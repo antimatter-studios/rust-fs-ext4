@@ -163,7 +163,14 @@ fn indirect_spawns(text: &str) -> Vec<String> {
 /// neither itself: the harness is spoken to in one place (the support
 /// crate), so there is one answer to "is the VM up", one place that
 /// boots it, and no test that mounts anything on the machine running it.
-const HARNESS: [&str; 6] = ["vagrant", "ssh", "mount", "umount", "losetup", "vm.sh"];
+const HARNESS: [&str; 6] = [
+    "qemu-system-x86_64",
+    "ssh",
+    "mount",
+    "umount",
+    "losetup",
+    "vm.sh",
+];
 
 /// Places in `text` that spawn one of those.
 fn harness_spawns(text: &str) -> Vec<String> {
