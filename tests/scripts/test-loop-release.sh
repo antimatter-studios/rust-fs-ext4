@@ -28,10 +28,14 @@ set_clock() {
 loop_identity() {
     [ "$now_ms" -ge "$released_ms" ] || echo "8:1 42"
 }
+loop_holders() {
+    [ -z "$holder_note" ] || echo "$holder_note"
+}
 
 # run MILLISECONDS: a device released that long after the wait began.
 run() {
     released_ms="$1"
+    holder_note="${2:-}"
     now_ms=0
     set_clock
     said="$(wait_for_loop_release /dev/loop7 "8:1 42" 2>&1)"
@@ -57,6 +61,13 @@ run 999999999
 [ "$status" = 1 ] || fail "never released: status $status, wanted 1"
 [[ "$said" == *"/dev/loop7"*"still attached after 65.0 s"* ]] ||
     fail "never released: wanted 'still attached after 65.0 s', said: $said"
+[[ "$said" == *"no guest process's mount table or open fd names /dev/loop7"* ]] ||
+    fail "never released: wanted the absence of holders reported, said: $said"
+
+run 999999999 "process 42 (sleep) has /dev/loop7 in its mount table"
+[ "$status" = 1 ] || fail "held open: status $status, wanted 1"
+[[ "$said" == *"held by: process 42 (sleep) has /dev/loop7 in its mount table"* ]] ||
+    fail "held open: wanted the holder reported, said: $said"
 
 [ "$fails" = 0 ] || exit 1
 echo "PASS  a loop device left attached is reported as released late or not at all"

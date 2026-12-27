@@ -507,6 +507,32 @@ identity=""
 loop_identity() {{
     losetup --list --noheadings --raw --output BACK-MAJ:MIN,BACK-INO "$1" 2>/dev/null || true
 }}
+loop_holders() {{
+    local loop="$1" f pid comm target count=0
+    for f in /proc/[0-9]*/mountinfo; do
+        [ -r "$f" ] || continue
+        tr ' ' '\n' < "$f" 2>/dev/null | grep -qxF -- "$loop" || continue
+        pid="${{f#/proc/}}"
+        pid="${{pid%/mountinfo}}"
+        comm="$(cat "/proc/$pid/comm" 2>/dev/null || echo '?')"
+        echo "process $pid ($comm) has $loop in its mount table"
+        count=$((count + 1))
+        [ "$count" -lt 5 ] || {{ echo "more holders omitted"; return; }}
+    done
+    for f in /proc/[0-9]*/fd/*; do
+        target="$(readlink "$f" 2>/dev/null)" || continue
+        case "$target" in
+            "$loop"|"$loop "*|*"$backing"*)
+                pid="${{f#/proc/}}"
+                pid="${{pid%/fd/*}}"
+                comm="$(cat "/proc/$pid/comm" 2>/dev/null || echo '?')"
+                echo "process $pid ($comm) has $f -> $target"
+                count=$((count + 1))
+                [ "$count" -lt 5 ] || {{ echo "more holders omitted"; return; }}
+                ;;
+        esac
+    done
+}}
 {loop_release}
 finish() {{
     code=$?
