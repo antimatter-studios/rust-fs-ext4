@@ -629,7 +629,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 The test contract is a set of chore tasks, and CI runs exactly these:
 
 ```sh
-export FLTH_ENGINE=qemu
 chore siblings      # ../rust-fs-core and ../fs-linux-test-harness at their pinned refs
 chore tools         # what the HOST needs: ripgrep and QEMU with KVM/HVF
 chore fixtures      # build test-disks/*.img (kernel-made, in the harness VM)

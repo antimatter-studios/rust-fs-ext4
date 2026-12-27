@@ -18,12 +18,11 @@ test-disks/[0-9]*/
 test-disks/test-run/
 !test-disks/.gitkeep
 
-# Cross-validator scratch areas (lwext4 source tree, Vagrant per-VM state).
-# Both are produced by scripts/cross-validate-lwext4.sh and `vagrant up`
-# inside tests/vagrant/freebsd/. Re-runnable, never in source control.
+# Cross-validator scratch areas (lwext4 source tree and QEMU state).
+# Produced by scripts/cross-validate-lwext4.sh. Re-runnable, never in source
+# control.
 .lwext4/
 .qemu/
-**/.vagrant/
 .claude/
 
 # fs-linux-test-harness shared directory (the fixture builder's images on

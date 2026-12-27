@@ -3,8 +3,8 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
-if git grep -ni vagrant -- .github chores.yml scripts fs-linux-test-harness.toml; then
-    echo "FAIL  the guest workflow or tooling still refers to Vagrant" >&2
+if git grep -ni vagrant -- . ':!CHANGELOG.md' ':!tests/scripts/test-qemu-engine.sh'; then
+    echo "FAIL  the tree still refers to the retired Vagrant engine" >&2
     exit 1
 else
     status=$?

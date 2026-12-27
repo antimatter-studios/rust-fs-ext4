@@ -351,6 +351,8 @@ vars:
   # latest: follow the harness's moving `latest` tag, which each harness
   # release moves to itself (owner policy, 2026-12-04). The install-virtiofsd
   # action refs in .github/workflows say @latest too.
+  # v0.17.0 is the QEMU-only release: the retired second engine is gone,
+  # FLTH_ENGINE defaults to qemu and refuses any other value.
   LINUX_HARNESS_REF: latest
 
 # The harness's consumer tasks, as `chore vm:<task>`. OPTIONAL because the
