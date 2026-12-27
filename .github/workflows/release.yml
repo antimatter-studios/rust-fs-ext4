@@ -97,9 +97,10 @@ jobs:
   # its own copy of all of that, and the family's copies drifted.
   #
   # Pinned to a commit SHA: the called workflow runs with the grants below, and
-  # a tag can be moved. The SHA is core's v0.7.2 tag: every job, each package
-  # leg included, takes its runner from its own gate, and it adds the
-  # linux-arm64 leg (rust-fs-core#618). core-ref
+  # a tag can be moved. The SHA is core's v0.8.0 tag: every job, each package
+  # leg included, takes its runner from its own gate, the release is published
+  # only after every asset is stored, and it adds the linux-arm64 leg
+  # (rust-fs-core#618). core-ref
   # is the tag chores.yml pins the sibling to, and toolchain the one
   # rust-toolchain.toml pins; tests/ci_profile.rs holds all three to that.
   #
@@ -113,7 +114,7 @@ jobs:
       contents: write
       id-token: write
       attestations: write
-    uses: antimatter-studios/rust-fs-core/.github/workflows/release-cli.yml@f0d455ca5b064e7c329eef781f7fc11be81eb161 # v0.7.2
+    uses: antimatter-studios/rust-fs-core/.github/workflows/release-cli.yml@95594bd352781e0429f8bf0a969a9d3f6b7147be # v0.8.0
     with:
       core-ref: latest
       toolchain: 1.95.0
