@@ -95,6 +95,17 @@ fn a_root_whose_dx_tail_looks_like_a_dirent_tail_takes_creates_and_unlinks() {
     e2fsck_clean(&image, "as built");
 
     let fs = Filesystem::mount(Arc::new(FileDevice::open_rw(&image).unwrap())).unwrap();
+    // `..` is only in the index root, so finding it reads that block.
+    let mut read = |ino| fs.read_inode_verified(ino).map(|(inode, _)| inode);
+    let parent = fs_ext4::path::lookup_with_csum(
+        fs.dev.as_ref(),
+        &fs.sb,
+        &mut read,
+        "/..",
+        &fs.csum,
+    )
+    .expect("`..` of an indexed directory");
+    assert_eq!(parent, 2, "the root's parent is the root");
     fs.apply_create("/new.txt", 0o644).expect("create");
     fs.apply_pwrite("/new.txt", 0, b"hello").expect("write");
     fs.apply_unlink("/new.txt").expect("unlink the new file");

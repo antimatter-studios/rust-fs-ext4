@@ -199,7 +199,24 @@ fn find_entry_linear(
         // The first block of an indexed dir is the dx_root and *cannot* be
         // parsed as linear entries (its contents after "." and ".." are
         // dx_entry records, not dir entries). Skip parse errors there.
-        match dir::parse_block_verified(&block, has_filetype, dir_ino, gen, csum) {
+        //
+        // It carries a dx_tail, not a directory-block tail. The dx_tail's
+        // reserved word can still hold the bytes of the directory-block tail
+        // the block had before it was indexed (#233), so its shape does not
+        // say which checksum it has. Verified as a directory block it was
+        // refused, and skipped, and `..` was not found.
+        let is_root = logical == 0 && (dir_inode.flags & InodeFlags::INDEX.bits()) != 0;
+        let parsed = if is_root {
+            if csum.verify_dx_tail(dir_ino, gen, &block, 32) == Some(false) {
+                return Err(Error::BadChecksum {
+                    what: "htree index block",
+                });
+            }
+            dir::parse_block(&block, has_filetype)
+        } else {
+            dir::parse_block_verified(&block, has_filetype, dir_ino, gen, csum)
+        };
+        match parsed {
             Ok(entries) => {
                 for entry in entries {
                     if entry.name == name {
@@ -207,7 +224,7 @@ fn find_entry_linear(
                     }
                 }
             }
-            Err(_) if logical == 0 && (dir_inode.flags & InodeFlags::INDEX.bits()) != 0 => {
+            Err(_) if is_root => {
                 // dx_root in an indexed dir — only "." and ".." matter here,
                 // and find_entry_htree already handled the indexed path.
                 continue;
@@ -425,6 +442,76 @@ mod tests {
     fn split_path_keeps_bytes_that_are_not_utf8() {
         let parts: Vec<&[u8]> = split_path(b"/d\xff/caf\xe9.txt").collect();
         assert_eq!(parts, vec![&b"d\xff"[..], b"caf\xe9.txt"]);
+    }
+
+    /// The index root of a directory that was linear before it was indexed
+    /// keeps the old directory-block tail's bytes in `dx_tail.dt_reserved`
+    /// (#233). `.` and `..` are only in that block, and both are found; a
+    /// root whose own checksum is wrong is refused, not skipped.
+    #[test]
+    fn dot_and_dotdot_are_found_in_an_index_root_with_a_dirent_shaped_tail() {
+        use crate::fs::Filesystem;
+        const BS: usize = 4096;
+        let dev = crate::test_image::ImageDev::new("dotdot-dx-root", 16 << 20);
+        crate::mkfs::format_filesystem_with_flavor(
+            dev.as_ref(),
+            None,
+            Some([7; 16]),
+            16 << 20,
+            BS as u32,
+            crate::features::FsFlavor::Ext4,
+        )
+        .unwrap();
+        let fs = Filesystem::mount(dev.clone()).unwrap();
+        assert!(fs.csum.enabled, "the volume has no metadata_csum");
+        let ino = fs.apply_mkdir("/d", 0o755).unwrap();
+        let (mut inode, _) = fs.read_inode_verified(ino).unwrap();
+        let phys = fs.map_inode_logical(&inode, 0).unwrap().unwrap();
+
+        // `.` and `..`, then the dx_root's own fields: one index entry and
+        // room for as many as fit before the 8-byte dx_tail.
+        let mut root = vec![0u8; BS];
+        root[..12].copy_from_slice(&fs.read_block(phys).unwrap()[..12]);
+        root[12..16].copy_from_slice(&EXT4_ROOT_INODE.to_le_bytes());
+        root[16..18].copy_from_slice(&(BS as u16 - 12).to_le_bytes());
+        root[18..22].copy_from_slice(&[2, 2, b'.', b'.']);
+        root[28] = 1; // hash version: half_md4
+        root[29] = 8; // info length
+        let limit = (BS - 32 - 8) / 8;
+        root[32..34].copy_from_slice(&(limit as u16).to_le_bytes());
+        root[34..36].copy_from_slice(&1u16.to_le_bytes());
+        root[36..40].copy_from_slice(&1u32.to_le_bytes());
+        root[BS - 8..BS - 4].copy_from_slice(&[0x0c, 0x00, 0x00, 0xde]);
+        assert!(fs.csum.patch_dx_tail(ino, inode.generation, &mut root, 32));
+        assert!(
+            dir::has_csum_tail(&root),
+            "the root does not end in a dirent-tail shape, so this tests nothing"
+        );
+        inode.flags |= InodeFlags::INDEX.bits();
+
+        let find = |block: &[u8], name: &[u8]| {
+            fs.dev.write_at(phys * BS as u64, block).unwrap();
+            find_entry_linear(
+                fs.dev.as_ref(),
+                &fs.sb,
+                ino,
+                &inode,
+                name,
+                true,
+                BS as u32,
+                &fs.csum,
+            )
+        };
+        assert_eq!(find(&root, b".").unwrap(), ino);
+        assert_eq!(find(&root, b"..").unwrap(), EXT4_ROOT_INODE);
+        assert!(matches!(find(&root, b"absent"), Err(Error::NotFound)));
+
+        root[BS - 1] ^= 1;
+        let refused = find(&root, b"..");
+        assert!(
+            matches!(refused, Err(Error::BadChecksum { .. })),
+            "a root with a wrong index checksum: {refused:?}"
+        );
     }
 
     /// Tests that read a fixture from `test-disks/` (`chore fixtures`).
