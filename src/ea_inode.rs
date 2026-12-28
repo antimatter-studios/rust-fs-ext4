@@ -174,6 +174,82 @@ mod tests {
         }
     }
 
+    /// A value whose length is bloated on disk is refused before the body
+    /// is materialised, and a legitimate value at the xattr ceiling still
+    /// reads back intact.
+    mod bounded_value {
+        use super::*;
+        use crate::error::Error;
+        use crate::fs::{BlockBuffer, Filesystem};
+        use crate::test_image::ImageDev;
+
+        const BS: u32 = 1024;
+        const VOL: u64 = 4 * 1024 * 1024;
+        /// Linux caps an extended attribute value at 64 KiB.
+        const LIMIT: usize = 64 * 1024;
+
+        /// A formatted volume holding one extent-backed EA inode whose
+        /// file body is `size` bytes of deterministic data.
+        fn volume_with_extent_ea_inode(size: usize) -> (Filesystem, u32) {
+            let dev = ImageDev::new("ea-inode-extent", VOL);
+            crate::mkfs::format_filesystem(dev.as_ref(), None, None, VOL, BS).expect("format");
+            let fs = Filesystem::mount(dev).expect("mount");
+            let ino = fs.apply_create("/value", 0o644).expect("create");
+            let data: Vec<u8> = (0..size)
+                .map(|i| (i as u8).wrapping_mul(37).wrapping_add(11))
+                .collect();
+            fs.apply_pwrite("/value", 0, &data).expect("write");
+
+            let (inode, mut raw) = fs.read_inode_verified(ino).expect("read inode");
+            let flags = u32::from_le_bytes(
+                raw[crate::inode::OFF_FLAGS..crate::inode::OFF_FLAGS + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            raw[crate::inode::OFF_FLAGS..crate::inode::OFF_FLAGS + 4]
+                .copy_from_slice(&(flags | InodeFlags::EA_INODE.bits()).to_le_bytes());
+            let mut buf = BlockBuffer::new(fs.sb.block_size());
+            fs.finalize_inode_raw(ino, inode.generation, &mut raw)
+                .expect("finalize");
+            fs.buffer_write_inode(&mut buf, ino, &raw).expect("write");
+            fs.commit_block_buffer(buf).expect("commit");
+            (fs, ino)
+        }
+
+        /// The defect: nothing bounds `e_value_size` (or the EA inode's
+        /// `i_size`) by the 64 KiB xattr limit or a sane cap, so a crafted
+        /// image makes a size probe allocate and zero-fill the declared
+        /// length -- up to nearly 4 GiB -- before returning.
+        #[test]
+        fn an_ea_inode_larger_than_the_xattr_limit_is_refused() {
+            let declared = 2 * LIMIT;
+            let (fs, ino) = volume_with_extent_ea_inode(declared);
+            match read_value_inode(&fs, ino, declared as u32) {
+                Err(Error::Corrupt(why)) => assert!(
+                    why.contains("extended attribute"),
+                    "refused, but not because the value exceeded the xattr limit: {why}"
+                ),
+                Err(other) => panic!("refused for the wrong reason: {other}"),
+                Ok(value) => panic!(
+                    "an EA inode declaring {declared} bytes (above the {LIMIT}-byte xattr \
+                     limit) was allocated and returned as {} bytes",
+                    value.len()
+                ),
+            }
+        }
+
+        /// Exactly the ceiling is still a legitimate attribute.
+        #[test]
+        fn an_ea_inode_at_the_xattr_limit_is_returned() {
+            let (fs, ino) = volume_with_extent_ea_inode(LIMIT);
+            let expected: Vec<u8> = (0..LIMIT)
+                .map(|i| (i as u8).wrapping_mul(37).wrapping_add(11))
+                .collect();
+            let value = read_value_inode(&fs, ino, LIMIT as u32).expect("the value");
+            assert_eq!(value, expected, "the EA inode's body");
+        }
+    }
+
     /// Guard against accidentally calling read_value_inode with ino=0.
     #[test]
     fn zero_inode_is_rejected() {
