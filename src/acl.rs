@@ -295,4 +295,129 @@ mod tests {
         assert!(!AclTag::Mask.has_id());
         assert!(!AclTag::Other.has_id());
     }
+
+    /// A device nothing is read from: these inodes have no external block.
+    struct NoDev;
+
+    impl BlockDevice for NoDev {
+        fn read_at(&self, _: u64, _: &mut [u8]) -> Result<()> {
+            unreachable!("no external attribute block")
+        }
+        fn write_at(&self, _: u64, _: &[u8]) -> Result<()> {
+            unreachable!()
+        }
+        fn size_bytes(&self) -> u64 {
+            0
+        }
+    }
+
+    /// A crafted inode whose in-inode xattr region carries `value` under the
+    /// access ACL name.
+    fn inode_with_acl_value(value: &[u8]) -> (Inode, Vec<u8>) {
+        let mut raw = vec![0u8; 256];
+        raw[0x00..0x02].copy_from_slice(&0o100_644u16.to_le_bytes());
+        raw[0x80..0x82].copy_from_slice(&32u16.to_le_bytes());
+        crate::xattr::plan_set_in_inode_region(
+            &mut raw[160..],
+            AclKind::Access.xattr_name(),
+            value,
+        )
+        .expect("fixture xattr");
+        let inode = Inode::parse(&raw).expect("fixture inode");
+        (inode, raw)
+    }
+
+    #[test]
+    fn rejects_every_truncated_entry_boundary() {
+        // Short entry: one to three bytes after the version header.
+        for cut in 5..8 {
+            let buf = build(&[(0x01, 7, None)]);
+            assert!(
+                decode(&buf[..cut.min(buf.len())]).is_err() || cut >= buf.len(),
+                "short entry cut at {cut} was accepted"
+            );
+            let mut v = Vec::new();
+            v.extend_from_slice(&le32(EXT4_ACL_VERSION));
+            v.extend_from_slice(&le16(0x01));
+            v.extend_from_slice(&le16(7));
+            assert!(decode(&v[..cut.min(v.len())]).is_err() || cut >= v.len());
+        }
+        // Full entry: four bytes present, id cut to one to three bytes.
+        for extra in 1..4usize {
+            let mut v = Vec::new();
+            v.extend_from_slice(&le32(EXT4_ACL_VERSION));
+            v.extend_from_slice(&le16(0x02));
+            v.extend_from_slice(&le16(6));
+            v.extend_from_slice(&[0u8; 4][..extra]);
+            assert!(
+                decode(&v).is_err(),
+                "full entry with {extra} id bytes was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn crafted_inode_with_malformed_acl_xattr_is_refused_without_panic() {
+        let good = build(&[(0x01, 7, None), (0x04, 5, None), (0x20, 4, None)]);
+        let (inode, raw) = inode_with_acl_value(&good);
+        assert_eq!(
+            decode(&good).unwrap(),
+            read(&NoDev, &inode, &raw, 256, 4096, AclKind::Access)
+                .unwrap()
+                .unwrap()
+        );
+
+        for (label, bad) in [
+            ("short header", vec![0x01, 0x00]),
+            (
+                "wrong version",
+                [&2u32.to_le_bytes()[..], &good[4..]].concat(),
+            ),
+            ("unknown tag", build(&[(0x99, 7, None)])),
+            ("truncated full entry", {
+                let mut v = Vec::new();
+                v.extend_from_slice(&le32(EXT4_ACL_VERSION));
+                v.extend_from_slice(&le16(0x02));
+                v.extend_from_slice(&le16(6));
+                v.extend_from_slice(&[1, 2, 3]);
+                v
+            }),
+        ] {
+            let (inode, raw) = inode_with_acl_value(&bad);
+            match read(&NoDev, &inode, &raw, 256, 4096, AclKind::Access) {
+                Err(Error::Corrupt(_)) => {}
+                other => panic!("{label}: expected Corrupt, got {other:?}"),
+            }
+        }
+
+        // Entry size metadata larger than the whole xattr region is refused
+        // by the xattr bounds check before the ACL decoder sees it.
+        let (mut inode, mut raw) = inode_with_acl_value(&good);
+        raw[160 + 4 + 8..160 + 4 + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+        inode.file_acl = 0;
+        match read(&NoDev, &inode, &raw, 256, 4096, AclKind::Access) {
+            Err(Error::Corrupt(_)) => {}
+            other => panic!("oversized entry value_size: expected Corrupt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn arbitrary_acl_bytes_never_panic() {
+        let mut state = 0x8080_8080_AC1F_A000u64;
+        for len in 0..96usize {
+            for _ in 0..8 {
+                let mut buf = vec![0u8; len];
+                for b in buf.iter_mut() {
+                    state ^= state >> 12;
+                    state ^= state << 25;
+                    state ^= state >> 27;
+                    *b = (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8;
+                }
+                if len >= 4 {
+                    buf[..4].copy_from_slice(&le32(EXT4_ACL_VERSION));
+                }
+                let _ = decode(&buf);
+            }
+        }
+    }
 }

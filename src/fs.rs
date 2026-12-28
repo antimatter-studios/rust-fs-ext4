@@ -7912,6 +7912,9 @@ impl<'a> BorrowedFilesystem<'a> {
     /// device node its numbers, with no data blocks at all. `i_blocks`
     /// tells them apart, less the external xattr block it also counts.
     fn holds_block_map(inode: &Inode, block_size: u32) -> bool {
+        if !(inode.is_file() || inode.is_dir() || inode.is_symlink()) || inode.is_fast_symlink() {
+            return false;
+        }
         let xattr_sectors = if inode.file_acl != 0 {
             u64::from(block_size) / 512
         } else {
@@ -11543,6 +11546,72 @@ mod tests {
             let (i, _) = fs.read_inode_verified(gone).unwrap();
             assert_eq!(i.mode, 0, "orphan {gone} was not reclaimed");
         }
+    }
+
+    /// A fast symlink's `i_block` is its target, not a block map, even when
+    /// the inode owns an external xattr block and records blocks for an
+    /// EA-inode-backed value in `i_blocks`. Verify must not read the target
+    /// bytes as an indirect block pointer.
+    #[test]
+    fn verify_accepts_a_fast_symlink_with_an_external_xattr_block() {
+        let dev = formatted();
+        let fs = mount(&dev);
+        let ino = fs.apply_symlink("target.txt", "/l").unwrap();
+        fs.apply_setxattr("/l", "user.big", &[0xAB; 1000]).unwrap();
+        let (inode, _) = fs.read_inode_verified(ino).unwrap();
+        assert_ne!(inode.file_acl, 0, "fixture: external xattr block");
+        drop(fs);
+
+        let fs = mount(&dev);
+        let report = crate::verify::verify(&fs).expect("verify ran");
+        assert!(
+            report.is_clean(),
+            "a fast symlink with an xattr block failed verify: {}\nerrors:\n  {}",
+            report.summary(),
+            report.errors.join("\n  ")
+        );
+    }
+
+    /// Unlinking a fast symlink whose `i_blocks` is larger than its one
+    /// xattr block -- as it is when an attribute value lives in an EA inode
+    /// and its blocks are charged to this inode -- must not treat the
+    /// symlink target bytes as block pointers and free the blocks they name.
+    #[test]
+    fn unlinking_a_fast_symlink_with_ea_inode_charge_frees_no_block_named_by_its_target() {
+        let dev = formatted();
+        let fs = mount(&dev);
+        let (root, _) = fs.read_inode_verified(2).unwrap();
+        let victim = fs.map_inode_logical(&root, 0).unwrap().unwrap();
+        let mut tb: Vec<u8> = (victim as u32).to_le_bytes().to_vec();
+        while tb.last() == Some(&0) {
+            tb.pop();
+        }
+        assert!(
+            tb.iter().all(|&b| b > 0 && b < 0x80),
+            "block {victim} not expressible as the symlink target"
+        );
+        let target = String::from_utf8(tb).unwrap();
+        let ino = fs.apply_symlink(&target, "/l").unwrap();
+        let xb = give_xattr_block(&fs, ino);
+
+        // An EA-inode-backed xattr value charges its data blocks to the owner.
+        let (inode, mut raw) = fs.read_inode_verified(ino).unwrap();
+        BorrowedFilesystem::patch_inode_size_and_blocks(&mut raw, inode.size, inode.blocks + 8)
+            .unwrap();
+        fs.finalize_inode_raw(ino, inode.generation, &mut raw)
+            .unwrap();
+        fs.write_inode_raw(ino, &raw).unwrap();
+
+        fs.apply_unlink("/l")
+            .unwrap_or_else(|e| panic!("unlinking a fast symlink with xattr blocks failed: {e:?}"));
+        drop(fs);
+
+        let fs = mount(&dev);
+        assert!(
+            block_bit_set(&fs, victim),
+            "block {victim} (the target bytes read as a block pointer) was freed"
+        );
+        assert!(!block_bit_set(&fs, xb), "the xattr block {xb} was kept");
     }
 
     /// #384: the same for an inline-data file holding an xattr block: its

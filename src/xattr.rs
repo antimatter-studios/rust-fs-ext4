@@ -1614,6 +1614,56 @@ mod tests {
             ]
         );
     }
+    /// A crafted fast symlink inode carrying an in-inode xattr whose value
+    /// size metadata points past the xattr region is refused, not read past.
+    #[test]
+    fn malformed_in_inode_value_size_on_a_fast_symlink_is_refused() {
+        let mut raw = vec![0u8; 256];
+        raw[0x00..0x02].copy_from_slice(&0o120_777u16.to_le_bytes()); // S_IFLNK|0777
+        raw[0x04..0x08].copy_from_slice(&10u32.to_le_bytes()); // i_size_lo
+        raw[0x28..0x28 + 10].copy_from_slice(b"target.txt");
+        raw[0x80..0x82].copy_from_slice(&32u16.to_le_bytes());
+        encode_in_inode_entries(&mut raw[160..], &[entry(1, b"big", b"value")]);
+        // e_value_size = u32::MAX, e_value_offs = 0: the range check must fail.
+        raw[160 + 4 + 2..160 + 4 + 4].copy_from_slice(&0u16.to_le_bytes());
+        raw[160 + 4 + 8..160 + 4 + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+        let inode = Inode::parse(&raw).unwrap();
+        assert!(inode.is_symlink());
+        assert_eq!(&inode.block[..10], b"target.txt");
+
+        match read_all(&NoDev, &inode, &raw, 256, 4096) {
+            Err(Error::Corrupt(_)) => {}
+            other => panic!("oversized in-inode value_size: expected Corrupt, got {other:?}"),
+        }
+    }
+
+    /// An external xattr block whose value size metadata is malformed is
+    /// refused by the block parser, without slicing past the block.
+    #[test]
+    fn malformed_external_block_value_size_is_refused() {
+        let mut block = vec![0u8; 1024];
+        encode_external_block(&mut block, &[entry(1, b"big", b"value")], 1);
+        let value_offs = u16::from_le_bytes(block[0x22..0x24].try_into().unwrap());
+        assert_ne!(value_offs, 0);
+        block[0x28..0x2C].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut parsed = Vec::new();
+        match parse_entries_block(&block, &mut parsed) {
+            Err(Error::Corrupt(_)) => {}
+            other => panic!("oversized block value_size: expected Corrupt, got {other:?}"),
+        }
+
+        // e_value_size and e_value_offs together past u32::MAX: checked
+        // arithmetic must report corruption, not wrap.
+        let mut block = vec![0u8; 1024];
+        encode_external_block(&mut block, &[entry(1, b"big", b"value")], 1);
+        block[0x22..0x24].copy_from_slice(&u16::MAX.to_le_bytes());
+        block[0x28..0x2C].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut parsed = Vec::new();
+        match parse_entries_block(&block, &mut parsed) {
+            Err(Error::Corrupt(_)) => {}
+            other => panic!("wrapping block value range: expected Corrupt, got {other:?}"),
+        }
+    }
 }
 
 /// The entry and block hashes, against words the kernel and debugfs

@@ -479,6 +479,14 @@ impl Inode {
         self.file_type() == S_IFLNK
     }
 
+    /// True when `i_block` holds a fast symlink's target rather than a
+    /// block map: a symlink shorter than the 60-byte inline area (format
+    /// documentation, "Symbolic Links") without an extent tree. A zero-length
+    /// symlink is not fast; e2fsck reads its `i_block` as a block map.
+    pub fn is_fast_symlink(&self) -> bool {
+        self.is_symlink() && !self.has_extents() && self.size > 0 && self.size < 60
+    }
+
     /// True when EXT4_EXTENTS_FL is set in i_flags — i_block holds an extent
     /// tree rather than legacy direct/indirect block pointers.
     pub fn has_extents(&self) -> bool {

@@ -771,8 +771,7 @@ pub(crate) fn blocks_held(
     // A symlink target shorter than `i_block` is held in it (the format
     // documentation, "Symbolic Links"). One of no length is not: e2fsck reads
     // such a symlink's `i_block` as a block map.
-    let fast_symlink =
-        inode.is_symlink() && !inode.has_extents() && inode.size > 0 && inode.size < 60;
+    let fast_symlink = inode.is_fast_symlink();
     let mapped = (inode.is_file() || inode.is_dir() || inode.is_symlink())
         && !inode.has_inline_data()
         && !fast_symlink;
