@@ -326,6 +326,11 @@ fn walk_all_allocated_inodes(
             if (inode.flags & InodeFlags::INLINE_DATA.bits()) != 0 {
                 continue;
             }
+            // A fast symlink's i_block is its target, not a block map, even
+            // when the inode owns an external xattr block.
+            if inode.is_fast_symlink() {
+                continue;
+            }
             // Skip inodes with no allocated data blocks. This covers:
             //   * Empty regular files (`size == 0`).
             //   * "Fast" symlinks whose target fits in the 60-byte i_block

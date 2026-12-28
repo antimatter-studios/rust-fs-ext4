@@ -7912,6 +7912,9 @@ impl<'a> BorrowedFilesystem<'a> {
     /// device node its numbers, with no data blocks at all. `i_blocks`
     /// tells them apart, less the external xattr block it also counts.
     fn holds_block_map(inode: &Inode, block_size: u32) -> bool {
+        if !(inode.is_file() || inode.is_dir() || inode.is_symlink()) || inode.is_fast_symlink() {
+            return false;
+        }
         let xattr_sectors = if inode.file_acl != 0 {
             u64::from(block_size) / 512
         } else {
