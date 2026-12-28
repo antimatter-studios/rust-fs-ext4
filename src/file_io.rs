@@ -173,8 +173,14 @@ pub fn read_all(fs: &BorrowedFilesystem<'_>, inode: &Inode) -> Result<Vec<u8>> {
             "reading this file whole would need more memory than the filesystem has bytes",
         ));
     }
-    let size = inode.size as usize;
-    let mut buf = vec![0u8; size];
+    let size = usize::try_from(inode.size).map_err(|_| {
+        Error::Corrupt("reading this file whole would need more memory than this host can address")
+    })?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(size).map_err(|_| {
+        Error::Corrupt("reading this file whole would need more memory than is available")
+    })?;
+    buf.resize(size, 0);
     let n = read(fs, inode, 0, size as u64, &mut buf)?;
     buf.truncate(n as usize);
     Ok(buf)

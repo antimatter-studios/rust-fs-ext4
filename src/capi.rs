@@ -1563,28 +1563,47 @@ pub unsafe extern "C" fn fs_ext4_getxattr(
                 }
             };
 
-            let value = match xattr::get_resolved_raw(fs_ref, &inode, &inode_raw, name_b) {
-                Ok(Some(v)) => v,
-                Ok(None) => {
-                    set_err_msg(
-                        &format!("getxattr {path_str}: {name_str} not found"),
-                        ENOENT,
-                    );
-                    return -1;
+            // A NULL buffer or zero size asks only how long the value is.
+            // Validate the EA inode and return its length without reading
+            // (or allocating) the body.
+            let len = if buf.is_null() || bufsize == 0 {
+                match xattr::get_resolved_size_raw(fs_ref, &inode, &inode_raw, name_b) {
+                    Ok(Some(n)) => n,
+                    Ok(None) => {
+                        set_err_msg(
+                            &format!("getxattr {path_str}: {name_str} not found"),
+                            ENOENT,
+                        );
+                        return -1;
+                    }
+                    Err(e) => {
+                        set_err_from(&e, &format!("getxattr {path_str} {name_str}"));
+                        return -1;
+                    }
                 }
-                Err(e) => {
-                    set_err_from(&e, &format!("getxattr {path_str} {name_str}"));
-                    return -1;
-                }
-            };
+            } else {
+                let value = match xattr::get_resolved_raw(fs_ref, &inode, &inode_raw, name_b) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => {
+                        set_err_msg(
+                            &format!("getxattr {path_str}: {name_str} not found"),
+                            ENOENT,
+                        );
+                        return -1;
+                    }
+                    Err(e) => {
+                        set_err_from(&e, &format!("getxattr {path_str} {name_str}"));
+                        return -1;
+                    }
+                };
 
-            if !buf.is_null() && bufsize > 0 {
                 let copy_len = value.len().min(bufsize);
                 let out = std::slice::from_raw_parts_mut(buf as *mut u8, bufsize);
                 out[..copy_len].copy_from_slice(&value[..copy_len]);
-            }
+                value.len()
+            };
 
-            value.len() as i64
+            len as i64
         }),
     )
 }

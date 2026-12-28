@@ -20,33 +20,28 @@ use crate::file_io;
 use crate::fs::BorrowedFilesystem;
 use crate::inode::{Inode, InodeFlags};
 
-/// Follow an `e_value_inum` pointer and return the raw value bytes.
+/// The largest value a Linux extended attribute can carry (64 KiB).
 ///
-/// `declared` is the entry's own `e_value_size`. Errors:
-/// - [`Error::InvalidInode`] if `value_inum` is 0 or out of range.
-/// - [`Error::Corrupt`] if the target inode does not have the `EA_INODE`
-///   flag set (guards against pointing at a regular file / directory by
-///   accident), or if its length disagrees with `declared`.
-///
-/// # Why the length is checked here rather than after the read (#121)
-///
-/// An xattr entry says how long its value is, and for an EA-inode-backed
-/// value nothing compared the two: `getxattr` reported success and handed
-/// back the EA inode's whole body — plausible bytes rather than an error.
-/// The kernel makes this comparison too, and fails the read with
-/// `EUCLEAN` ("Structure needs cleaning") rather than returning the body.
-///
-/// It is made BEFORE the body is read because the disagreement bounds the
-/// work: an entry declaring 64 bytes against an inode declaring 2 GiB
-/// would otherwise allocate and read the two gigabytes before anyone
-/// could notice they were not asked for.
-pub fn read_value_inode(
+/// An EA inode exists so a value too big for a xattr block has somewhere
+/// else to live, not so a length field can describe any `u32` at all. The
+/// same ceiling `fs_ext4_setxattr` enforces bounds what a reader will
+/// allocate for one attribute, both on a full read and on a size probe.
+pub const MAX_VALUE_SIZE: u32 = 64 * 1024;
+
+/// Validate an `e_value_inum` pointer, its declared length and the target
+/// inode without materialising the value's body.
+fn validated_value_inode(
     fs: &BorrowedFilesystem<'_>,
     value_inum: u32,
     declared: u32,
-) -> Result<Vec<u8>> {
+) -> Result<(Inode, Vec<u8>)> {
     if value_inum == 0 {
         return Err(Error::InvalidInode(value_inum));
+    }
+    if declared > MAX_VALUE_SIZE {
+        return Err(Error::Corrupt(
+            "an EA inode's value is larger than an extended attribute can hold (64 KiB)",
+        ));
     }
 
     let raw = fs.read_inode_raw(value_inum)?;
@@ -61,6 +56,43 @@ pub fn read_value_inode(
             "an EA inode's length disagrees with the xattr entry's e_value_size",
         ));
     }
+    if inode.size > fs.byte_ceiling()? {
+        return Err(Error::Corrupt(
+            "an EA inode's value is larger than the filesystem holds",
+        ));
+    }
+    Ok((inode, raw))
+}
+
+/// Follow an `e_value_inum` pointer and return the raw value bytes.
+///
+/// `declared` is the entry's own `e_value_size`. Errors:
+/// - [`Error::InvalidInode`] if `value_inum` is 0 or out of range.
+/// - [`Error::Corrupt`] if the target inode does not have the `EA_INODE`
+///   flag set (guards against pointing at a regular file / directory by
+///   accident), if its length disagrees with `declared`, if `declared`
+///   exceeds [`MAX_VALUE_SIZE`], or if it exceeds the volume's own size.
+///
+/// # Why the length is checked here rather than after the read (#121)
+///
+/// An xattr entry says how long its value is, and for an EA-inode-backed
+/// value nothing compared the two: `getxattr` reported success and handed
+/// back the EA inode's whole body — plausible bytes rather than an error.
+/// The kernel makes this comparison too, and fails the read with
+/// `EUCLEAN` ("Structure needs cleaning") rather than returning the body.
+///
+/// It is made BEFORE the body is read because the disagreement bounds the
+/// work: an entry declaring 64 bytes against an inode declaring 2 GiB
+/// would otherwise allocate and read the two gigabytes before anyone
+/// could notice they were not asked for. The length is bounded by the
+/// 64 KiB xattr ceiling and the volume's size at the same time, so a
+/// forged value cannot make a probe allocate gigabytes.
+pub fn read_value_inode(
+    fs: &BorrowedFilesystem<'_>,
+    value_inum: u32,
+    declared: u32,
+) -> Result<Vec<u8>> {
+    let (inode, raw) = validated_value_inode(fs, value_inum, declared)?;
 
     // Body read path: identical to a regular file body. If the target uses
     // inline data (rare but legal for very small EA_INODE values), follow
@@ -69,6 +101,25 @@ pub fn read_value_inode(
         return file_io::read_inline(fs, &inode, &raw);
     }
     file_io::read_all(fs, &inode)
+}
+
+/// The validated length of an EA-inode-backed value, without reading its
+/// body. Used by `getxattr` when the caller asks only for the size.
+#[cfg_attr(not(feature = "ffi"), allow(dead_code))]
+pub(crate) fn value_inode_size(
+    fs: &BorrowedFilesystem<'_>,
+    value_inum: u32,
+    declared: u32,
+) -> Result<u32> {
+    let (inode, raw) = validated_value_inode(fs, value_inum, declared)?;
+    if inode.flags & InodeFlags::INLINE_DATA.bits() != 0 {
+        // Inline values are held in the inode itself, so keep the check
+        // that their `system.data` tail really holds the declared length.
+        let value = file_io::read_inline(fs, &inode, &raw)?;
+        return u32::try_from(value.len())
+            .map_err(|_| Error::Corrupt("an EA inode's inline value is larger than u32 allows"));
+    }
+    Ok(declared)
 }
 
 #[cfg(test)]

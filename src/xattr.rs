@@ -269,10 +269,13 @@ fn parse_entries(entries_buf: &[u8], _region_len: usize, out: &mut Vec<XattrEntr
         let value = if value_inum != 0 {
             Vec::new()
         } else if value_size > 0 {
-            if value_offs + value_size > entries_buf.len() {
+            let value_end = value_offs
+                .checked_add(value_size)
+                .ok_or(Error::Corrupt("xattr value out of range"))?;
+            if value_end > entries_buf.len() {
                 return Err(Error::Corrupt("xattr value out of range"));
             }
-            entries_buf[value_offs..value_offs + value_size].to_vec()
+            entries_buf[value_offs..value_end].to_vec()
         } else {
             Vec::new()
         };
@@ -327,10 +330,13 @@ fn parse_entries_block(block: &[u8], out: &mut Vec<XattrEntry>) -> Result<()> {
         let value = if value_inum != 0 {
             Vec::new()
         } else if value_size > 0 {
-            if value_offs + value_size > block.len() {
+            let value_end = value_offs
+                .checked_add(value_size)
+                .ok_or(Error::Corrupt("xattr block value out of range"))?;
+            if value_end > block.len() {
                 return Err(Error::Corrupt("xattr block value out of range"));
             }
-            block[value_offs..value_offs + value_size].to_vec()
+            block[value_offs..value_end].to_vec()
         } else {
             Vec::new()
         };
@@ -576,10 +582,13 @@ fn decode_in_inode_entries(entries_buf: &[u8]) -> Result<Vec<DecodedEntry>> {
         let value = if value_inum != 0 || value_size == 0 {
             Vec::new()
         } else {
-            if value_offs + value_size > entries_buf.len() {
+            let value_end = value_offs
+                .checked_add(value_size)
+                .ok_or(Error::Corrupt("xattr value out of range"))?;
+            if value_end > entries_buf.len() {
                 return Err(Error::Corrupt("xattr value out of range"));
             }
-            entries_buf[value_offs..value_offs + value_size].to_vec()
+            entries_buf[value_offs..value_end].to_vec()
         };
         out.push(DecodedEntry {
             name_index,
@@ -689,10 +698,13 @@ fn decode_external_block_entries(block: &[u8]) -> Result<Vec<DecodedEntry>> {
         let value = if value_inum != 0 || value_size == 0 {
             Vec::new()
         } else {
-            if value_offs + value_size > block.len() {
+            let value_end = value_offs
+                .checked_add(value_size)
+                .ok_or(Error::Corrupt("xattr block value out of range"))?;
+            if value_end > block.len() {
                 return Err(Error::Corrupt("xattr block value out of range"));
             }
-            block[value_offs..value_offs + value_size].to_vec()
+            block[value_offs..value_end].to_vec()
         };
         out.push(DecodedEntry {
             name_index,
@@ -1163,6 +1175,36 @@ pub fn get_resolved_raw(
         )?));
     }
     Ok(Some(entry.value))
+}
+
+/// The validated size of one attribute, without materialising an
+/// EA-inode-backed value. A `getxattr` size probe only needs its length.
+#[cfg_attr(not(feature = "ffi"), allow(dead_code))]
+pub(crate) fn get_resolved_size_raw(
+    fs: &BorrowedFilesystem<'_>,
+    inode: &Inode,
+    inode_raw: &[u8],
+    name: &[u8],
+) -> Result<Option<usize>> {
+    check_block_of(fs, inode)?;
+    let Some(entry) = read_all(
+        fs.dev.as_ref(),
+        inode,
+        inode_raw,
+        fs.sb.inode_size,
+        fs.sb.block_size(),
+    )?
+    .into_iter()
+    .find(|e| e.raw_name == name) else {
+        return Ok(None);
+    };
+    if entry.value_inum != 0 {
+        let size = crate::ea_inode::value_inode_size(fs, entry.value_inum, entry.value_size)?;
+        return usize::try_from(size)
+            .map(Some)
+            .map_err(|_| Error::Corrupt("an EA inode's value does not fit in memory"));
+    }
+    Ok(Some(entry.value.len()))
 }
 
 #[cfg(test)]
