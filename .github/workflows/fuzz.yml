@@ -125,7 +125,7 @@ jobs:
       # targets found.
       - name: Keep the reproducers
         if: failure() || cancelled()
-        uses: actions/upload-artifact@v7
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: fuzz-artifacts
           path: fuzz/artifacts/

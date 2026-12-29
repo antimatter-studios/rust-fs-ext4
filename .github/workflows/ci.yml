@@ -493,7 +493,7 @@ jobs:
         # ran, though, or there is no log and this step's red hides the real
         # one (#306).
         if: always() && steps.tier.outcome != 'skipped'
-        uses: actions/upload-artifact@v7
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: tier-logs-unit
           path: tmp/logs/*.log
@@ -588,7 +588,7 @@ jobs:
         run: chore fixtures
       - name: Pack fixtures with their sparse extents
         run: tar --sparse -czf "$RUNNER_TEMP/fixtures.tar.gz" test-disks/*.img
-      - uses: actions/upload-artifact@v7
+      - uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: fixtures
           path: ${{ runner.temp }}/fixtures.tar.gz
@@ -704,7 +704,7 @@ jobs:
         # ran, though, or there is no log and this step's red hides the real
         # one (#306).
         if: always() && steps.tier.outcome != 'skipped'
-        uses: actions/upload-artifact@v7
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: tier-logs-x86_64
           path: tmp/logs/*.log
@@ -782,7 +782,7 @@ jobs:
         # ran, though, or there is no log and this step's red hides the real
         # one (#306).
         if: always() && steps.tier.outcome != 'skipped'
-        uses: actions/upload-artifact@v7
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: tier-logs-aarch64
           path: tmp/logs/*.log
@@ -840,7 +840,7 @@ jobs:
         # though, or there is no log and this step's red hides the real one
         # (#306).
         if: always() && steps.smoke.outcome != 'skipped'
-        uses: actions/upload-artifact@v7
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: tier-logs-guest-smoke
           path: tmp/logs/*.log
@@ -912,7 +912,7 @@ jobs:
         run: chore test:wasm
       - name: Keep the tier logs
         if: always() && steps.tier.outcome != 'skipped'
-        uses: actions/upload-artifact@v7
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: tier-logs-wasm
           path: tmp/logs/*.log
@@ -995,7 +995,7 @@ jobs:
         # Not before the tier ran: there is no log then, and this step's red
         # would hide the real one (#306).
         if: always() && steps.tier.outcome != 'skipped'
-        uses: actions/upload-artifact@v7
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: tier-logs-semver
           path: tmp/logs/*.log
@@ -1115,7 +1115,7 @@ jobs:
         # Not before the tier ran: there is no log then, and this step's red
         # would hide the real one (#306).
         if: always() && steps.tier.outcome != 'skipped'
-        uses: actions/upload-artifact@v7
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: tier-logs-cli
           path: tmp/logs/*.log
