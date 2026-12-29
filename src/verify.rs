@@ -321,6 +321,12 @@ fn walk_all_allocated_inodes(
                     continue;
                 }
             };
+            // The external xattr block `i_file_acl` names is held by this
+            // inode whether or not its data lives in `i_block` (inline data,
+            // fast symlink) or it has no data at all. Several inodes may
+            // share one block through its refcount, so a repeat claim is not
+            // an error.
+            claim_xattr_block(ino, &inode, claimed, r);
             // Inline-data files keep content inside i_block + xattrs — no
             // separate data blocks to claim. Skip.
             if (inode.flags & InodeFlags::INLINE_DATA.bits()) != 0 {
@@ -347,6 +353,24 @@ fn walk_all_allocated_inodes(
         }
     }
     Ok(())
+}
+
+/// Mark the external xattr block named by `inode.file_acl`, if any. A shared
+/// xattr block (`h_refcount > 1`) is legitimately named by several inodes.
+fn claim_xattr_block(ino: u32, inode: &Inode, claimed: &mut ClaimedBitmap, r: &mut VerifyReport) {
+    let block = inode.file_acl;
+    if block == 0 {
+        return;
+    }
+    let total = claimed.total as u64;
+    if block >= total {
+        r.errors.push(format!(
+            "inode {}: xattr block {} >= blocks_count {}",
+            ino, block, total
+        ));
+        return;
+    }
+    claimed.set(block as u32);
 }
 
 /// Mark every block reachable from `inode`'s i_block region. Catches
