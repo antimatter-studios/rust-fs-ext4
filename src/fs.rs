@@ -11572,6 +11572,80 @@ mod tests {
         );
     }
 
+    /// A regular file's external xattr block is claimed by its inode, so a
+    /// consistent volume reports no allocated-but-unclaimed warning for it.
+    #[test]
+    fn verify_claims_a_regular_files_external_xattr_block() {
+        let dev = formatted();
+        let fs = mount(&dev);
+        let ino = fs.apply_create("/f", 0o644).unwrap();
+        fs.apply_setxattr("/f", "user.big", &[0xAB; 1000]).unwrap();
+        let (inode, _) = fs.read_inode_verified(ino).unwrap();
+        assert_ne!(inode.file_acl, 0, "fixture: external xattr block");
+        drop(fs);
+
+        let fs = mount(&dev);
+        let report = crate::verify::verify(&fs).expect("verify ran");
+        assert!(
+            report.is_clean() && report.warnings.is_empty(),
+            "a regular file with an external xattr block did not verify cleanly: {}\nerrors:\n  {}\nwarnings:\n  {}",
+            report.summary(),
+            report.errors.join("\n  "),
+            report.warnings.join("\n  ")
+        );
+    }
+
+    /// A fast symlink's external xattr block is claimed, even though its
+    /// `i_block` target text is not walked as a block map.
+    #[test]
+    fn verify_claims_a_fast_symlinks_external_xattr_block() {
+        let dev = formatted();
+        let fs = mount(&dev);
+        let ino = fs.apply_symlink("target.txt", "/l").unwrap();
+        fs.apply_setxattr("/l", "user.big", &[0xAB; 1000]).unwrap();
+        let (inode, _) = fs.read_inode_verified(ino).unwrap();
+        assert_ne!(inode.file_acl, 0, "fixture: external xattr block");
+        drop(fs);
+
+        let fs = mount(&dev);
+        let report = crate::verify::verify(&fs).expect("verify ran");
+        assert!(
+            report.is_clean() && report.warnings.is_empty(),
+            "a fast symlink with an external xattr block did not verify cleanly: {}\nerrors:\n  {}\nwarnings:\n  {}",
+            report.summary(),
+            report.errors.join("\n  "),
+            report.warnings.join("\n  ")
+        );
+    }
+
+    /// An EA inode carrying an external xattr block has that block claimed
+    /// too, while its value data blocks are claimed by walking the EA inode.
+    #[test]
+    fn verify_claims_an_ea_inodes_external_xattr_block() {
+        let dev = formatted();
+        let fs = mount(&dev);
+        let owner = fs.apply_create("/owner.txt", 0o644).unwrap();
+        let ea = fs.apply_create("/value.bin", 0o644).unwrap();
+        fs.apply_pwrite("/value.bin", 0, &[0x5A; 64]).unwrap();
+        fs.apply_setxattr("/value.bin", "user.big", &[0xAB; 1000])
+            .unwrap();
+        let (ea_inode, _) = fs.read_inode_verified(ea).unwrap();
+        assert_ne!(ea_inode.file_acl, 0, "fixture: EA inode xattr block");
+        mark_as_ea_inode(&fs, ea);
+        plant_ea_inode_xattr(&fs, owner, "user.big", ea, &[0xEE; 64]);
+        drop(fs);
+
+        let fs = mount(&dev);
+        let report = crate::verify::verify(&fs).expect("verify ran");
+        assert!(
+            report.is_clean() && report.warnings.is_empty(),
+            "an EA inode with an external xattr block did not verify cleanly: {}\nerrors:\n  {}\nwarnings:\n  {}",
+            report.summary(),
+            report.errors.join("\n  "),
+            report.warnings.join("\n  ")
+        );
+    }
+
     /// Unlinking a fast symlink whose `i_blocks` is larger than its one
     /// xattr block -- as it is when an attribute value lives in an EA inode
     /// and its blocks are charged to this inode -- must not treat the
