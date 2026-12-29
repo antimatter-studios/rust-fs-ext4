@@ -996,11 +996,28 @@ fn needs_of(job: &Yaml) -> Vec<String> {
     }
 }
 
-/// Whether `step` is an `actions/<action>` step whose `with.name` is `artifact`.
+/// The shared upload action that waits for the artifact service before
+/// uploading (#680), up to its `@`. Every upload goes through it so a
+/// brief refusal does not fail a job whose tests passed.
+const CORE_UPLOAD_ARTIFACT: &str =
+    "antimatter-studios/rust-fs-core/.github/actions/upload-artifact@";
+
+/// The direct upload action that [CORE_UPLOAD_ARTIFACT] replaces. It gives
+/// up at once on a refused connection, so a regression to a direct upload is
+/// refused here.
+const DIRECT_UPLOAD_ARTIFACT: &str = "actions/upload-artifact@";
+
+/// Whether `step` keeps `artifact`: an upload goes through
+/// [CORE_UPLOAD_ARTIFACT] and a download is a direct `actions/<action>`.
 fn is_artifact_step(step: &Yaml, action: &str, artifact: &str) -> bool {
+    let prefix = if action == "upload-artifact" {
+        CORE_UPLOAD_ARTIFACT.to_string()
+    } else {
+        format!("actions/{action}@")
+    };
     field(step, "uses")
         .and_then(Yaml::as_str)
-        .is_some_and(|uses| uses.starts_with(&format!("actions/{action}@")))
+        .is_some_and(|uses| uses.starts_with(&prefix))
         && field(step, "with")
             .and_then(|with| field(with, "name"))
             .and_then(Yaml::as_str)
@@ -1167,11 +1184,87 @@ fn chore_writes_a_tier_log(
     writes
 }
 
+/// Every `uses: actions/upload-artifact@...` step in `workflow`, naming the
+/// job and step. A direct upload bypasses the wait for the artifact service
+/// (#680), so these workflows should have none.
+fn direct_upload_steps(workflow: &str) -> Vec<String> {
+    let document = load_document(workflow, Path::new("workflow"));
+    let mut found = Vec::new();
+    let Some(jobs) = field(&document, "jobs").and_then(Yaml::as_mapping) else {
+        return found;
+    };
+    for (name, job) in jobs.iter() {
+        let Some(name) = name.as_str() else { continue };
+        let Some(steps) = field(job, "steps").and_then(Yaml::as_sequence) else {
+            continue;
+        };
+        for (at, step) in steps.iter().enumerate() {
+            let direct = field(step, "uses")
+                .and_then(Yaml::as_str)
+                .is_some_and(|uses| {
+                    uses.starts_with(DIRECT_UPLOAD_ARTIFACT) || uses == "actions/upload-artifact"
+                });
+            if direct {
+                found.push(format!("jobs.{name} step {at}"));
+            }
+        }
+    }
+    found
+}
+
+/// Every job in `workflow` that runs a step writing `tmp/logs/<tier>.log`
+/// must keep its logs through [CORE_UPLOAD_ARTIFACT] pointed at `tmp/logs`.
+/// A job that runs a tier and keeps no logs throws away the detail on the
+/// runner; a direct upload or a wrong path does not keep it either.
+fn unkept_tier_logs(workflow: &str, chores: &str) -> Vec<String> {
+    let tasks = parse_chores(chores);
+    let document = load_document(workflow, Path::new("workflow"));
+    let mut found = Vec::new();
+    let Some(jobs) = field(&document, "jobs").and_then(Yaml::as_mapping) else {
+        return found;
+    };
+    for (name, job) in jobs.iter() {
+        let Some(name) = name.as_str() else { continue };
+        let Some(steps) = field(job, "steps").and_then(Yaml::as_sequence) else {
+            continue;
+        };
+        let runs_a_tier = steps.iter().any(|step| {
+            let script = run_of(step);
+            script.contains("../rust-fs-core/scripts/tier.sh")
+                || chore_invocations(script)
+                    .iter()
+                    .any(|task| chore_writes_a_tier_log(&tasks, task, &mut Vec::new()))
+        });
+        if !runs_a_tier {
+            continue;
+        }
+        let kept = steps.iter().any(|step| {
+            let uploads = field(step, "uses")
+                .and_then(Yaml::as_str)
+                .is_some_and(|uses| uses.starts_with(CORE_UPLOAD_ARTIFACT));
+            let logs_path = field(step, "with")
+                .and_then(|with| field(with, "path"))
+                .and_then(Yaml::as_str)
+                .is_some_and(|path| {
+                    path.split_whitespace().any(|p| {
+                        let p = p.trim_end_matches('/');
+                        p == "tmp/logs" || p.starts_with("tmp/logs/")
+                    })
+                });
+            uploads && logs_path
+        });
+        if !kept {
+            found.push(format!("jobs.{name}"));
+        }
+    }
+    found
+}
+
 /// UPLOADS THAT REFUSE AN EMPTY PATH MUST WAIT FOR THE STEP THAT FILLS
 /// IT (#306).
 ///
-/// Every conditional `actions/upload-artifact` step in `workflow` with
-/// `if-no-files-found: error`, whose `if:` does not require an EARLIER
+/// Every conditional upload through [CORE_UPLOAD_ARTIFACT] in `workflow`
+/// with `if-no-files-found: error`, whose `if:` does not require an EARLIER
 /// step of the same job -- one that writes a tier log, directly or
 /// through a `chore` task in `chores` -- to have run:
 /// `steps.<id>.outcome != 'skipped'` (or `.conclusion`).
@@ -1197,7 +1290,7 @@ fn unguarded_log_uploads(workflow: &str, chores: &str) -> Vec<String> {
         for (at, step) in steps.iter().enumerate() {
             let is_upload = field(step, "uses")
                 .and_then(Yaml::as_str)
-                .is_some_and(|uses| uses.starts_with("actions/upload-artifact@"));
+                .is_some_and(|uses| uses.starts_with(CORE_UPLOAD_ARTIFACT));
             let refuses_empty = field(step, "with")
                 .and_then(|with| field(with, "if-no-files-found"))
                 .and_then(Yaml::as_str)
@@ -1236,6 +1329,42 @@ fn unguarded_log_uploads(workflow: &str, chores: &str) -> Vec<String> {
         }
     }
     found
+}
+
+/// Every upload in the workflows goes through rust-fs-core's waiting action
+/// (#680): a direct `actions/upload-artifact` is refused.
+#[test]
+fn every_upload_waits_for_the_artifact_service_through_core() {
+    let mut offending = Vec::new();
+    for workflow in ["ci.yml", "release.yml", "fuzz.yml"] {
+        let path = workflow_path(workflow);
+        let text = read_or_panic(&path);
+        offending.extend(
+            direct_upload_steps(&text)
+                .into_iter()
+                .map(|found| format!("{workflow}: {found}")),
+        );
+    }
+    assert!(
+        offending.is_empty(),
+        "these steps upload through a direct actions/upload-artifact, which gives up at \
+         once when the artifact service refuses a connection. Call \
+         {CORE_UPLOAD_ARTIFACT}latest instead:\n{}",
+        offending.join("\n")
+    );
+}
+
+/// Every CI job that runs a tier keeps its logs through the waiting action.
+#[test]
+fn every_job_that_runs_a_tier_keeps_its_logs() {
+    let chores = read_or_panic(&manifest_dir().join("chores.yml"));
+    let path = workflow_path("ci.yml");
+    let text = read_or_panic(&path);
+    let missing = unkept_tier_logs(&text, &chores);
+    assert!(
+        missing.is_empty(),
+        "these jobs run a tier and keep no tmp/logs through {CORE_UPLOAD_ARTIFACT}: {missing:?}"
+    );
 }
 
 /// Every workflow's tier-log uploads wait for their tier (#306).
@@ -4029,6 +4158,9 @@ jobs:
 /// The #306 rule, proved on small workflows rather than the real one.
 mod tier_log_uploads {
     use super::unguarded_log_uploads as unguarded;
+    use super::{
+        direct_upload_steps, unkept_tier_logs, CORE_UPLOAD_ARTIFACT, DIRECT_UPLOAD_ARTIFACT,
+    };
 
     const CHORES: &str = "\
 tasks:
@@ -4049,7 +4181,7 @@ tasks:
 
     fn upload(condition: &str, missing: &str) -> String {
         format!(
-            "      - uses: actions/upload-artifact@v4\n        if: {condition}\n        with:\n          \
+            "      - uses: {CORE_UPLOAD_ARTIFACT}latest\n        if: {condition}\n        with:\n          \
              name: logs\n          path: tmp/logs/*.log\n          if-no-files-found: {missing}\n"
         )
     }
@@ -4134,10 +4266,42 @@ tasks:
         );
         assert_eq!(warn, Vec::<String>::new());
         let plain = format!(
-            "{TIER}      - uses: actions/upload-artifact@v4\n        with:\n          name: logs\n          \
+            "{TIER}      - uses: {CORE_UPLOAD_ARTIFACT}latest\n        with:\n          name: logs\n          \
              path: tmp/logs/*.log\n          if-no-files-found: error\n"
         );
         assert_eq!(unguarded(&job(&plain), CHORES), Vec::<String>::new());
+    }
+
+    /// A direct upload is refused; the waiting action is the only accepted one.
+    #[test]
+    fn a_direct_upload_is_refused_and_the_waiting_action_is_accepted() {
+        let direct = format!(
+            "on:\n  pull_request:\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: {DIRECT_UPLOAD_ARTIFACT}v7\n"
+        );
+        assert_eq!(direct_upload_steps(&direct), vec!["jobs.t step 0"]);
+        let core = format!(
+            "on:\n  pull_request:\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: {CORE_UPLOAD_ARTIFACT}latest\n"
+        );
+        assert_eq!(direct_upload_steps(&core), Vec::<String>::new());
+    }
+
+    /// A job that runs a tier and keeps no logs is still refused; keeping
+    /// them through the waiting action at the logs path is accepted.
+    #[test]
+    fn a_job_that_keeps_no_logs_is_refused() {
+        assert_eq!(unkept_tier_logs(&job(TIER), CHORES), vec!["jobs.t"]);
+        let direct = format!(
+            "{TIER}      - uses: {DIRECT_UPLOAD_ARTIFACT}v7\n        if: always()\n        with:\n          \
+             path: tmp/logs/*.log\n"
+        );
+        assert_eq!(unkept_tier_logs(&job(&direct), CHORES), vec!["jobs.t"]);
+        let wrong_path = format!(
+            "{TIER}      - uses: {CORE_UPLOAD_ARTIFACT}latest\n        if: always()\n        with:\n          \
+             path: fixtures.tar.gz\n"
+        );
+        assert_eq!(unkept_tier_logs(&job(&wrong_path), CHORES), vec!["jobs.t"]);
+        let kept = format!("{TIER}{}", upload("always()", "error"));
+        assert_eq!(unkept_tier_logs(&job(&kept), CHORES), Vec::<String>::new());
     }
 }
 
