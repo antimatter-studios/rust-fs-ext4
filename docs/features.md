@@ -59,6 +59,10 @@ States:
 | Third-implementation cross-check against lwext4 | Supported | 0.6.0 | | `lwext4_cross_validate.rs` |
 | Listing block-mapped (ext2, ext3) directories | Supported | 0.10.0 (#650) | | `read_dir_block_mapped.rs` |
 | Path lookup through symbolic links, including a final directory link followed by a slash; an unsuffixed final link keeps its own identity | Supported | 0.10.0 (#559) | | `cli_path_symlink_kernel.rs`, `inode_api.rs` |
+| Fast symlinks owning xattr blocks: verify and unlink keep the target inline | Supported | 0.11.0 (#809) | #808 | `src/fs.rs` `verify_accepts_a_fast_symlink_with_an_external_xattr_block`, `unlinking_a_fast_symlink_with_ea_inode_charge_frees_no_block_named_by_its_target` |
+| Verify claims each inode's external xattr block | Supported | 0.11.0 (#810) | #810 | `src/fs.rs` `verify_claims_a_regular_files_external_xattr_block`, `verify_claims_a_fast_symlinks_external_xattr_block`, `verify_claims_an_ea_inodes_external_xattr_block` |
+| `..` lookup in an indexed directory whose root keeps an old directory-block tail | Supported | 0.11.0 (#804) | | `src/path.rs`, `htree_root_with_kernel_tail_bytes.rs` |
+| An EA-inode xattr value larger than 64 KiB or the volume | Refused | 0.11.0 (#806) | #807 | `src/ea_inode.rs` `bounded_value` |
 
 ## Checking
 
@@ -163,3 +167,4 @@ reading the result back in the guest.
 | Fresh Cargo builds with the `fs_core` C ABI | Supported | 0.10.0 (#773) | | `tests/scripts/test-core-ffi-version.sh` |
 | `chore staticlib` with cargo's target directory moved | Supported | 0.10.0 (#625) | | `test-staticlib-target-dir.sh` |
 | `fs.ext4 export --recursive`: an unreadable regular file is reported as failed without a destination, remaining files retain their kernel digests, and a partial tree exits nonzero | Supported | 0.10.0 (#571) | | `cli_export_tree_kernel.rs` |
+| An ext4 image opened from a borrowed `&[u8]` without copying it: `SliceDevice<'a>`, `BorrowedFilesystem<'a>` (`open_slice`/`mount_slice`) and `BorrowedExt4Volume<'a>` (`open_slice`/`mount_slice`) | Supported | 0.11.0 (#798) | | `open_from_slice.rs` |
