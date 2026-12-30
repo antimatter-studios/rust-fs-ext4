@@ -1895,6 +1895,19 @@ fn every_workflow_job_takes_its_runner_from_its_own_gate_job() {
                     );
                     continue;
                 }
+                // keep-chore.yml has no runner choice of its own: core's
+                // workflow runs one job per platform on GitHub-hosted
+                // ubuntu-latest and macos-latest. The documented caller names
+                // @latest (rust-fs-core#658) and its guard refuses a pinned
+                // ref, so this exact call is allowed only there.
+                if uses == "antimatter-studios/rust-fs-core/.github/workflows/keep-chore.yml@latest"
+                {
+                    assert_eq!(
+                        file, "keep-chore.yml",
+                        "{file} jobs.{name} calls core's keep-chore workflow; only keep-chore.yml does"
+                    );
+                    continue;
+                }
                 assert!(
                     uses.starts_with("antimatter-studios/rust-fs-core/.github/workflows/")
                         && GATED_CORE_WORKFLOWS
