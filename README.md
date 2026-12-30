@@ -327,6 +327,19 @@ credited in the License section.
 
 Highlights from the last 50 commits, grouped by date.
 
+### 2026-12-30 — 0.11.0
+
+- An ext4 image opens from a borrowed `&[u8]` without copying it, through
+  `SliceDevice`, `BorrowedFilesystem` and `BorrowedExt4Volume`.
+- Fixes: `FileAPI::read_dir` skips stale entries; `verify` claims each
+  inode's external xattr block; fast symlinks owning xattr blocks keep
+  their target inline; EA-inode xattr values are bounded; `..` is found in
+  indexed directories; and a rename that grows a directory past four
+  extents keeps working (#759).
+- Thanks to @xmkos-dev for #759 and @sharknado55 for #804.
+
+See [CHANGELOG.md](CHANGELOG.md#0110--2026-12-30) for the full notes.
+
 ### 2026-12-22 — 0.10.0
 
 - Releases carry the command-line tools for Windows, on x86_64 and arm64.
@@ -451,18 +464,6 @@ See [CHANGELOG.md](CHANGELOG.md#070--2026-09-30) for the full notes.
 - **The C attribute struct's timestamps widen to `int64_t`, moving every
   field after them.** Consumers must recompile, not relink.
 - Dependencies move to `rust-fs-core` 0.2.4.
-
-### 2026-08-29 — 0.4.1 — the multi-group formatter in front of e2fsck
-
-- `mkfs` output is now checked against `e2fsck` at three and five block
-  groups, including a short final group, and both sizes run in CI. No bug
-  was found: the arithmetic was right, it had simply never been checked.
-- Three `mkfs.ext4` CLI bugs: `-c` consumed the device path and then
-  failed about the path it had just eaten; `-b` reported a bad block size
-  only after opening the device; `-q` suppressed warnings only when it
-  came first.
-- A rebuilt block bitmap reserves what it must not hand out, and a
-  group's uninitialised flags are cleared when it is first allocated from.
 
 ### 2026-05-03 — Phase 1+3+5+6 rollup, ext2/3 RW, crash sweeps
 
@@ -606,7 +607,7 @@ See `examples/capi_demo.rs` for the Rust-side equivalent.
 
 ```toml
 [dependencies]
-rust-fs-ext4 = "0.10"
+rust-fs-ext4 = "0.11"
 ```
 
 ```rust

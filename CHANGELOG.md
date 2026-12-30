@@ -5,6 +5,53 @@ pull request; a release gathers them into a section here.
 
 ## [Unreleased]
 
+## [0.11.0] — 2026-12-30
+
+### Added
+
+- **An ext4 image opens from a borrowed `&[u8]` without copying it.**
+  `SliceDevice<'a>` is a public block device over a slice, and
+  `BorrowedFilesystem<'a>` (`open_slice` / `mount_slice`) and
+  `BorrowedExt4Volume<'a>` (`open_slice` / `mount_slice`) read the image in
+  place, with the lifetime keeping the handle from outliving the bytes.
+
+### Fixed
+
+- **`FileAPI::read_dir` skips stale directory entries.** An entry naming a
+  stale inode (unallocated, reserved or out-of-range, zero mode or link
+  count, or a bad generation) no longer fails the whole directory listing;
+  the readable entries are still returned.
+
+- **Fast symlinks owning xattr blocks no longer have their target read as a block map.** `verify` skips fast symlinks with an external xattr block, and unlink no longer frees blocks named by the target text when `i_blocks` includes an EA-inode xattr charge.
+
+- **`verify` claims each inode's external xattr block.** A consistent volume whose inodes own external xattr blocks no longer reports them as allocated but unclaimed, and shared xattr blocks are accepted; EA inodes and fast symlinks have theirs claimed without reading their inline bytes as block maps.
+
+- **`..` is found in every indexed directory.** An index root that still held
+  the old directory-block tail's bytes was checked against the wrong checksum
+  and skipped, so a path through `..`, such as a relative symlink's target,
+  was reported as not found.
+
+- **EA-inode xattr values are bounded before they are read.** An EA inode
+  whose `i_size` exceeds the 64 KiB xattr limit or the volume's own size is
+  refused as corrupt instead of being allocated whole, allocation failures
+  return an error rather than aborting, and a `getxattr` size probe returns
+  the validated length without materialising the value.
+
+- **A rename that grows its directory past four extents keeps working.**
+  When the new name needed a fifth directory block, the growth promoted the
+  directory's extent root to depth 1 inside the rename's transaction, and
+  removing the old name then read the new leaf from the device, where it was
+  not yet written: the rename failed with `corrupt extent tree: bad extent
+  header magic` (nothing was written). Directory writers inside a
+  transaction now walk the extent tree as the transaction has staged it.
+
+### Thanks to outside contributors
+
+Thank you to the people outside the project for their work on these pull requests:
+
+- @xmkos-dev: #759
+- @sharknado55: #804
+
 ## [0.10.0] — 2026-12-22
 
 ### Added
