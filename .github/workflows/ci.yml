@@ -264,6 +264,10 @@ jobs:
         # Here so a deprecated runtime is refused before any tier takes a
         # runner (#791). It reads the tree only.
         run: bash tests/scripts/test-actions-run-on-node-24.sh
+      - name: Grade keeping chore on main
+        # Its schedule is what keeps a verified copy on main for an outage
+        # (rust-fs-core#658). It reads the tree only.
+        run: bash tests/scripts/test-keep-chore-workflow.sh
       - name: Plan the profile
         id: plan
         env:
