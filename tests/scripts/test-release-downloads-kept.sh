@@ -1,16 +1,29 @@
 #!/usr/bin/env bash
-# CI's release downloads survive GitHub's release storage being down (#779).
+# CI's release downloads survive GitHub's release storage being down (#779),
+# and the Windows CLI jobs use rust-fs-core's shared install-jq action
+# (rust-fs-core#660, #687).
 #
 # Every release asset is served by one host, which answered HTTP 504 for
 # minutes on 2026-11-09, longer than any retry here spans. So a download that
 # passed its checksum is kept in actions/cache, and used after the copy passes
 # that checksum again.
 #
-# This runs what each job runs, in a stand-in workspace: the jq step's own
-# script from ci.yml, and scripts/wasm-tools.sh. `curl` is a stub that serves
-# files from a directory or answers 504. The cache is the job's own cache
-# step: the paths it names are carried from one run's workspace to the next,
-# and nothing else is.
+# This runs scripts/wasm-tools.sh in a stand-in workspace. `curl` is a stub
+# that serves files from a directory or answers 504. The cache is the job's
+# own cache step: the paths it names are carried from one run's workspace to
+# the next, and nothing else is.
+#
+# The Windows CLI jobs no longer carry a local jq helper: both call the shared
+# install-jq action at @latest, which resolves the newest jq, verifies it
+# against the release's checksums, and keeps a verified copy. Its own test in
+# rust-fs-core holds that behaviour; this guard holds the consumer side:
+#
+#   - both Windows CLI jobs use the shared install-jq action at @latest, once;
+#   - no job in ci.yml downloads jq by itself, runs a local helper, or keeps a
+#     local jq cache;
+#   - the repository keeps no scripts/ci-install-jq.sh helper.
+#
+# The check is proven on samples before it is trusted.
 #
 #   bash tests/scripts/test-release-downloads-kept.sh
 set -euo pipefail
@@ -30,7 +43,6 @@ from pathlib import Path
 
 import yaml
 
-JQ_SHA = "7451fbbf37feffb9bf262bd97c54f0da558c63f0748e64152dd87b0a07b6d6ab"
 REPO = Path.cwd()
 jobs = yaml.safe_load(Path(".github/workflows/ci.yml").read_text())["jobs"]
 lock = Path("Cargo.lock").read_text()
@@ -44,8 +56,7 @@ def executable(path, text):
     path.chmod(0o755)
 
 
-# A tool that only knows its version, and the archive the wasm one ships in.
-jq = b"#!/bin/sh\necho jq-1.7.1\n"
+# The archive the wasm tool ships in.
 runner = f"#!/bin/sh\necho wasm-bindgen-test-runner {WASM}\n".encode()
 package = f"wasm-bindgen-{WASM}-x86_64-unknown-linux-musl"
 packed = io.BytesIO()
@@ -61,7 +72,6 @@ def sha(data):
 
 
 released = {
-    "jq-windows-amd64.exe": jq,
     f"{package}.tar.gz": archive,
     f"{package}.tar.gz.sha256sum": f"{sha(archive)}  {package}.tar.gz\n".encode(),
 }
@@ -88,13 +98,8 @@ class Workspace:
     def __init__(self, top, job, restored=None):
         self.root = Path(tempfile.mkdtemp(dir=top))
         self.job = job
-        self.windows = job.startswith("cli-windows")
-        self.checkout = self.root / ("rust-fs-ext4" if self.windows else "")
-        shutil.copytree(REPO / "scripts", self.checkout / "scripts")
-        shutil.copy(REPO / "Cargo.lock", self.checkout)
-        # The stand-in jq has its own checksum, so the pin is swapped for it.
-        for script in (self.checkout / "scripts").glob("*.sh"):
-            script.write_text(script.read_text().replace(JQ_SHA, sha(jq)))
+        shutil.copytree(REPO / "scripts", self.root / "scripts")
+        shutil.copy(REPO / "Cargo.lock", self.root)
         self.tools = self.root / "installed"
         stubs = self.root / "stubs"
         executable(stubs / "curl", CURL)
@@ -124,28 +129,17 @@ class Workspace:
         served.mkdir()
         for name, data in serve.items():
             (served / name).write_bytes(data)
-        if self.windows:
-            step = jq_step(self.job)
-            if step.get("shell", "bash") != "bash":
-                return False, f"its jq step runs in {step['shell']}, straight from the host"
-            script = step["run"].replace(JQ_SHA, sha(jq))
-        else:
-            script = "bash scripts/wasm-tools.sh"
+        script = "bash scripts/wasm-tools.sh"
         done = subprocess.run(
             ["bash", "-e", "-o", "pipefail", "-c", script],
-            cwd=self.checkout, env={**self.env, "HOST": host},
+            cwd=self.root, env={**self.env, "HOST": host},
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
         said = (done.stdout.strip().splitlines() or ["it said nothing"])[-1]
         return done.returncode == 0 and self.installed(), said
 
     def installed(self):
-        if not self.windows:
-            return (self.tools / "bin/wasm-bindgen-test-runner").is_file()
-        listed = self.root / "github-path"
-        return listed.is_file() and any(
-            (Path(line) / "jq.exe").is_file() for line in listed.read_text().split("\n") if line
-        )
+        return (self.tools / "bin/wasm-bindgen-test-runner").is_file()
 
     def kept(self):
         return [
@@ -154,16 +148,11 @@ class Workspace:
         ]
 
 
-def jq_step(job):
-    return next(s for s in jobs[job]["steps"] if str(s.get("name", "")).startswith("jq,"))
-
-
 def cached_paths(job):
     """What the job's cache of kept downloads carries, relative to the workspace."""
     steps = jobs[job]["steps"]
     tool = next(
-        i for i, s in enumerate(steps)
-        if s.get("run") == "chore tools:wasm" or str(s.get("name", "")).startswith("jq,")
+        i for i, s in enumerate(steps) if s.get("run") == "chore tools:wasm"
     )
     return [
         path for step in steps[:tool]
@@ -182,8 +171,108 @@ def swap(files, change):
     return {name: change(data) if not name.endswith("sum") else data for name, data in files.items()}
 
 
+ACTION = "antimatter-studios/rust-fs-core/.github/actions/install-jq@"
+JQ_JOBS = ("cli-windows-x86_64", "cli-windows-arm64")
+DOWNLOAD = re.compile(
+    r"(?i)(?:jqlang/jq|"
+    r"(?:curl|wget|invoke-webrequest|start-bitstransfer|choco(?:latey)?\s+install)[^\n]*\bjq\b)")
+
+
+def strings(node):
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, dict):
+        for value in node.values():
+            yield from strings(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from strings(value)
+
+
+def downloads_jq(step):
+    return bool(DOWNLOAD.search("\n".join(strings(step))))
+
+
+def jq_problems(ci, root):
+    bad = []
+    ci_jobs = ci.get("jobs") or {}
+    for name in JQ_JOBS:
+        job = ci_jobs.get(name)
+        if not job:
+            bad.append(f"{name} is missing")
+            continue
+        uses = [str(s.get("uses", "")) for s in job.get("steps") or []
+                if isinstance(s, dict)]
+        if [u for u in uses if u.startswith(ACTION)] != [ACTION + "latest"]:
+            bad.append(f"{name} does not use the shared install-jq@latest action once")
+    for name, job in ci_jobs.items():
+        for i, step in enumerate(job.get("steps") or [], 1):
+            if not isinstance(step, dict):
+                continue
+            if "scripts/ci-install-jq.sh" in "\n".join(strings(step)):
+                bad.append(f"{name} step {i} runs a local jq helper")
+            if downloads_jq(step):
+                bad.append(f"{name} step {i} downloads jq by itself")
+            if str(step.get("uses", "")).startswith("actions/cache"):
+                with_ = step.get("with") or {}
+                if "jq" in str(with_.get("key", "")) or "jq" in str(with_.get("path", "")):
+                    bad.append(f"{name} step {i} keeps its own jq cache")
+    if (root / "scripts/ci-install-jq.sh").exists():
+        bad.append("a local jq helper scripts/ci-install-jq.sh remains")
+    return bad
+
+
+# Controls: the jq check accepts the shared action, and refuses each way a job
+# can still install jq itself or keep a local copy.
+empty_root = Path("/nonexistent-rust-fs-ext4-root")
+
+
+def sample(step=lambda name: {"uses": ACTION + "latest"}):
+    return {"jobs": {name: {"steps": [step(name), {"run": "jq --version"}]}
+                     for name in JQ_JOBS}}
+
+
+def refused(ci, word):
+    got = jq_problems(ci, empty_root)
+    if not got or not any(word in p for p in got):
+        raise SystemExit(f"FAIL  control: expected {word!r}, got {got}")
+
+
+if jq_problems(sample(), empty_root):
+    raise SystemExit(f"FAIL  control: the shared action was refused: {jq_problems(sample(), empty_root)}")
+refused({"jobs": {k: v for k, v in sample()["jobs"].items() if k != JQ_JOBS[0]}},
+        "cli-windows-x86_64 is missing")
+refused(sample(lambda name: {"run": "true"} if name.endswith("arm64")
+               else {"uses": ACTION + "latest"}),
+        "cli-windows-arm64 does not use the shared install-jq@latest action once")
+refused(sample(lambda name: {"uses": ACTION + "v0.8.0"}),
+        "does not use the shared install-jq@latest action once")
+duplicated = sample()
+duplicated["jobs"][JQ_JOBS[0]]["steps"].append({"uses": ACTION + "latest"})
+refused(duplicated, "does not use the shared install-jq@latest action once")
+refused({"jobs": {**sample()["jobs"], "other": {"steps": [
+    {"run": "curl -fLO https://github.com/jqlang/jq/releases/latest/download/jq-windows-amd64.exe"}]}}},
+        "other step 1 downloads jq by itself")
+refused({"jobs": {**sample()["jobs"], "other": {"steps": [
+    {"run": "Invoke-WebRequest -Uri $url -OutFile jq.exe"}]}}},
+        "other step 1 downloads jq by itself")
+refused({"jobs": {**sample()["jobs"], "other": {"steps": [
+    {"run": "scripts/ci-install-jq.sh tmp/kept-jq"}]}}},
+        "other step 1 runs a local jq helper")
+refused({"jobs": {**sample()["jobs"], "other": {"steps": [
+    {"uses": "actions/cache@v6", "with": {
+        "path": "rust-fs-ext4/tmp/kept-downloads/jq", "key": "kept-jq"}}]}}},
+        "other step 1 keeps its own jq cache")
+with tempfile.TemporaryDirectory() as tmp:
+    (Path(tmp) / "scripts").mkdir()
+    (Path(tmp) / "scripts/ci-install-jq.sh").write_text("#!/bin/sh\n")
+    got = jq_problems(sample(), Path(tmp))
+    if not any("a local jq helper" in p for p in got):
+        raise SystemExit(f"FAIL  control: a local jq helper was accepted: {got}")
+
+
 with tempfile.TemporaryDirectory(prefix="kept.", dir=os.environ.get("TMPDIR")) as top:
-    for job in ("wasm", "cli-windows-x86_64", "cli-windows-arm64"):
+    for job in ("wasm",):
         check(job, cached_paths(job), "no cache step carries a kept download", "nothing is kept")
 
         first = Workspace(top, job)
@@ -217,6 +306,11 @@ with tempfile.TemporaryDirectory(prefix="kept.", dir=os.environ.get("TMPDIR")) a
         ok, said = wrong.run("up", swap(released, lambda data: data + b"\n"))
         check(job, not ok and not wrong.installed(), "a download that fails its checksum was used", said)
         check(job, not wrong.kept(), "a download that fails its checksum was kept", said)
+
+bad = jq_problems({"jobs": jobs}, REPO)
+if bad:
+    for b in bad:
+        problems.append(b)
 
 if problems:
     sys.exit("\n".join(f"FAIL  {problem}" for problem in problems))

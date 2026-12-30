@@ -1175,13 +1175,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
         with:
           toolchain: 1.95.0
-      - name: Keep the verified jq for when its host is down
-        uses: actions/cache@v6
-        with:
-          path: rust-fs-ext4/tmp/kept-downloads/jq
-          key: ${{ runner.os }}-kept-jq-${{ hashFiles('rust-fs-ext4/scripts/ci-install-jq.sh') }}
+      # The newest jq, verified against its published checksums, with a kept
+      # copy for an outage of GitHub's release storage (#660). Shared here
+      # from rust-fs-core; a run on main saves the verified copy for all branches.
       - name: jq, which the suite reads every report with
-        run: bash scripts/ci-install-jq.sh
+        uses: antimatter-studios/rust-fs-core/.github/actions/install-jq@latest
       # As the release builds it. package-cli.sh refuses a binary that
       # imports VCRUNTIME140.dll, so this job proves the flag removes it.
       - name: Build the tools
@@ -1260,13 +1258,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
         with:
           toolchain: 1.95.0
-      - name: Keep the verified jq for when its host is down
-        uses: actions/cache@v6
-        with:
-          path: rust-fs-ext4/tmp/kept-downloads/jq
-          key: ${{ runner.os }}-kept-jq-${{ hashFiles('rust-fs-ext4/scripts/ci-install-jq.sh') }}
+      # The newest jq, verified against its published checksums, with a kept
+      # copy for an outage of GitHub's release storage (#660). Shared here
+      # from rust-fs-core; a run on main saves the verified copy for all branches.
       - name: jq, which the suite reads every report with
-        run: bash scripts/ci-install-jq.sh
+        uses: antimatter-studios/rust-fs-core/.github/actions/install-jq@latest
       # As the release builds it. package-cli.sh refuses a binary that
       # imports VCRUNTIME140.dll, so this job proves the flag removes it.
       - name: Build the tools
