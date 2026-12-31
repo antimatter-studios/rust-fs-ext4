@@ -5,9 +5,10 @@ on:
     tags:
       - 'v*.*.*'
 
-# EVERY JOB READS, AND ONE JOB WRITES (#329).
+# EVERY JOB READS, AND ONLY THE TWO JOBS THAT SHIP WRITE (#329).
 #
-# `contents: write` is held by the `cli` job alone, which calls
+# `contents: write` is held by `publish`, which creates the release as a
+# draft and uploads its .crate, and by the `cli` job, which calls
 # rust-fs-core's release-cli workflow; there, only its `attach` job holds
 # it, and that job checks nothing out. Every action here is pinned to
 # a commit SHA, with the tag it stood for beside it: a tag is a pointer its
@@ -122,6 +123,11 @@ jobs:
       # tarballs (rust-fs-core#618); ci.yml's cli-windows jobs run the CLI
       # suite against the same two zips.
       windows: true
+      # The release is created as a draft with its .crate by `publish`
+      # (rust-fs-core#674, #675); release-cli's attach job refuses to publish
+      # it until it holds that crate and every tool, so it never becomes
+      # latest before the tools are attached.
+      crate: true
 
   publish-gate:
     needs: ci
@@ -143,7 +149,7 @@ jobs:
     permissions:
       id-token: write
       attestations: write
-      contents: read
+      contents: write
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -201,6 +207,7 @@ jobs:
         uses: antimatter-studios/agent-skills/.github/actions/changelog-notes@ed0b96812c5908478dcd84543debf4d5f8bf87e3
         with:
           tag: ${{ github.ref_name }}
+          output-file: ${{ runner.temp }}/release-notes.md
       # PROVENANCE. `cargo publish` (Rust 1.95) leaves no `.crate` under
       # target/package, so v0.9.0 published and then had nothing to attest
       # (#776). The crate is packaged here, on every run, the same packaging
@@ -238,6 +245,26 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: target/package/*.crate
+
+      # A DRAFT, SO ONLY release-cli PUBLISHES IT (rust-fs-core#674, #675).
+      # A public release is what an install from latest gets, so the release
+      # stays a draft until release-cli's attach job has uploaded every tool
+      # and checked the assets back from GitHub. `cli` passes `crate: true`,
+      # so that job refuses to publish until this crate is attached too.
+      - name: attach the crate to a draft GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release-notes.md"
+          else
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+              --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi
+          gh release upload "$GITHUB_REF_NAME" target/package/*.crate --clobber
       # WHAT THE JOB HELD, memory and disk, even when a step failed: the
       # reading worth having is the one from the run that went wrong.
       - name: Report what the job held
