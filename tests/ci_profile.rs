@@ -2382,13 +2382,14 @@ fn the_release_gate_is_the_ci_workflow_itself() {
          release.yml's call is the tag's run of this workflow"
     );
 
-    // THE TAG CHECK STAYS, and it is a step rather than prose.
+    // THE TAG CHECK STAYS, and it is a step rather than prose: the tag is
+    // the version (rust-fs-core#452), so it refuses a ref that is not one.
     let verify = job(&document, "verify-tag", &path);
     assert!(
         steps_of(verify, "verify-tag")
             .iter()
-            .any(|step| run_of(step).contains("does not match Cargo.toml version")),
-        "release jobs.verify-tag no longer compares the tag with the manifest"
+            .any(|step| run_of(step).contains("not a vX.Y.Z tag")),
+        "release jobs.verify-tag no longer refuses a ref that is not a vX.Y.Z tag"
     );
 
     // NOTHING ELSE RE-TESTS, and nothing else boots a guest or installs
