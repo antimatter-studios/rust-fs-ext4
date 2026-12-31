@@ -88,7 +88,7 @@ local `[patch]` docs/developing-against-core.md describes):
 | Trait | Implemented by | Built on |
 |---|---|---|
 | `VolumeAPI`, `OpenVolume` | `Ext4Volume<S: BlockRead>` | `salvage::find_superblock` (the geometry, from a backup when the primary is damaged), `superblock_copies`, `quick_damage` (health: the superblock copies, descriptor tables and root directory), `features::check_mountable` (support) |
-| `PrimitiveAPI` | `Ext4Volume` | `structures()`: superblock copies, every copy of the descriptors, each group's bitmaps and inode table, the journal superblock |
+| `PrimitiveAPI` | `Ext4Volume` | `structures()`: superblock copies, every copy of the descriptors, each group's bitmaps and inode table, the journal superblock; `alternate_copies()`: the journal ring's copies of a directory block, newest transaction first |
 | `SalvageAdapter` | `Ext4Adapter` | `salvage::Ext4Salvage`; blocks are the cluster layout, so plans may name block runs; core's `materialize` and `plan_reader` |
 | `FileAPI` | `Ext4Volume` (`Node` = inode number) | `Filesystem::read_dir_ino`, `stat_ino`, `read_ino`, `read_link_ino` over a device whose writes fail |
 
@@ -103,9 +103,12 @@ it was live, so a hard-linked inode has one named claim per link.
 Geometry hypotheses (`Ext4Hypothesis`) are the superblock copies that parse,
 from the layout and from the default backup groups, sound ones first.
 
-What the shared types do not cover stays in the crate: the journal's older
-copies of metadata blocks (`scan_journal`). The points ext4 raised against
-the traits are on rust-fs-core#453.
+`PrimitiveAPI::alternate_copies` lists the journal ring's copies of a
+directory block the caller names (role `Directory`, one block-aligned
+filesystem block) with `AlternateCopySource::Journal` and the transaction
+sequence, newest first; each reads through `Salvage::read_extent`. Copies of
+other metadata structures stay format-specific for now in `scan_journal`.
+The points ext4 raised against the traits are on rust-fs-core#453.
 
 No existing API is removed or renamed: `Filesystem`, the C ABI and the
 modules above keep compiling unchanged, and the layers are an addition.
