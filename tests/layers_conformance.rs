@@ -25,7 +25,8 @@ use fs_core::layers::conformance::salvage::{
     run_sources, DamagedSource, Evidence, Overlay, SourceDriver,
 };
 use fs_core::layers::{
-    DamageKind, Extent, FileAPI, NodeKind, OpenVolume, SalvageAdapter, VolumeAPI,
+    AlternateCopySource, DamageKind, Extent, FileAPI, Integrity, NodeKind, OpenVolume,
+    PrimitiveAPI, SalvageAdapter, Structure, StructureRole, VolumeAPI,
 };
 use fs_core::BlockRead;
 use fs_ext4::checksum::Checksummer;
@@ -326,5 +327,98 @@ fn every_parseable_superblock_copy_is_a_hypothesis() {
     for hypothesis in &hypotheses {
         let salvage = volume.salvage_with(hypothesis).unwrap();
         assert!(!salvage.all_candidates().unwrap().is_empty());
+    }
+}
+
+/// A directory block destroyed in place is listed as alternate copies from
+/// the journal ring through the shared primitive layer, newest first, and
+/// each copy reads through the salvage verb.
+#[test]
+fn a_damaged_directory_block_lists_its_journal_copies() {
+    let image = ImageDev::new("alternate-copies", 8 << 20);
+    format_filesystem_with_flavor(
+        &*image,
+        Some("alternate-copies"),
+        Some([5; 16]),
+        8 << 20,
+        1024,
+        FsFlavor::Ext3,
+    )
+    .unwrap();
+    let dir = {
+        let fs = fs_ext4::Filesystem::mount(image.clone()).unwrap();
+        let dir = fs.apply_mkdir("/d", 0o755).unwrap();
+        for i in 0..4 {
+            let path = format!("/d/f{i}");
+            fs.apply_create(&path, 0o644).unwrap();
+        }
+        dir
+    };
+    let (location, block, block_size) = {
+        let source = source_of(&image);
+        let sb = salvage::find_superblock(&*source)
+            .unwrap()
+            .superblock
+            .unwrap();
+        let descriptors = salvage::group_descriptors(&*source, &sb, 0);
+        let record = salvage::read_inode(&*source, &sb, &descriptors, dir).unwrap();
+        let blocks = salvage::read_directory(&*source, &sb, &record);
+        let location = blocks.blocks[0].1;
+        let block_size = u64::from(sb.block_size());
+        (location, location.offset / block_size, block_size)
+    };
+    let expected = {
+        let source = source_of(&image);
+        let sb = salvage::find_superblock(&*source)
+            .unwrap()
+            .superblock
+            .unwrap();
+        let scan = salvage::scan_journal(&*source, &sb).unwrap();
+        scan.copies_of(block)
+            .into_iter()
+            .map(|copy| {
+                (
+                    copy.location.offset,
+                    copy.location.length,
+                    u64::from(copy.sequence),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        !expected.is_empty(),
+        "the journal holds no copy of directory block {block}"
+    );
+    image.write(location.offset, &vec![0u8; block_size as usize]);
+    let volume = Ext4Volume::open_for_salvage(Source(image.clone())).unwrap();
+    let structure = Structure {
+        name: format!("directory block {block} of /d"),
+        role: StructureRole::Directory,
+        location: Extent::new(location.offset, location.length),
+        copy: 0,
+        integrity: Integrity::Failed,
+    };
+    let listed = volume.alternate_copies(&structure).unwrap();
+    assert!(
+        !listed.is_empty(),
+        "the layer lists no alternate copy of the damaged directory block"
+    );
+    assert_eq!(listed.len(), expected.len(), "{listed:?}");
+    assert_eq!(listed[0].location.offset, expected[0].0);
+    let salvage = volume.salvage().unwrap();
+    for (copy, &(offset, length, sequence)) in listed.iter().zip(&expected) {
+        assert_eq!(copy.source, AlternateCopySource::Journal);
+        assert_eq!(copy.location.offset, offset);
+        assert_eq!(copy.location.length, length);
+        assert_eq!(copy.sequence, Some(sequence));
+        assert_eq!(copy.recorded_at, None);
+        let mut through_extent = vec![0u8; length as usize];
+        let read = salvage
+            .read_extent(copy.location, 0, &mut through_extent)
+            .unwrap();
+        assert_eq!(read, through_extent.len());
+        let mut stored = vec![0u8; length as usize];
+        volume.source().read_at(offset, &mut stored).unwrap();
+        assert_eq!(through_extent, stored);
     }
 }

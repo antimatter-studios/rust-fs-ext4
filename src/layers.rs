@@ -18,12 +18,12 @@ use crate::inode::{InodeFlags, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 use crate::salvage::{self as native, Ext4Salvage};
 use crate::superblock::{Superblock, SUPERBLOCK_OFFSET, SUPERBLOCK_SIZE};
 use fs_core::layers::{
-    check_bounds, ApiError, Candidate, CandidateKind, CandidateState, Capabilities, ClusterLayout,
-    Damage, DamageKind, DamageReport, DirEntry, Extent, ExtentWalk, FileAPI, Geometry, Integrity,
-    Metadata, NodeKind, OpenVolume, Parent, ParentClaim, PrimitiveAPI, Probe, Recognition,
-    SalvageAdapter, SalvageError, ScanReport, Severity, Sink, Structure, StructureRole,
-    SuperblockCopy, Timestamp, Tree, TreeNode, VolumeAPI, VolumeHealth, VolumeSupport, WalkEnd,
-    WalkExtent,
+    check_bounds, AlternateCopy, AlternateCopySource, ApiError, Candidate, CandidateKind,
+    CandidateState, Capabilities, ClusterLayout, Damage, DamageKind, DamageReport, DirEntry,
+    Extent, ExtentWalk, FileAPI, Geometry, Integrity, Metadata, NodeKind, OpenVolume, Parent,
+    ParentClaim, PrimitiveAPI, Probe, Recognition, SalvageAdapter, SalvageError, ScanReport,
+    Severity, Sink, Structure, StructureRole, SuperblockCopy, Timestamp, Tree, TreeNode, VolumeAPI,
+    VolumeHealth, VolumeSupport, WalkEnd, WalkExtent,
 };
 use fs_core::BlockRead;
 use serde::{Deserialize, Serialize};
@@ -617,6 +617,32 @@ macro_rules! impl_primitive_api {
             }
         }
         Ok(found)
+    }
+
+    /// A directory block's journal copies, newest transaction first. The
+    /// structure names one block as stored on the volume: its location is
+    /// one block-aligned filesystem block. Other structures have no
+    /// alternate copies here yet.
+    fn alternate_copies(&self, structure: &Structure) -> Result<Vec<AlternateCopy>, SalvageError> {
+        if !matches!(structure.role, StructureRole::Directory) {
+            return Ok(Vec::new());
+        }
+        let block_size = self.block_size();
+        if structure.location.length != block_size || structure.location.offset % block_size != 0 {
+            return Ok(Vec::new());
+        }
+        let block = structure.location.offset / block_size;
+        let scan = native::scan_journal(self.source_ref(), self.sb()).map_err(salvage_error)?;
+        Ok(scan
+            .copies_of(block)
+            .into_iter()
+            .map(|copy| AlternateCopy {
+                location: extent(copy.location),
+                source: AlternateCopySource::Journal,
+                sequence: Some(u64::from(copy.sequence)),
+                recorded_at: None,
+            })
+            .collect())
     }
 
         }
