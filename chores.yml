@@ -1019,13 +1019,17 @@ tasks:
     # lines and 5600 bytes in PR #765's CI run 49102223718 (job 151047925791)
     # with every test passing; the row now allows about 10% over that. The
     # raise is measured, not a fit: the run printed all 39 scripts.
+    # The release-draft guard (tests/scripts/test-release-is-created-as-a-draft.sh)
+    # added with rust-fs-core#674 brought the tier to 129 lines and 6906 bytes
+    # in PR #818's CI run 52912604827 (job 163817169874) with every test
+    # passing; the row now allows about 10% over that, 142 lines and 7600 bytes.
     # By glob, so a test added later needs no edit here -- a guard that
     # has to be registered somewhere else is a guard that gets silently
     # skipped.
     cmds:
       - |
         set -eu
-        bash ../rust-fs-core/scripts/tier.sh test:scripts scripts 118 6200 -- bash -c '
+        bash ../rust-fs-core/scripts/tier.sh test:scripts scripts 142 7600 -- bash -c '
           set -eu
           for t in tests/scripts/*.sh; do
             echo "== $t"
