@@ -24,7 +24,12 @@
 //! The tools and the kernel run in the harness VM; the test fails without
 //! it.
 
+use fs_core::layers::{
+    AlternateCopySource, Extent as LayerExtent, Integrity as LayerIntegrity, OpenVolume,
+    PrimitiveAPI, Structure, StructureRole,
+};
 use fs_core::{BlockRead, FileDevice};
+use fs_ext4::layers::Ext4Volume;
 use fs_ext4::salvage::{
     find_superblock, group_descriptors, read_directory, read_inode, scan_dir_block, scan_journal,
     DirContext, Integrity,
@@ -234,6 +239,61 @@ fn check(tag: &str, kind: &str, args: &[&str], checksummed: bool) {
             names.contains(format!("f{i}").as_bytes()),
             "[{tag}] the journal's copy of /d lacks f{i}"
         );
+    }
+
+    // The same copies through the shared primitive layer: a directory block
+    // structure at the destroyed block lists the journal's copies newest
+    // first, and each reads through the salvage verb.
+    let volume = Ext4Volume::open_for_salvage(FileDevice::open(&image).unwrap()).unwrap();
+    let structure = Structure {
+        name: format!("directory block {block} of /d"),
+        role: StructureRole::Directory,
+        location: LayerExtent::new(location.offset, location.length),
+        copy: 0,
+        integrity: LayerIntegrity::Failed,
+    };
+    let listed = volume.alternate_copies(&structure).unwrap();
+    assert!(
+        !listed.is_empty(),
+        "[{tag}] the layer lists no alternate copy of directory block {block}"
+    );
+    let expected_copies = scan.copies_of(block);
+    assert_eq!(listed.len(), expected_copies.len(), "[{tag}] {listed:?}");
+    assert_eq!(
+        listed[0].location.offset, newest.location.offset,
+        "[{tag}] the newest journal copy is not first"
+    );
+    let salvage = volume.salvage().unwrap();
+    for (copy, found) in listed.iter().zip(&expected_copies) {
+        assert_eq!(
+            copy.source,
+            AlternateCopySource::Journal,
+            "[{tag}] {copy:?}"
+        );
+        assert_eq!(
+            copy.location.offset, found.location.offset,
+            "[{tag}] {copy:?} against {found:?}"
+        );
+        assert_eq!(
+            copy.location.length, found.location.length,
+            "[{tag}] {copy:?}"
+        );
+        assert_eq!(
+            copy.sequence,
+            Some(u64::from(found.sequence)),
+            "[{tag}] {copy:?}"
+        );
+        assert_eq!(copy.recorded_at, None, "[{tag}] {copy:?}");
+        let mut through_extent = vec![0u8; copy.location.length as usize];
+        let read = salvage
+            .read_extent(copy.location, 0, &mut through_extent)
+            .unwrap();
+        assert_eq!(read, through_extent.len(), "[{tag}] {copy:?}");
+        let mut stored = vec![0u8; copy.location.length as usize];
+        (&source as &dyn BlockRead)
+            .read_at(copy.location.offset, &mut stored)
+            .unwrap();
+        assert_eq!(through_extent, stored, "[{tag}] {copy:?}");
     }
     let _ = std::fs::remove_file(&image);
 }
