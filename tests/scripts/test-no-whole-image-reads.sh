@@ -78,7 +78,6 @@ fuzz/shared/walk.rs|Bytes|the fuzzer's own input, already in memory
 src/block_cache.rs|CountingDevice|at most 64 KiB, a few blocks for the cache under test
 src/block_io.rs|Strict|four 512-byte sectors, a byte model for alignment
 src/cli/ext4/device.rs|Trial|a write overlay for a trial of a change; holds only the trial's writes, in 4 KiB pieces
-src/fs.rs|BufferedDev|a read-only wrapper over the device; holds only the open transaction's staged blocks
 src/fs_core_bridge.rs|InMemoryFsCore|4 KiB at most, bytes to round-trip through the adapter
 tests/journal_mount_recovery.rs|InterruptedDevice|a file device; holds only writes pending write-back
 tests/wasm.rs|MemDev|wasm32-unknown-unknown has no file system to put an image on
