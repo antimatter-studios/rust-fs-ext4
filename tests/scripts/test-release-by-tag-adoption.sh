@@ -105,7 +105,7 @@ need("cargo publish" in publish_text and re.search(r"cargo publish[^\n]*--allow-
      "release.yml jobs.publish must publish with --allow-dirty after setting the version")
 depth = (psteps[0].get("with") or {}).get("fetch-depth", 1)
 need(depth == 0 or depth >= 2,
-     "release.yml jobs.publish must fetch the tag's parent and the tags for release-notes.sh and changelog-publish.sh")
+     "release.yml jobs.publish must fetch the tag's parent for release-notes.sh")
 
 # release-set-version runs before anything reads Cargo.toml's version.
 publish_commands = [c for s in psteps for c in commands(s)]
@@ -117,8 +117,33 @@ first_version_read = next((i for i, c in enumerate(publish_commands)
 need(set_version_at is not None and first_version_read is not None and
      set_version_at < first_version_read,
      "release.yml jobs.publish must run release-set-version.sh before the version is read")
-need("changelog-publish.sh" in publish_text,
-     "release.yml jobs.publish must generate the full changelog with changelog-publish.sh")
+need("changelog-publish.sh" not in publish_text and "features-publish.sh" not in publish_text,
+     "release.yml jobs.publish must leave generated page publication to the pages workflow")
+
+# --- pages: the generated changelog and features page are published ---------
+pages = load(".github/workflows/pages.yml")
+page_jobs = pages.get("jobs") or {}
+need(page_jobs, "pages.yml must have jobs that build and deploy the published pages")
+pages_text = "\n".join(c for job in page_jobs.values()
+                       for s in steps(job) for c in commands(s))
+need("changelog-publish.sh" in pages_text and "RELEASE_REF" in pages_text,
+     "pages.yml must generate the changelog with changelog-publish.sh for the release tag")
+need("features-publish.sh" in pages_text and "RELEASE_REF" in pages_text,
+     "pages.yml must generate the features page with features-publish.sh for the release tag")
+need("changelog-gather.sh" not in pages_text and "features-gather.sh" not in pages_text,
+     "pages.yml must publish tag-versioned pages without gathering fragments")
+pon = pages.get("on", pages.get(True)) or {}
+runs = pon.get("workflow_run") or {}
+page_triggers = runs.get("workflows") or []
+need("release" in page_triggers and "completed" in (runs.get("types") or []),
+     "pages.yml must run when the release workflow completes")
+need(not any(str(j.get("uses", "")) == "./.github/workflows/pages.yml"
+             for j in jobs.values()),
+     "release.yml should not hold pages write grants; pages.yml owns the deploy")
+readme = (root / "README.md").read_text()
+need("https://antimatter-studios.github.io/rust-fs-ext4/features.html" in readme and
+     "https://antimatter-studios.github.io/rust-fs-ext4/changelog.html" in readme,
+     "README.md must link the published features page and changelog")
 
 cli = jobs.get("cli") or {}
 need((cli.get("with") or {}).get("version-from-tag") is True,

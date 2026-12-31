@@ -166,8 +166,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-          # release-notes.sh compares the tagged commit with its parent, and
-          # changelog-publish.sh needs the tags this commit is merged behind.
+          # release-notes.sh compares the tagged commit with its parent.
           fetch-depth: 0
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
@@ -226,11 +225,6 @@ jobs:
       - name: the release notes are the tagged pull request's fragment
         shell: bash
         run: bash ../rust-fs-core/scripts/release-notes.sh "$GITHUB_REF_NAME" > "$RUNNER_TEMP/release-notes.md"
-      # The full changelog is generated from the tags and fragments, never
-      # committed: CHANGELOG.md stays frozen at its last gathered release.
-      - name: the full changelog is generated from the tags and fragments
-        shell: bash
-        run: bash ../rust-fs-core/scripts/changelog-publish.sh "$GITHUB_REF_NAME" > "$RUNNER_TEMP/CHANGELOG.md"
       # PROVENANCE. `cargo publish` (Rust 1.95) leaves no `.crate` under
       # target/package, so v0.9.0 published and then had nothing to attest
       # (#776). The crate is packaged here, on every run, the same packaging

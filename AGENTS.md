@@ -310,7 +310,11 @@ or `fix:` pull request is tagged `vX.Y.Z` by `release-on-merge.yml`, and
 (`release-set-version.sh`). `Cargo.toml` holds the `0.0.0` placeholder and no
 release commit is ever made. `CHANGELOG.md` is frozen at 0.11.0: a release's
 notes are the tagged pull request's `changelog.d/` fragment, and fragments are
-never gathered. `tests/scripts/test-release-by-tag-adoption.sh` holds the guard.
+never gathered. When `release.yml` succeeds for a tag, `.github/workflows/pages.yml`
+renders the published changelog with `changelog-publish.sh` and the features
+page with `features-publish.sh`, deployed to GitHub Pages and linked from the
+README, while the committed files stay frozen.
+`tests/scripts/test-release-by-tag-adoption.sh` holds the guard.
 
 ## Clean room
 
