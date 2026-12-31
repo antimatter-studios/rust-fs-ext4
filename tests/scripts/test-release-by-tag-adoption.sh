@@ -103,9 +103,9 @@ need("cargo package" in publish_text and "--allow-dirty" in publish_text,
      "release.yml jobs.publish must package with --allow-dirty after setting the version")
 need("cargo publish" in publish_text and re.search(r"cargo publish[^\n]*--allow-dirty", publish_text),
      "release.yml jobs.publish must publish with --allow-dirty after setting the version")
-need((psteps[0].get("with") or {}).get("fetch-depth", 1) >= 2 or
-     any("fetch-depth: 0" in str(s) for s in psteps),
-     "release.yml jobs.publish must fetch the tag's parent for release-notes.sh")
+depth = (psteps[0].get("with") or {}).get("fetch-depth", 1)
+need(depth == 0 or depth >= 2,
+     "release.yml jobs.publish must fetch the tag's parent and the tags for release-notes.sh and changelog-publish.sh")
 
 # release-set-version runs before anything reads Cargo.toml's version.
 publish_commands = [c for s in psteps for c in commands(s)]
@@ -134,7 +134,7 @@ checkout = next((s for s in ssteps
 need(checkout is not None, "ci.yml jobs.semver checks nothing out")
 need((checkout.get("with") or {}).get("fetch-depth") == 0,
      "ci.yml jobs.semver must fetch the tags (fetch-depth: 0) for release-version.sh")
-semver_text = "\n".join(c for s in ssteps for c in commands(s))
+semver_text = "\n".join(str(s) for s in ssteps)
 need("SEMVER_CHECK_PR_TITLE" in semver_text,
      "ci.yml jobs.semver must set SEMVER_CHECK_PR_TITLE for semver-check.sh")
 need("git log -1 --format=%s" in semver_text,

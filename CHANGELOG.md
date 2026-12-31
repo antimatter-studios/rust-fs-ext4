@@ -1,7 +1,13 @@
 # Changelog
 
-Changes not yet released are fragments in [`changelog.d/`](changelog.d/), one per
-pull request; a release gathers them into a section here.
+This file is **frozen** at the last gathered release (0.11.0). Every pull
+request merged to `main` is now a release versioned by its `vX.Y.Z` tag
+(rust-fs-core#452), and tags are the source of truth: a release's notes are
+the `changelog.d/` fragment of the pull request it tags, fragments are never
+gathered into this file, and the full changelog is generated from the tags and
+fragments and published by the release tooling (rust-fs-core's
+`scripts/changelog-publish.sh`). Unreleased entries remain fragments in
+[`changelog.d/`](changelog.d/), one per pull request.
 
 ## [Unreleased]
 

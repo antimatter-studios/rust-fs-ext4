@@ -956,6 +956,9 @@ jobs:
       OUTPUT_BUDGET_FAIL_TAIL: "200"
     steps:
       - uses: actions/checkout@v7
+        with:
+          # release-version.sh reads the vX.Y.Z tags to decide the bump.
+          fetch-depth: 0
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
@@ -967,6 +970,26 @@ jobs:
       - name: C toolchain for the gated runner
         if: runner.environment == 'self-hosted'
         run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
+      # THE TAGS ARE THE VERSION (rust-fs-core#452): Cargo.toml holds a
+      # placeholder, and the bump is the one the pull request's title will
+      # release. A merge-queue or tag-dispatch run has no pull request in its
+      # event, so the title is the head commit's subject (a squash merge's
+      # subject is its pull request's title).
+      - name: Read the pull request title for the semver bump
+        id: pr-title
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = pull_request ]; then
+            title="$PR_TITLE"
+          else
+            title="$(git log -1 --format=%s "$GITHUB_SHA")"
+          fi
+          [ -n "$title" ] || { echo "::error::no pull request title to take the semver bump from" >&2; exit 1; }
+          echo "title=$title" >> "$GITHUB_OUTPUT"
       - name: Read the pinned toolchain
         id: pin
         run: sed -n 's/^channel = "\(.*\)"$/toolchain=\1/p' rust-toolchain.toml >> "$GITHUB_OUTPUT"
@@ -994,6 +1017,8 @@ jobs:
           restore-keys: ${{ runner.os }}-semver-cargo-deps-
       - name: chore check:semver
         id: tier
+        env:
+          SEMVER_CHECK_PR_TITLE: ${{ steps.pr-title.outputs.title }}
         run: chore check:semver
       - name: Keep the tier logs
         # Not before the tier ran: there is no log then, and this step's red

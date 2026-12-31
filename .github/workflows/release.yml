@@ -4,6 +4,9 @@ on:
   push:
     tags:
       - 'v*.*.*'
+  # release-on-merge pushes a tag with GITHUB_TOKEN (which starts no workflow)
+  # and then dispatches this workflow for the tag.
+  workflow_dispatch:
 
 # EVERY JOB READS, AND ONLY THE TWO JOBS THAT SHIP WRITE (#329).
 #
@@ -42,12 +45,11 @@ jobs:
         run: runner-gate pick linux-x64
 
 
-  # Cheap and release-specific: a tag that disagrees with Cargo.toml would
-  # publish a version nobody asked for, and a version number taken by
-  # mistake cannot be reclaimed.
+  # Cheap and release-specific: the tag is the version (rust-fs-core#452),
+  # so a release runs only for a vX.Y.Z tag, never for a branch.
   verify-tag:
     needs: verify-tag-gate
-    name: verify tag matches Cargo.toml
+    name: verify the version tag
     runs-on: ${{ needs.verify-tag-gate.outputs.runner }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -57,16 +59,22 @@ jobs:
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - name: Compare the tag against the manifest
+      - name: Refuse anything but a version tag
+        shell: bash
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF_NAME#v}"
-          crate_ver=$(grep -m1 '^version' Cargo.toml | sed -E 's/version *= *"(.*)"/\1/')
-          if [ "$tag" != "$crate_ver" ]; then
-            echo "tag $tag does not match Cargo.toml version $crate_ver" >&2
+          case "$GITHUB_REF" in
+            refs/tags/v*) ;;
+            *)
+              echo "::error::release runs on a version tag, not $GITHUB_REF" >&2
+              exit 1 ;;
+          esac
+          version="${GITHUB_REF_NAME#v}"
+          if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::$GITHUB_REF_NAME is not a vX.Y.Z tag" >&2
             exit 1
           fi
-          echo "tag and Cargo.toml agree on $crate_ver"
+          echo "releasing $GITHUB_REF_NAME"
 
   # THE WHOLE BRANCH GATE, UNMODIFIED. The tag's tree has already passed
   # that workflow on main, so the release re-test is the one definition
@@ -128,6 +136,10 @@ jobs:
       # it until it holds that crate and every tool, so it never becomes
       # latest before the tools are attached.
       crate: true
+      # The tags are the version (rust-fs-core#452): each packaging leg writes
+      # the tag's version into its checkout and takes its notes from the
+      # tagged pull request's changelog.d/ fragment, not a CHANGELOG section.
+      version-from-tag: true
 
   publish-gate:
     needs: ci
@@ -154,13 +166,13 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
+          # release-notes.sh compares the tagged commit with its parent, and
+          # changelog-publish.sh needs the tags this commit is merged behind.
+          fetch-depth: 0
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          persist-credentials: false
       # rust-fs-core's scripts, at the ref chores.yml pins (read from there
       # rather than restated; chore itself has no build for every runner
       # this job uses). Core's package guard below is the one copy, run in
@@ -179,6 +191,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable, 2026-09-27
         with:
           toolchain: 1.95.0
+
+      # THE TAGS ARE THE VERSION (rust-fs-core#452): git holds a placeholder,
+      # and the tag's version is written into this CI checkout before anything
+      # reads it. Nothing is committed. `cargo package` and `cargo publish`
+      # pass --allow-dirty because the manifest is now modified.
+      - name: the tag is the version
+        shell: bash
+        run: bash ../rust-fs-core/scripts/release-set-version.sh "$GITHUB_REF_NAME"
 
       # A version already on crates.io cannot be published again, and a
       # re-tag — or a release published by hand — would otherwise fail
@@ -200,14 +220,17 @@ jobs:
         if: steps.already.outputs.published == 'false'
         id: auth
 
-      # A tag the CHANGELOG does not describe stops here, before crates.io has
-      # anything: the release body is that section, from github-guard's changelog
-      # extraction through agent-skills' changelog-notes action.
-      - name: the CHANGELOG describes this version
-        uses: antimatter-studios/agent-skills/.github/actions/changelog-notes@ed0b96812c5908478dcd84543debf4d5f8bf87e3
-        with:
-          tag: ${{ github.ref_name }}
-          output-file: ${{ runner.temp }}/release-notes.md
+      # THE NOTES ARE THE TAGGED PULL REQUEST'S FRAGMENT (rust-fs-core#452):
+      # fragments are never gathered, so the release body is the changelog.d/
+      # file(s) the tagged commit added or changed, not a CHANGELOG section.
+      - name: the release notes are the tagged pull request's fragment
+        shell: bash
+        run: bash ../rust-fs-core/scripts/release-notes.sh "$GITHUB_REF_NAME" > "$RUNNER_TEMP/release-notes.md"
+      # The full changelog is generated from the tags and fragments, never
+      # committed: CHANGELOG.md stays frozen at its last gathered release.
+      - name: the full changelog is generated from the tags and fragments
+        shell: bash
+        run: bash ../rust-fs-core/scripts/changelog-publish.sh "$GITHUB_REF_NAME" > "$RUNNER_TEMP/CHANGELOG.md"
       # PROVENANCE. `cargo publish` (Rust 1.95) leaves no `.crate` under
       # target/package, so v0.9.0 published and then had nothing to attest
       # (#776). The crate is packaged here, on every run, the same packaging
@@ -215,7 +238,7 @@ jobs:
       # `cargo publish` uploads is this one.
       - name: package the crate
         shell: bash
-        run: cargo package --no-verify
+        run: cargo package --no-verify --allow-dirty
 
       - name: cargo publish
         if: steps.already.outputs.published == 'false'
@@ -227,7 +250,7 @@ jobs:
         # file"). The verify-build resolves rust-fs-core from crates.io
         # via the `version` constraint, so the published artifact is
         # pinned by that constraint, not by the local path checkout.
-        run: cargo publish
+        run: cargo publish --allow-dirty
 
       # Nothing is attested on trust: the file packaged above is compared
       # with the checksum crates.io records for this version, so the

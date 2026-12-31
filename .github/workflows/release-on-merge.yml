@@ -1,0 +1,68 @@
+name: release-on-merge
+
+# EVERY MERGE TO main IS A RELEASE (rust-fs-core#452, #618).
+#
+# A squash merge's subject is its pull request's title: `feat:` bumps the
+# minor, `fix:` bumps the patch, and anything else makes no release. This
+# workflow reads the newest vX.Y.Z tag, tags every unreleased feat:/fix:
+# commit on main's first-parent line, and starts release.yml for each tag.
+# There are no release commits: the tag is the version.
+#
+# A tag pushed with this workflow's own GITHUB_TOKEN starts no workflow, so
+# release-tag.sh also runs `gh workflow run release.yml --ref vX.Y.Z`, which
+# starts it because this job holds actions: write.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-on-merge
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    name: tag the releases on main
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # push the tag
+      actions: write # start release.yml
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          # release-tag.sh walks the first-parent history since the newest tag.
+          fetch-depth: 0
+          persist-credentials: false
+      # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
+      # step, and the report at the end stops it.
+      - name: Sample the memory the job holds
+        run: scripts/job-memory.sh start
+      # The shared release scripts live in rust-fs-core, at the ref chores.yml
+      # pins for scripts (a sibling is a branch, never a commit).
+      - name: clone rust-fs-core sibling
+        shell: bash
+        run: |
+          set -euo pipefail
+          pin() { sed -n "s/^  $1: *//p" chores.yml | tr -d '\r'; }
+          git clone --depth 1 --branch "$(pin FS_CORE_SCRIPTS_REF)" "$(pin FS_CORE_URL)" ../rust-fs-core
+      - name: "Tag the feat:/fix: commits and start release.yml"
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Checkout leaves the token off disk (persist-credentials: false):
+          # hand it to git through its environment for this step only, so
+          # release-tag.sh can push the tag over HTTPS.
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="Authorization: Basic $auth"
+          bash ../rust-fs-core/scripts/release-tag.sh "$GITHUB_SHA"
+      # WHAT THE JOB HELD, memory and disk, even when a step failed.
+      - name: Report what the job held
+        if: ${{ !cancelled() }}
+        run: bash scripts/report-peak-memory.sh
