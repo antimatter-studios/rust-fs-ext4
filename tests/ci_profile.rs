@@ -1856,12 +1856,12 @@ fn the_run_pipeline_answers_are_graded_before_any_tier() {
 
 /// The commits of rust-fs-core whose reusable workflows give every job its own
 /// runner gate. A `uses:` job has no `runs-on`, so the called workflow must.
-/// v0.6.0 (f89f64c0) for branch-reap, and v0.8.0 (95594bd3)
+/// v0.6.0 (f89f64c0) for branch-reap, and v0.8.1 (2d0f1b1b)
 /// for release-cli, read job by job: each job runs on the runner its `-gate`
 /// job picked.
 const GATED_CORE_WORKFLOWS: &[&str] = &[
     "f89f64c0732e5a1f92e273d9439f29ca76ab2d74",
-    "95594bd352781e0429f8bf0a969a9d3f6b7147be",
+    "2d0f1b1b0a67ff025324b086466d4a22cf758df5",
 ];
 
 /// NO WORKFLOW NAMES A RUNNER. Every job has a `<job>-gate` job with the same
