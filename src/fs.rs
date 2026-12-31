@@ -65,9 +65,10 @@ pub(crate) struct BlockBuffer {
 /// The device as an open [`BlockBuffer`] would leave it: its staged blocks
 /// laid over the device's bytes. Read-only; used where a `buffer_*` writer
 /// must walk a structure (an extent tree) the same transaction has changed.
+/// It borrows the open buffer and owns no blocks of its own.
 pub(crate) struct BufferedDev<'a> {
     dev: &'a dyn crate::block_io::BlockDevice,
-    dirty: &'a BTreeMap<u64, Vec<u8>>,
+    buf: &'a BlockBuffer,
     block_size: u64,
 }
 
@@ -75,7 +76,7 @@ impl<'a> BufferedDev<'a> {
     pub(crate) fn new(fs: &'a BorrowedFilesystem<'_>, buf: &'a BlockBuffer) -> Self {
         Self {
             dev: fs.dev.as_ref(),
-            dirty: &buf.dirty,
+            buf,
             block_size: u64::from(fs.sb.block_size()),
         }
     }
@@ -89,7 +90,7 @@ impl crate::block_io::BlockDevice for BufferedDev<'_> {
         }
         let end = offset + out.len() as u64;
         let bs = self.block_size;
-        for (&block, bytes) in self.dirty.range(offset / bs..=(end - 1) / bs) {
+        for (&block, bytes) in self.buf.dirty.range(offset / bs..=(end - 1) / bs) {
             let start = block * bs;
             let from = start.max(offset);
             let to = (start + bs).min(end);
