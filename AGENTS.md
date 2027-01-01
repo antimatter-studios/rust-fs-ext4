@@ -302,6 +302,20 @@ into the version, and deletes the fragments, in the release commit.
 and the page holds no `Unreleased` row of its own. The convention is
 rust-fs-core's `docs/features-fragments.md`.
 
+## Releases
+
+Releases are versioned by tags (rust-fs-core#452, #618): every merged `feat:`
+or `fix:` pull request is tagged `vX.Y.Z` by `release-on-merge.yml`, and
+`release.yml` writes the tag's version into its CI checkout only
+(`release-set-version.sh`). `Cargo.toml` holds the `0.0.0` placeholder and no
+release commit is ever made. `CHANGELOG.md` is frozen at 0.11.0: a release's
+notes are the tagged pull request's `changelog.d/` fragment, and fragments are
+never gathered. When `release.yml` succeeds for a tag, `.github/workflows/pages.yml`
+renders the published changelog with `changelog-publish.sh` and the features
+page with `features-publish.sh`, deployed to GitHub Pages and linked from the
+README, while the committed files stay frozen.
+`tests/scripts/test-release-by-tag-adoption.sh` holds the guard.
+
 ## Clean room
 
 This crate is MIT-licensed, and it can only stay that way if nothing in it

@@ -51,6 +51,19 @@ fn the_readme_asks_for_the_version_cargo_toml_declares() {
         .find_map(|l| l.strip_prefix("version = \""))
         .and_then(|v| v.strip_suffix('"'))
         .expect("Cargo.toml declares a version");
+    // Tags are the version (rust-fs-core#452): Cargo.toml holds the 0.0.0
+    // placeholder, and the newest release is the first heading in the frozen
+    // CHANGELOG.md.
+    let version = if version == "0.0.0" {
+        read("CHANGELOG.md")
+            .lines()
+            .filter_map(|l| l.strip_prefix("## [").and_then(|r| r.split(']').next()))
+            .find(|v| v.chars().next().is_some_and(|c| c.is_ascii_digit()))
+            .expect("CHANGELOG.md names the newest release")
+            .to_string()
+    } else {
+        version.to_string()
+    };
     let mut parts = version.split('.');
     let (major, minor) = (parts.next().unwrap(), parts.next().unwrap());
     // A 0.x crate's compatibility boundary is the minor, so "0.7" is the

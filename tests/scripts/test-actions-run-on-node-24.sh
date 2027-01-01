@@ -45,9 +45,12 @@ NODE24_SINCE = {
     "actions/attest-build-provenance": COMPOSITE,
     "actions/cache": (5, 0, 0),
     "actions/checkout": (5, 0, 0),
+    "actions/deploy-pages": (5, 0, 0),
     "actions/download-artifact": (7, 0, 0),
+    "actions/jekyll-build-pages": COMPOSITE,  # docker action, no Node.js runtime
     "actions/setup-node": (5, 0, 0),
     "actions/upload-artifact": (6, 0, 0),
+    "actions/upload-pages-artifact": COMPOSITE,
     "antimatter-studios/agent-skills": COMPOSITE,
     "antimatter-studios/fs-linux-test-harness": COMPOSITE,
     "antimatter-studios/rust-fs-core": COMPOSITE,
