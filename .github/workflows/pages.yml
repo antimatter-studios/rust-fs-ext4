@@ -23,10 +23,22 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  build-gate:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-24.04' || 'antimatter-vps-gate' }}
+    timeout-minutes: 1
+    outputs:
+      runner: ${{ steps.pick.outputs.runner || 'ubuntu-24.04' }}
+    steps:
+      - id: pick
+        if: ${{ !github.event.pull_request.head.repo.fork }}
+        run: runner-gate pick linux-x64
+
   build:
     name: build the published docs
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
-    runs-on: ubuntu-24.04
+    needs: [build-gate]
+    runs-on: ${{ needs.build-gate.outputs.runner }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -109,10 +121,20 @@ jobs:
         if: ${{ !cancelled() }}
         run: bash scripts/report-peak-memory.sh
 
+  deploy-gate:
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-24.04' || 'antimatter-vps-gate' }}
+    timeout-minutes: 1
+    outputs:
+      runner: ${{ steps.pick.outputs.runner || 'ubuntu-24.04' }}
+    steps:
+      - id: pick
+        if: ${{ !github.event.pull_request.head.repo.fork }}
+        run: runner-gate pick linux-x64
+
   deploy:
     name: deploy to GitHub Pages
-    needs: [build]
-    runs-on: ubuntu-24.04
+    needs: [build, deploy-gate]
+    runs-on: ${{ needs.deploy-gate.outputs.runner }}
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
