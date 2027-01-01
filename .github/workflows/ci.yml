@@ -980,16 +980,22 @@ jobs:
         shell: bash
         env:
           EVENT: ${{ github.event_name }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
+          CHANGE_TITLE: ${{ github.event.pull_request.title }}
         run: |
           set -euo pipefail
           if [ "$EVENT" = pull_request ]; then
-            title="$PR_TITLE"
+            title="$CHANGE_TITLE"
           else
             title="$(git log -1 --format=%s "$GITHUB_SHA")"
           fi
           [ -n "$title" ] || { echo "::error::no pull request title to take the semver bump from" >&2; exit 1; }
           echo "title=$title" >> "$GITHUB_OUTPUT"
+      # cargo-semver-checks picks its baseline from Cargo.toml's version; the
+      # 0.0.0 placeholder sorts below every release, so write the newest tag
+      # into the CI checkout first (as release.yml does before publishing).
+      - name: The newest tag is the semver baseline version
+        shell: bash
+        run: bash ../rust-fs-core/scripts/release-set-version.sh "$(bash ../rust-fs-core/scripts/release-version.sh latest)"
       - name: Read the pinned toolchain
         id: pin
         run: sed -n 's/^channel = "\(.*\)"$/toolchain=\1/p' rust-toolchain.toml >> "$GITHUB_OUTPUT"
