@@ -24,11 +24,12 @@ crash-safe under fault-injection sweeps: create, unlink, mkdir, rmdir, link,
 symlink, rename, attributes, positional writes, truncate, fallocate and
 extended attributes, on ext2 and ext3 as well as ext4. `fsck.ext4` checks a
 subset of what e2fsck checks and repairs two kinds of finding; `mkfs.ext4`
-formats all three flavours. **[docs/features.md](docs/features.md) is the
-full list**: every feature, its state (supported, experimental, partial,
+formats all three flavours. **[The published features page](https://antimatter-studios.github.io/rust-fs-ext4/features.html)
+is the full list**: every feature, its state (supported, experimental, partial,
 refused, not supported or upcoming), the release it shipped in, its tracking
 issue or write-plan item, and the test that checks it. Every pull request that
-changes behaviour updates it.
+changes behaviour updates it, and releases publish it from `docs/features.md`
+and `features.d/`.
 
 ## Command-line tools
 
@@ -325,6 +326,10 @@ credited in the License section.
 
 ## Changelog
 
+The [published changelog](https://antimatter-studios.github.io/rust-fs-ext4/changelog.html)
+is generated from the release tags and `changelog.d/` fragments;
+[`CHANGELOG.md`](CHANGELOG.md) is frozen at the last gathered release (0.11.0).
+
 Highlights from the last 50 commits, grouped by date.
 
 ### 2026-12-30 — 0.11.0
@@ -535,7 +540,7 @@ See [CHANGELOG.md](CHANGELOG.md#070--2026-09-30) for the full notes.
   `ext4rs_*` → `fs_ext4_*`.
 - `2af0108` add `TEST-DISKS.md` — feature coverage matrix.
 
-Full changelog in `CHANGELOG.md`.
+Full changelog in the [published changelog](https://antimatter-studios.github.io/rust-fs-ext4/changelog.html).
 
 ## License
 

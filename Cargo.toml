@@ -1,6 +1,9 @@
 [package]
 name = "rust-fs-ext4"
-version = "0.11.0"
+# PLACEHOLDER: tags are the version (rust-fs-core#452, #618). The release
+# workflow writes the tag's version into its CI checkout with
+# release-set-version.sh; nothing is committed.
+version = "0.0.0"
 edition = "2021"
 autotests = false
 # The oldest toolchain the library and the binaries build on, so an older

@@ -38,6 +38,8 @@ ci_only = {
     ("test", "Make the runner's own e2fsprogs unusable"),  # Poison system binaries on CI only.
     ("ci-ok", "Every job ran and succeeded"),  # Aggregate GitHub job results.
     ("semver", "pin"),  # Read the pinned toolchain for the Rust install step (#676).
+    ("semver", "pr-title"),  # Translate the GitHub event's title into the env input semver-check.sh takes (#452).
+    ("semver", "The newest tag is the semver baseline version"),  # Write the release tag into the checkout so cargo-semver-checks has a baseline above the 0.0.0 placeholder.
     # A job that installs no chore checks core out itself, for the package
     # guard; a prove run gets it through `chore siblings`.
     ("are-dependency-updated", "clone rust-fs-core sibling"),

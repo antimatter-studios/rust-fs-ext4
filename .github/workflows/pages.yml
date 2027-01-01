@@ -1,0 +1,144 @@
+name: pages
+
+# THE PUBLISHED CHANGELOG AND FEATURES PAGE (rust-fs-core#452, #702).
+#
+# Every merge that releases is a vX.Y.Z tag on the pull request's own
+# commit. There is no release commit and CHANGELOG.md and docs/features.md
+# stay frozen; when release.yml succeeds for the tag this workflow renders
+# the generated changelog and features page from that tag's fragments and
+# publishes them to GitHub Pages. Nothing is written back to the repository.
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build-gate:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-24.04' || 'antimatter-vps-gate' }}
+    timeout-minutes: 1
+    outputs:
+      runner: ${{ steps.pick.outputs.runner || 'ubuntu-24.04' }}
+    steps:
+      - id: pick
+        if: ${{ !github.event.pull_request.head.repo.fork }}
+        run: runner-gate pick linux-x64
+
+  build:
+    name: build the published docs
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    needs: [build-gate]
+    runs-on: ${{ needs.build-gate.outputs.runner }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          # The release workflow's tag commit, not the default branch. The
+          # changelog and features page map tags and pull requests in the
+          # full history.
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Sample the memory the job holds
+        run: scripts/job-memory.sh start
+      - name: clone rust-fs-core sibling
+        shell: bash
+        run: |
+          set -euo pipefail
+          pin() { sed -n "s/^  $1: *//p" chores.yml | tr -d '\r'; }
+          git clone --depth 1 --branch "$(pin FS_CORE_SCRIPTS_REF)" "$(pin FS_CORE_URL)" ../rust-fs-core
+      - name: Generate the changelog and features page
+        shell: bash
+        env:
+          RELEASE_REF: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p site
+          cat > site/_config.yml <<'EOF'
+          title: rust-fs-ext4
+          markdown: kramdown
+          kramdown:
+            input: GFM
+          defaults:
+            - scope:
+                path: ""
+              values:
+                layout: default
+          EOF
+          mkdir -p site/_layouts
+          cat > site/_layouts/default.html <<'EOF'
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>{{ page.title }} — rust-fs-ext4</title>
+          </head>
+          <body>
+            <main>
+          {{ content }}
+            </main>
+          </body>
+          </html>
+          EOF
+          cat > site/index.md <<'EOF'
+          ---
+          title: rust-fs-ext4
+          ---
+
+          # rust-fs-ext4
+
+          - [Features](features.html)
+          - [Changelog](changelog.html)
+          EOF
+          {
+            printf -- '---\ntitle: Features\n---\n\n'
+            bash ../rust-fs-core/scripts/features-publish.sh "$RELEASE_REF"
+          } > site/features.md
+          {
+            printf -- '---\ntitle: Changelog\n---\n\n'
+            bash ../rust-fs-core/scripts/changelog-publish.sh "$RELEASE_REF"
+          } > site/changelog.md
+      - name: Build the pages site
+        uses: actions/jekyll-build-pages@44a6e6beabd48582f863aeeb6cb2151cc1716697 # v1.0.13
+        with:
+          source: ./site
+          destination: ./_site
+      - name: Upload pages artifact
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: _site
+      - name: Report what the job held
+        if: ${{ !cancelled() }}
+        run: bash scripts/report-peak-memory.sh
+
+  deploy-gate:
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-24.04' || 'antimatter-vps-gate' }}
+    timeout-minutes: 1
+    outputs:
+      runner: ${{ steps.pick.outputs.runner || 'ubuntu-24.04' }}
+    steps:
+      - id: pick
+        if: ${{ !github.event.pull_request.head.repo.fork }}
+        run: runner-gate pick linux-x64
+
+  deploy:
+    name: deploy to GitHub Pages
+    needs: [build, deploy-gate]
+    runs-on: ${{ needs.deploy-gate.outputs.runner }}
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
